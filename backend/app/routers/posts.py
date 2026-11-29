@@ -619,6 +619,10 @@ async def create_post(
             await db.flush()
             await create_qa_question(db, new_post, user)
 
+    if requested_status == "published":
+        from app.services.desktop_pet import award_tech_post_drop
+
+        await award_tech_post_drop(db, new_post)
     await db.commit()
     await db.refresh(new_post)
     await invalidate_posts_cache()
@@ -1407,6 +1411,10 @@ async def get_post_detail(
             await db.execute(
                 update(Post).where(Post.id == post_id).values(view_count=Post.view_count + 1)
             )
+            if user is not None and post.author_id != user.id:
+                from app.services.desktop_pet import award_community_drop
+
+                await award_community_drop(db, user.id, "post_view", f"{post_id}:{user.id}")
             await db.commit()
 
     is_liked = False
@@ -1542,6 +1550,9 @@ async def toggle_like_post(
     # 先插入点赞记录与通知再触发，保证经验落库时同事务数据一并提交，
     # 避免"作者白拿经验但点赞请求失败"的半提交状态
     if is_liked and post.author_id != user.id:
+        from app.services.desktop_pet import award_community_drop
+
+        await award_community_drop(db, post.author_id, "post_like", f"{post_id}:{user.id}")
         notif = Notification(
             receiver_id=post.author_id,
             sender_id=user.id,

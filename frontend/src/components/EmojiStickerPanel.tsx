@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowDown, ArrowUp, Check, ImagePlus, Loader2, Pencil, Plus, Settings2, Smile, Trash2, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, GripVertical, ImagePlus, Loader2, Pencil, Plus, Settings2, Smile, Trash2, X } from 'lucide-react';
 import { apiClient, formatApiErrorDetail, UPLOAD_TIMEOUT } from '../api/client';
 import { useOverlayEscape } from '../hooks/useDialogA11y';
 import { useToast } from './Toast';
@@ -31,6 +31,67 @@ type OfficialSeries = { id: string; name: string; items: StickerItem[] };
 type OfficialCatalog = { series: OfficialSeries[]; can_manage: boolean };
 const OFFICIAL_API = '/stickers/official';
 const EDIT_BUTTON = 'shrink-0 p-1.5 rounded-lg text-wb-text-secondary hover:bg-wb-bg-subtle disabled:opacity-30';
+const RECENT_LIMIT = 10;
+const FOOTER_BUTTON = 'h-9 min-w-0 rounded-xl border border-wb-border-strong text-2xs text-wb-text-secondary hover:bg-wb-bg-subtle disabled:opacity-50';
+type StickerSource = 'sticker' | 'official';
+type StickerPrefs = {
+  showRecent: boolean;
+  recent: Record<StickerSource, string[]>;
+  mineOrder: string[];
+  seriesOrder: string[];
+  closedSeries: string[];
+};
+
+function stickerPrefsKey() {
+  let owner = 'guest';
+  try {
+    const payload = localStorage.getItem('access_token')?.split('.')[1];
+    if (payload) {
+      const { sub } = JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/')));
+      if (typeof sub === 'string' && sub) owner = sub;
+    }
+  } catch { /* 使用匿名偏好 */ }
+  return `wb:stickerPrefs:v1:${owner}`;
+}
+
+function readStickerPrefs(key: string): StickerPrefs {
+  let saved: Partial<StickerPrefs> | null = null;
+  try { saved = JSON.parse(localStorage.getItem(key) || 'null'); } catch { /* 使用默认值 */ }
+  const ids = (value: unknown): string[] => Array.isArray(value)
+    ? [...new Set(value.filter((id): id is string => typeof id === 'string'))] : [];
+  return {
+    showRecent: saved?.showRecent !== false,
+    recent: {
+      sticker: ids(saved?.recent?.sticker).slice(0, RECENT_LIMIT),
+      official: ids(saved?.recent?.official).slice(0, RECENT_LIMIT),
+    },
+    mineOrder: ids(saved?.mineOrder),
+    seriesOrder: ids(saved?.seriesOrder),
+    closedSeries: ids(saved?.closedSeries),
+  };
+}
+
+function orderItems<T extends { id: string }>(items: T[], order: string[], newFirst = false): T[] {
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const ordered = order.flatMap((id) => {
+    const item = byId.get(id);
+    byId.delete(id);
+    return item ? [item] : [];
+  });
+  return newFirst ? [...byId.values(), ...ordered] : [...ordered, ...byId.values()];
+}
+
+function StickerSwitch({ label, caption, checked, onToggle }: { label: string; caption?: string; checked: boolean; onToggle: () => void }) {
+  return (
+    <button type="button" role="switch" aria-checked={checked} aria-label={label} title={label}
+      onClick={onToggle} className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1.5 text-2xs text-wb-text-secondary hover:bg-wb-bg-subtle">
+      {caption}
+      <span aria-hidden="true" className={`relative h-3 w-6 rounded-full border border-wb-border-strong ${checked ? 'bg-wb-text-primary' : 'bg-wb-bg-subtle'}`}>
+        <span className={`absolute left-0 top-px h-2 w-2 rounded-full transition-transform ${checked ? 'translate-x-3 bg-wb-bg-page' : 'translate-x-0.5 bg-wb-text-muted'}`} />
+      </span>
+    </button>
+  );
+}
 
 /**
  * 统一的表情面板：常用表情、我的表情、官方表情。
@@ -38,12 +99,18 @@ const EDIT_BUTTON = 'shrink-0 p-1.5 rounded-lg text-wb-text-secondary hover:bg-w
  * 用 createPortal 挂到 body，fixed 定位——评论输入框很窄，
  * 之前 absolute 展开会被卡片裁掉一半；挂在 body 上也避免了两份评论输入区各渲染一个面板。
  */
-export const EmojiStickerPanel: React.FC<Props> = ({
+export const EmojiStickerPanel: React.FC<Props> = (props) => {
+  const prefsKey = stickerPrefsKey();
+  return <StickerPanel key={prefsKey} {...props} prefsKey={prefsKey} />;
+};
+
+const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
   isOpen,
   onClose,
   anchor,
   onSelectEmoji,
   onSelectSticker,
+  prefsKey,
 }) => {
   const toast = useToast();
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -98,7 +165,55 @@ export const EmojiStickerPanel: React.FC<Props> = ({
   }, [isOpen, reposition]);
 
   const [tab, setTab] = useState<Tab>('emoji');
+  const [prefs, setPrefs] = useState(() => readStickerPrefs(prefsKey));
+  const prefsRef = useRef(prefs);
+  const [expanded, setExpanded] = useState<string[]>([]);
+  const [manageMine, setManageMine] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const dragId = useRef<string | null>(null);
   const [items, setItems] = useState<StickerItem[]>([]);
+  const mine = orderItems(items, prefs.mineOrder, true);
+
+  const updatePrefs = (update: (current: StickerPrefs) => StickerPrefs) => {
+    const next = update(prefsRef.current);
+    prefsRef.current = next;
+    setPrefs(next);
+    try { localStorage.setItem(prefsKey, JSON.stringify(next)); } catch { /* 保留本次会话的偏好 */ }
+  };
+
+  useEffect(() => {
+    if (isOpen) {
+      const next = readStickerPrefs(prefsKey);
+      prefsRef.current = next;
+      setPrefs(next);
+    } else {
+      setExpanded([]);
+      setManageMine(false);
+      setSelected([]);
+      setConfirmDelete(false);
+      dragId.current = null;
+    }
+  }, [isOpen, prefsKey]);
+
+  const selectSticker = (item: StickerItem, source: StickerSource) => {
+    updatePrefs((current) => ({
+      ...current,
+      recent: { ...current.recent, [source]: [item.id, ...current.recent[source].filter((id) => id !== item.id)].slice(0, RECENT_LIMIT) },
+    }));
+    onSelectSticker(item.url);
+    onClose();
+  };
+
+  const moveMine = (id: string, to: number) => {
+    const ids = mine.map((item) => item.id);
+    const from = ids.indexOf(id);
+    if (deleting || from < 0 || to < 0 || to >= ids.length || to === from) return;
+    ids.splice(from, 1);
+    ids.splice(to, 0, id);
+    updatePrefs((current) => ({ ...current, mineOrder: ids }));
+  };
   const [used, setUsed] = useState(0);
   const [limit, setLimit] = useState(60);
   const [loading, setLoading] = useState(false);
@@ -268,17 +383,73 @@ export const EmojiStickerPanel: React.FC<Props> = ({
     }
   };
 
-  const handleDelete = async (id: string) => {
-    try {
-      await apiClient.delete(`/stickers/${id}`);
-      setItems((prev) => prev.filter((s) => s.id !== id));
-      setUsed((n) => Math.max(0, n - 1));
-    } catch (err: any) {
-      toast.error(err?.response?.data?.detail || '删除失败');
+  const handleDelete = async () => {
+    if (deleting || !selected.length) return;
+    setDeleting(true);
+    setConfirmDelete(false);
+    const removed = new Set<string>();
+    // 顺序请求复用现有接口，避免批量并发触发限流。
+    for (const id of selected) {
+      try {
+        await apiClient.delete(`/stickers/${encodeURIComponent(id)}`);
+        removed.add(id);
+      } catch (error: unknown) {
+        const status = (error as { response?: { status?: number } })?.response?.status;
+        if (status === 404) removed.add(id);
+        if (status === 429 || status === 401 || status === 403) break;
+      }
     }
+    setItems((prev) => prev.filter((item) => !removed.has(item.id)));
+    setUsed((prev) => Math.max(0, prev - removed.size));
+    setSelected((prev) => prev.filter((id) => !removed.has(id)));
+    if (removed.size) updatePrefs((current) => ({
+      ...current,
+      mineOrder: current.mineOrder.filter((id) => !removed.has(id)),
+      recent: { ...current.recent, sticker: current.recent.sticker.filter((id) => !removed.has(id)) },
+    }));
+    if (removed.size === selected.length) toast.success(`已删除 ${removed.size} 个表情`);
+    else toast.error(`已移除 ${removed.size} 个，${selected.length - removed.size} 个未删除，可重试`);
+    setDeleting(false);
   };
 
   if (!isOpen) return null;
+
+  const editingOfficial = Boolean(catalog?.can_manage && manage);
+  const series = editingOfficial ? (catalog?.series ?? [])
+    : orderItems(catalog?.series.filter((group) => group.items.length) ?? [], prefs.seriesOrder);
+  const movePersonalSeries = (index: number, step: number) => {
+    const ids = series.map((group) => group.id);
+    const to = index + step;
+    if (to < 0 || to >= ids.length) return;
+    [ids[index], ids[to]] = [ids[to], ids[index]];
+    updatePrefs((current) => ({ ...current, seriesOrder: ids }));
+  };
+  const stickerButton = (item: StickerItem, source: StickerSource, label: string) => (
+    <button key={item.id} type="button" aria-label={label} onClick={() => selectSticker(item, source)}
+      onMouseEnter={(event) => showPreview(item, event.currentTarget)} onMouseLeave={() => setPreview(null)}
+      onFocus={(event) => { if (event.currentTarget.matches(':focus-visible')) showPreview(item, event.currentTarget); }}
+      onBlur={() => setPreview(null)}
+      className="aspect-square min-w-0 rounded-lg p-1 hover:bg-wb-bg-subtle transition-colors">
+      <SafeImage src={item.thumb_url || item.url} fallbackSrc={item.url} compatiblePreview alt="" loading="lazy" className="h-full w-full object-contain" />
+    </button>
+  );
+  const recentSection = (source: StickerSource, available: StickerItem[]) => {
+    if (!prefs.showRecent) return null;
+    const byId = new Map(available.map((item) => [item.id, item]));
+    const recent = prefs.recent[source].flatMap((id) => {
+      const item = byId.get(id);
+      return item ? [item] : [];
+    });
+    if (!recent.length) return null;
+    return (
+      <section aria-label="最近使用" className="mb-3 space-y-1.5 border-b border-wb-border-subtle pb-2">
+        <h3 className="text-xs font-semibold text-wb-text-secondary">最近使用</h3>
+        <div className="grid grid-cols-6 gap-1.5">
+          {recent.map((item, index) => stickerButton(item, source, `最近使用的表情${index + 1}`))}
+        </div>
+      </section>
+    );
+  };
 
   // data-overlay 标记为浮层：文章页有一个 window 级滚轮接管（PostDetailPopup），
   // 只对 data-overlay / role=dialog 内的元素放行，否则滚轮会被拿去滚正文
@@ -325,13 +496,14 @@ export const EmojiStickerPanel: React.FC<Props> = ({
             官方表情
           </button>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="p-1.5 rounded-full text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
-        >
-          <X className="w-3.5 h-3.5" />
-        </button>
+        <div className="flex shrink-0 items-center">
+          {tab !== 'emoji' && <StickerSwitch label="显示最近使用" caption="最近" checked={prefs.showRecent}
+            onToggle={() => updatePrefs((current) => ({ ...current, showRecent: !current.showRecent }))} />}
+          <button type="button" aria-label="关闭表情面板" onClick={onClose}
+            className="p-1.5 rounded-full text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
       <div key={tab} className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3 [scrollbar-gutter:stable]">
@@ -368,6 +540,7 @@ export const EmojiStickerPanel: React.FC<Props> = ({
               </div>
             ) : catalog && (
               <>
+                {!editingOfficial && recentSection('official', series.filter((group) => !prefs.closedSeries.includes(group.id) || expanded.includes(group.id)).flatMap((group) => group.items))}
                 {catalog.can_manage && (
                   <div className="flex items-center justify-end gap-1">
                     {busy && <Loader2 aria-label="处理中" className="w-4 h-4 animate-spin" />}
@@ -413,17 +586,37 @@ export const EmojiStickerPanel: React.FC<Props> = ({
                 {!catalog.series.some((series) => series.items.length || (catalog.can_manage && manage)) && (
                   <p className="py-10 text-center text-xs text-wb-text-muted">暂无官方表情</p>
                 )}
-                {catalog.series.map((series, index) => {
-                  const editing = catalog.can_manage && manage;
-                  if (!editing && !series.items.length) return null;
+                {series.map((group, index) => {
+                  const editing = editingOfficial;
+                  const closed = prefs.closedSeries.includes(group.id);
+                  const visible = editing || !closed || expanded.includes(group.id);
                   return (
-                    <section key={series.id} className="space-y-1.5">
+                    <section key={group.id} className="space-y-1.5">
                       <div className="flex items-center gap-1">
-                        <h3 className="min-w-0 flex-1 break-words text-xs font-semibold text-wb-text-secondary">{series.name}</h3>
+                        <h3 className="min-w-0 flex-1 break-words text-xs font-semibold text-wb-text-secondary">{group.name}</h3>
+                        {!editing && closed && (
+                          <button type="button" aria-expanded={visible} aria-label={`${visible ? '收起' : '展开'}${group.name}`} title={visible ? '收起' : '临时展开'}
+                            className={`${EDIT_BUTTON} flex items-center text-2xs`} onClick={() => setExpanded((prev) => visible ? prev.filter((id) => id !== group.id) : [...prev, group.id])}>
+                            {visible ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                            {visible ? '收起' : '展开'}
+                          </button>
+                        )}
+                        {!editing && (
+                          <>
+                            <button type="button" aria-label={`向上移动${group.name}`} title="向上移动" className={EDIT_BUTTON}
+                              disabled={index === 0} onClick={() => movePersonalSeries(index, -1)}><ArrowUp className="h-3.5 w-3.5" /></button>
+                            <button type="button" aria-label={`向下移动${group.name}`} title="向下移动" className={EDIT_BUTTON}
+                              disabled={index === series.length - 1} onClick={() => movePersonalSeries(index, 1)}><ArrowDown className="h-3.5 w-3.5" /></button>
+                            <StickerSwitch label={`${closed ? '开启' : '关闭'}${group.name}`} checked={!closed} onToggle={() => {
+                              setExpanded((prev) => prev.filter((id) => id !== group.id));
+                              updatePrefs((current) => ({ ...current, closedSeries: closed ? current.closedSeries.filter((id) => id !== group.id) : [...current.closedSeries, group.id] }));
+                            }} />
+                          </>
+                        )}
                         {editing && (
                           <>
                             <button type="button" aria-label="改名" title="改名" disabled={busy} className={EDIT_BUTTON}
-                              onClick={() => { setEditId(series.id); setName(series.name); }}>
+                              onClick={() => { setEditId(group.id); setName(group.name); }}>
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
                             <button type="button" aria-label="上移系列" title="上移系列" className={EDIT_BUTTON}
@@ -437,35 +630,21 @@ export const EmojiStickerPanel: React.FC<Props> = ({
                             <label title="批量上传表情" className={`relative ${EDIT_BUTTON} ${busy ? 'opacity-30' : 'cursor-pointer focus-within:ring-1'}`}>
                               <ImagePlus className="w-3.5 h-3.5" />
                               <input
-                                type="file" aria-label={`批量上传表情至${series.name}`} multiple disabled={busy}
+                                type="file" aria-label={`批量上传表情至${group.name}`} multiple disabled={busy}
                                 accept="image/gif,image/png,image/jpeg,image/webp" className="sr-only"
                                 onChange={(event) => {
                                   const files = Array.from(event.currentTarget.files ?? []);
                                   event.currentTarget.value = '';
-                                  uploadOfficial(series.id, files);
+                                  uploadOfficial(group.id, files);
                                 }}
                               />
                             </label>
                           </>
                         )}
                       </div>
-                      <div className="grid grid-cols-6 gap-1.5">
-                        {series.items.map((item, stickerIndex) => (
-                          <button
-                            key={item.id} type="button" aria-label={`${series.name}表情${stickerIndex + 1}`}
-                            onClick={() => { onSelectSticker(item.url); onClose(); }}
-                            onMouseEnter={(event) => showPreview(item, event.currentTarget)} onMouseLeave={() => setPreview(null)}
-                            onFocus={(event) => { if (event.currentTarget.matches(':focus-visible')) showPreview(item, event.currentTarget); }}
-                            onBlur={() => setPreview(null)}
-                            className="aspect-square min-w-0 rounded-lg p-1 hover:bg-wb-bg-subtle transition-colors"
-                          >
-                            <SafeImage
-                              src={item.thumb_url || item.url} fallbackSrc={item.url}
-                              compatiblePreview alt="" loading="lazy" className="w-full h-full object-contain"
-                            />
-                          </button>
-                        ))}
-                      </div>
+                      {visible && <div className="grid grid-cols-6 gap-1.5">
+                        {group.items.map((item, index) => stickerButton(item, 'official', `${group.name}表情${index + 1}`))}
+                      </div>}
                     </section>
                   );
                 })}
@@ -483,55 +662,75 @@ export const EmojiStickerPanel: React.FC<Props> = ({
             <p className="text-3xs text-wb-text-muted">点下方按钮上传，支持 GIF 动图</p>
           </div>
         ) : (
-          <div className="grid grid-cols-6 gap-1.5">
-            {items.map((item, index) => (
-              <div key={item.id} className="group/sticker relative">
-                <button
-                  type="button"
-                  aria-label={`我的表情${index + 1}`}
-                  onMouseEnter={(event) => showPreview(item, event.currentTarget)} onMouseLeave={() => setPreview(null)}
-                  onFocus={(event) => { if (event.currentTarget.matches(':focus-visible')) showPreview(item, event.currentTarget); }}
-                  onBlur={() => setPreview(null)}
-                  onClick={() => {
-                    onSelectSticker(item.url);
-                    onClose();
-                  }}
-                  className="w-full aspect-square rounded-lg hover:bg-wb-bg-subtle p-1 transition-colors"
-                >
-                  <SafeImage
-                    src={item.thumb_url || item.url}
-                    fallbackSrc={item.url}
-                    compatiblePreview
-                    alt=""
-                    loading="lazy"
-                    className="w-full h-full object-contain"
-                  />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleDelete(item.id)}
-                  title="删除表情"
-                  className="absolute -top-1 -right-1 p-1 rounded-full bg-wb-danger text-white opacity-0 group-hover/sticker:opacity-100 transition-opacity"
-                >
-                  <Trash2 className="w-2.5 h-2.5" />
-                </button>
-              </div>
-            ))}
-          </div>
+          <>
+            {!manageMine && recentSection('sticker', mine)}
+            <div className={`grid gap-1.5 ${manageMine ? 'grid-cols-4' : 'grid-cols-6'}`}>
+              {mine.map((item, index) => !manageMine ? stickerButton(item, 'sticker', `我的表情${index + 1}`) : (
+                <div key={item.id} className="min-w-0 rounded-lg border border-wb-border-subtle"
+                  onDragOver={(event) => { if (dragId.current) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; } }}
+                  onDrop={(event) => {
+                    if (!dragId.current) return;
+                    event.preventDefault();
+                    moveMine(dragId.current, index);
+                    dragId.current = null;
+                  }}>
+                  <label className="relative block aspect-square cursor-pointer p-1.5">
+                    <input type="checkbox" aria-label={`选择我的表情${index + 1}`} checked={selected.includes(item.id)} disabled={deleting || confirmDelete}
+                      className="absolute right-1.5 top-1.5 h-4 w-4 accent-current" onChange={(event) => {
+                        const checked = event.currentTarget.checked;
+                        setSelected((prev) => checked ? [...prev, item.id] : prev.filter((id) => id !== item.id));
+                      }} />
+                    <SafeImage src={item.thumb_url || item.url} fallbackSrc={item.url} compatiblePreview alt="" loading="lazy" draggable={false} className="h-full w-full object-contain" />
+                  </label>
+                  <div className="flex items-center justify-center border-t border-wb-border-subtle">
+                    <span draggable={!deleting && !confirmDelete} title="拖动排序" className="flex cursor-grab items-center p-1 text-wb-text-muted active:cursor-grabbing"
+                      onDragStart={(event) => {
+                        dragId.current = item.id;
+                        event.dataTransfer.effectAllowed = 'move';
+                        event.dataTransfer.setData('text/plain', item.id);
+                      }} onDragEnd={() => { dragId.current = null; }}>
+                      <GripVertical className="h-3.5 w-3.5" />
+                    </span>
+                    <button type="button" aria-label={`前移我的表情${index + 1}`} title="前移" className={EDIT_BUTTON}
+                      disabled={deleting || confirmDelete || index === 0} onClick={() => moveMine(item.id, index - 1)}><ArrowUp className="h-3 w-3" /></button>
+                    <button type="button" aria-label={`后移我的表情${index + 1}`} title="后移" className={EDIT_BUTTON}
+                      disabled={deleting || confirmDelete || index === mine.length - 1} onClick={() => moveMine(item.id, index + 1)}><ArrowDown className="h-3 w-3" /></button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
         )}
       </div>
 
       {tab === 'sticker' && (
         <div className="shrink-0 px-3 pb-3">
-          <button
-            type="button"
-            disabled={uploading || used >= limit}
-            onClick={() => fileRef.current?.click()}
-            className="w-full h-9 rounded-xl border border-dashed border-wb-border-strong text-2xs text-wb-text-secondary hover:text-wb-text-primary hover:bg-wb-bg-subtle inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
-          >
-            {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ImagePlus className="w-3.5 h-3.5" />}
-            {uploading ? '正在压缩并上传…' : `上传表情（${used}/${limit}）`}
-          </button>
+          {manageMine ? (
+            <div className="flex items-center justify-end gap-2">
+              {confirmDelete && <span role="status" className="mr-auto text-2xs text-wb-text-secondary">删除 {selected.length} 个表情？</span>}
+              <button type="button" className={`${FOOTER_BUTTON} px-3`} disabled={deleting}
+                onClick={() => {
+                  if (confirmDelete) setConfirmDelete(false);
+                  else { setManageMine(false); setSelected([]); }
+                }}>{confirmDelete ? '取消' : '完成'}</button>
+              <button type="button" disabled={deleting || !selected.length}
+                onClick={() => confirmDelete ? void handleDelete() : setConfirmDelete(true)}
+                className={`${FOOTER_BUTTON} inline-flex items-center gap-1 px-3 text-wb-danger`}>
+                {deleting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                {deleting ? '删除中…' : confirmDelete ? '确认删除' : `删除所选 (${selected.length})`}
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-[minmax(0,4fr)_minmax(0,1fr)] gap-2">
+              <button type="button" disabled={uploading || deleting || used >= limit} onClick={() => fileRef.current?.click()}
+                className={`${FOOTER_BUTTON} inline-flex items-center justify-center gap-1.5 border-dashed`}>
+                {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ImagePlus className="w-3.5 h-3.5" />}
+                {uploading ? '正在压缩并上传…' : `上传表情（${used}/${limit}）`}
+              </button>
+              <button type="button" disabled={loading || uploading || deleting || !items.length} aria-label="管理我的表情"
+                className={FOOTER_BUTTON} onClick={() => { setPreview(null); setManageMine(true); }}>管理</button>
+            </div>
+          )}
         </div>
       )}
 

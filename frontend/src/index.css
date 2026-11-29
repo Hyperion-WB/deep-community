@@ -2260,3 +2260,14 @@ article[data-drag-over="true"] { outline: 2px dashed var(--wb-brand, #6366f1); o
   [class*="lunch-bounce"] { animation: none !important; }
 }
 
+.dcpet-root-host {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  isolation: isolate;
+  pointer-events: none;
+}
+.dcpet-root-host .dcpet,
+.dcpet-root-host .dcpet-launch {
+  pointer-events: auto;
+}

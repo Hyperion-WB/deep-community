@@ -43,6 +43,7 @@ import { UserAvatar } from '../components/UserAvatar';
 import { PostCardSkeleton } from '../components/Skeleton';
 import { useToast } from '../components/Toast';
 import { FriendLinksCard } from '../components/FriendLinksCard';
+import { DiscoveryPagination } from '../components/DiscoveryPagination';
 import { formatEast8Date, getSmartDailyTitle } from '../utils/format';
 import { SeriesPanel } from '../components/SeriesPanel';
 import { openCollectionModal, onCollectionChanged } from '../utils/collection';
@@ -165,19 +166,6 @@ interface Props {
   isActive?: boolean;
 }
 
-const generatePaginationPages = (current: number, total: number): (number | string)[] => {
-  if (total <= 7) {
-    return Array.from({ length: total }, (_, i) => i + 1);
-  }
-  if (current <= 4) {
-    return [1, 2, 3, 4, 5, '...', total];
-  }
-  if (current >= total - 3) {
-    return [1, '...', total - 4, total - 3, total - 2, total - 1, total];
-  }
-  return [1, '...', current - 1, current, current + 1, '...', total];
-};
-
 export const Home: React.FC<Props> = ({
   onSelectPost,
   user,
@@ -210,7 +198,6 @@ export const Home: React.FC<Props> = ({
   });
 
   const [currentPage, setCurrentPage] = useState<number>(1);
-  const [jumpPageInput, setJumpPageInput] = useState<string>('');
   const PAGE_SIZE = 10;
   const bottomSentinelRef = useRef<HTMLDivElement | null>(null);
   const feedTopRef = useRef<HTMLDivElement | null>(null);
@@ -680,11 +667,10 @@ export const Home: React.FC<Props> = ({
     showToast('文章分享链接已复制到剪贴板');
   };
 
-  const q = searchQuery.trim();
-
   // 极客用户复合搜索 (Debounced)
   useEffect(() => {
     if (searchTarget === 'users') {
+      const q = searchQuery.trim();
       if (!q) {
         userSearchReqIdRef.current += 1;
         setSearchedUsers([]);
@@ -865,18 +851,6 @@ export const Home: React.FC<Props> = ({
   useEffect(() => {
     if (currentPage > totalPages) setCurrentPage(totalPages);
   }, [currentPage, totalPages]);
-
-  // 快速跳转至指定页码
-  const handleJumpPage = () => {
-    const target = parseInt(jumpPageInput.trim(), 10);
-    if (!isNaN(target) && target >= 1 && target <= totalPages) {
-      setCurrentPage(target);
-      setJumpPageInput('');
-      feedTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    } else {
-      toast.warning(`请输入 1 至 ${totalPages} 之间的有效页码`);
-    }
-  };
 
   // 服务端已按页返回：无限滚动由追加实现，普通分页每次只渲染当前页
   const displayedPosts = streamTab === 'following' ? filteredPosts : posts;
@@ -1816,97 +1790,13 @@ export const Home: React.FC<Props> = ({
                     )}
                   </div>
                 ) : (
-                  /* 普通传统分页导航器 */
-                  totalPages > 1 && (
-                    <div className="pt-6 pb-2 flex flex-col md:flex-row items-center justify-between gap-3.5 border-t border-wb-border-subtle/60 text-xs select-none">
-                      <div className="text-wb-text-muted font-mono flex items-center gap-2">
-                        <span>第 <span className="font-bold text-wb-text-primary">{effectiveCurrentPage}</span> / {totalPages} 页</span>
-                        <span>·</span>
-                        <span>共 {displayTotal} 篇</span>
-                      </div>
-
-                      <div className="flex items-center gap-2.5 flex-wrap justify-center">
-                        {/* 上一页 / 页码数字 / 下一页 */}
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={effectiveCurrentPage <= 1}
-                            onClick={() => {
-                              setCurrentPage((p) => Math.max(1, p - 1));
-                              feedTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                            }}
-                            className="wb-pressable px-3 py-1.5 rounded-capsule border border-wb-border-subtle bg-wb-bg-surface hover:border-wb-border-strong text-wb-text-secondary hover:text-wb-text-primary disabled:opacity-40 disabled:pointer-events-none transition-colors"
-                          >
-                            上一页
-                          </button>
-
-                          {generatePaginationPages(effectiveCurrentPage, totalPages).map((p, idx) => (
-                            typeof p === 'number' ? (
-                              <button
-                                key={p}
-                                type="button"
-                                onClick={() => {
-                                  setCurrentPage(p);
-                                  feedTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                                }}
-                                className={`wb-pressable w-8 h-8 rounded-capsule text-xs font-mono font-semibold transition-all ${
-                                  effectiveCurrentPage === p
-                                    ? 'bg-wb-text-primary text-wb-bg-page shadow-xs'
-                                    : 'bg-wb-bg-subtle text-wb-text-secondary hover:text-wb-text-primary border border-wb-border-subtle hover:border-wb-border-strong'
-                                }`}
-                              >
-                                {p}
-                              </button>
-                            ) : (
-                              <span key={`ellipsis-${idx}`} className="px-1 text-wb-text-muted font-mono">
-                                ...
-                              </span>
-                            )
-                          ))}
-
-                          <button
-                            type="button"
-                            // 分页模式是服务端翻页（每页 PAGE_SIZE 条），页码由 totalPages 决定；
-                            // 旧逻辑在末页调用 loadMorePosts 追加数据，会和"按页替换"互相打架，
-                            // 导致列表条数与页码口径不一致
-                            disabled={effectiveCurrentPage >= totalPages}
-                            onClick={() => {
-                              if (effectiveCurrentPage >= totalPages) return;
-                              setCurrentPage((p) => Math.min(totalPages, p + 1));
-                              feedTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                            }}
-                            className="wb-pressable px-3 py-1.5 rounded-capsule border border-wb-border-subtle bg-wb-bg-surface hover:border-wb-border-strong text-wb-text-secondary hover:text-wb-text-primary disabled:opacity-40 disabled:pointer-events-none transition-colors"
-                          >
-                            下一页
-                          </button>
-                        </div>
-
-                        {/* 快速页面跳转器 (跳至第 X 页) */}
-                        <div className="flex items-center gap-1.5 pl-2.5 sm:border-l sm:border-wb-border-subtle text-wb-text-secondary">
-                          <span className="text-2xs text-wb-text-muted">跳至</span>
-                          <input
-                            type="number"
-                            min={1}
-                            max={totalPages}
-                            value={jumpPageInput}
-                            onChange={(e) => setJumpPageInput(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') handleJumpPage();
-                            }}
-                            placeholder={String(effectiveCurrentPage)}
-                            className="w-12 h-7 px-1.5 text-center font-mono text-xs rounded-capsule bg-wb-bg-surface border border-wb-border-subtle text-wb-text-primary focus:outline-none focus:border-wb-text-primary [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                          />
-                          <span className="text-2xs text-wb-text-muted">页</span>
-                          <button
-                            type="button"
-                            onClick={handleJumpPage}
-                            className="wb-pressable px-2.5 h-7 rounded-capsule bg-wb-bg-subtle hover:bg-wb-text-primary hover:text-wb-bg-page border border-wb-border-subtle text-xs font-medium text-wb-text-secondary transition-colors cursor-pointer"
-                          >
-                            跳转
-                          </button>
-                        </div>
-                      </div>
-                    </div>
+                  streamTab === 'all' && (
+                    <DiscoveryPagination page={effectiveCurrentPage} totalPages={totalPages} totalPosts={displayTotal}
+                      busy={isFetchingPosts || currentPage !== postsPage}
+                      onPageChange={(page) => {
+                        setCurrentPage(page);
+                        feedTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      }} />
                   )
                 )}
                 </>

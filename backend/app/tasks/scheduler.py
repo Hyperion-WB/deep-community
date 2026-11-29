@@ -216,6 +216,7 @@ async def publish_scheduled_posts():
         if not rows:
             return
 
+        first_published = []
         for post in rows:
             blocked_t, _hits_t, clean_title = sensitive_filter.scan(post.title or "")
             blocked_c, _hits_c, clean_content = sensitive_filter.scan(post.content_md or "")

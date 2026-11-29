@@ -57,7 +57,7 @@ const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
   refresh: RefreshCw,
   circle: Circle,
   trophy: Trophy,
-  // 特殊图标
+  // 彩蛋专用图标
   terminal: Terminal,
   printer: Printer,
   copy: Copy,
@@ -74,3 +74,15 @@ export const MedalIcon: React.FC<{ name?: string; className?: string }> = ({
   const Component = (name && ICON_MAP[name]) || Trophy;
   return <Component className={className} />;
 };
+
+export function DesktopPetBadge({ level }: { level?: number | null }) {
+  if (level == null || !Number.isInteger(level) || level < 1 || level > 7) return null;
+
+  const label = `桌宠勋章 Lv.${level}`;
+  return (
+    <span title={label} className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-capsule border border-wb-warn/25 bg-wb-warn/10 px-1.5 py-0.5 font-semibold text-3xs text-wb-text-primary">
+      <Award className="h-3 w-3 shrink-0 text-wb-warn" aria-hidden="true" />
+      <span>{label}</span>
+    </span>
+  );
+}

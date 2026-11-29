@@ -21,6 +21,7 @@ from app.models.system import Notification
 from app.schemas.comment import CommentCreateRequest, CommentResponse
 from app.core.cache import get_cached_json, set_cached_json
 from app.routers.deps import get_current_user, get_current_user_optional, is_admin_role
+from app.services.achievement_service import get_desktop_pet_badges
 from app.services.anon_service import check_and_consume_anon_quota, generate_anonymous_alias
 from app.services.sensitive_service import sensitive_filter
 from app.services.level_service import add_user_experience, record_user_activity
@@ -262,6 +263,10 @@ async def create_comment(
         await add_user_experience(user, 2, db)
     await record_user_activity(user, db)
 
+    if post.status == "published" and new_comment.status == "visible":
+        from app.services.desktop_pet import award_community_drop
+
+        await award_community_drop(db, user.id, "comment", f"{new_comment.id}:{user.id}")
     await db.commit()
     await invalidate_posts_cache()
 
@@ -289,6 +294,7 @@ async def create_comment(
         except Exception:
             pass
 
+    author_badges = await get_desktop_pet_badges(db, [] if req.is_anonymous else [user.id])
     return CommentResponse(
         id=new_comment.id,
         post_id=new_comment.post_id,
@@ -306,6 +312,7 @@ async def create_comment(
         author_nickname=None if req.is_anonymous else user.nickname,
         author_avatar=None if req.is_anonymous else user.avatar_url,
         author_level=None if req.is_anonymous else user.level,
+        author_desktop_pet_badge=author_badges.get(user.id),
         replies=[]
     )
 
@@ -407,6 +414,10 @@ async def get_post_comments(
             like_q = select(Like.target_id).where(Like.user_id == user.id, Like.target_type == "comment", Like.target_id.in_(c_ids))
             liked_comment_ids = set((await db.execute(like_q)).scalars().all())
 
+    author_badges = await get_desktop_pet_badges(
+        db, (c.author_id for c in all_comments if c.status == "visible" and not c.is_anonymous and c.author)
+    )
+
     # 构建楼中楼树形 (支持多层回复平铺到所属主楼，确保绝不漏掉任何评论)
     comment_map = {}
     raw_map = {c.id: c for c in all_comments}
@@ -433,6 +444,7 @@ async def get_post_comments(
             author_nickname="已删除" if is_del else (None if c.is_anonymous else (c.author.nickname if c.author else None)),
             author_avatar=None if (is_del or c.is_anonymous) else (c.author.avatar_url if c.author else ""),
             author_level=None if (is_del or c.is_anonymous) else (c.author.level if c.author else 0),
+            author_desktop_pet_badge=None if (is_del or c.is_anonymous) else author_badges.get(c.author_id),
             replies=[]
         )
         comment_map[c.id] = c_dict
@@ -549,6 +561,10 @@ async def get_comment_replies(
         )
         liked_ids = set((await db.execute(like_q)).scalars().all())
 
+    author_badges = await get_desktop_pet_badges(
+        db, (c.author_id for c in all_children if not c.is_anonymous and c.author)
+    )
+
     return [
         CommentResponse(
             id=c.id,
@@ -569,6 +585,7 @@ async def get_comment_replies(
             author_nickname=None if c.is_anonymous else (c.author.nickname if c.author else None),
             author_avatar=None if c.is_anonymous else (c.author.avatar_url if c.author else ""),
             author_level=None if c.is_anonymous else (c.author.level if c.author else 0),
+            author_desktop_pet_badge=None if c.is_anonymous else author_badges.get(c.author_id),
             replies=[],
         )
         for c in all_children

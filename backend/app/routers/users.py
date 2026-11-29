@@ -25,6 +25,7 @@ from app.schemas.user import (
     PortalModeUpdateRequest
 )
 from app.services.email_code_service import verify_code
+from app.services.achievement_service import get_desktop_pet_badges
 from app.services.session_service import get_session, revoke_session
 from app.core.security import decode_token
 from app.schemas.post import PostSimpleResponse
@@ -632,6 +633,7 @@ async def get_public_profile(
         is_online=target_online,
         has_checked_in_today=has_checked_in,
         equipped_title=target.equipped_title,
+        desktop_pet_badge=(await get_desktop_pet_badges(db, [target.id])).get(target.id) if not is_blocked_by else None,
         continuous_checkin_days=last_checkin_days,
         likes_received_count=int(likes_cnt),
         comments_count=int(comments_cnt),
@@ -836,6 +838,7 @@ async def update_profile(
         hide_ip_location=bool(getattr(user, "hide_ip_location", False)),
         has_checked_in_today=has_checked_in,
         equipped_title=user.equipped_title,
+        desktop_pet_badge=(await get_desktop_pet_badges(db, [user.id])).get(user.id),
         continuous_checkin_days=last_checkin_days,
         likes_received_count=int(likes_cnt),
         comments_count=int(comments_cnt),

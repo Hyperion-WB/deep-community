@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { motion } from 'framer-motion';
 import { Navbar } from './components/Navbar';
 import { AnnouncementTicker, type AnnouncementItem } from './components/AnnouncementTicker';
@@ -22,8 +23,16 @@ import { syncMutedFromCloud } from './utils/muted';
 import { usePortalMode, syncPortalFromCloud } from './utils/portalMode';
 import { initCdn } from './utils/cdn';
 import { CollectionModalHost } from './components/CollectionModalHost';
-import { NotFoundGame } from './components/NotFoundGame';
 import { FestivalCelebration, type FestivalPayload } from './components/FestivalCelebration';
+
+const DesktopPet = React.lazy(() => import('./components/desktop-pet'));
+const desktopPetQuery = '(min-width: 768px) and (hover: hover) and (pointer: fine)';
+
+const desktopPetOptInKey = (userId: string) => `dcpet:manual-opt-in:v2:${userId}`;
+
+function readDesktopPetOptIn(userId: string) {
+  try { return window.localStorage.getItem(desktopPetOptInKey(userId)) === '1'; } catch { return false; }
+}
 
 // 路由级按需懒加载 (Code Splitting)，避免首页首包臃肿
 const PostDetailPopup = React.lazy(() =>
@@ -52,9 +61,30 @@ const PageFallback: React.FC = () => (
 const VALID_TABS = ['home', 'feedback', 'write', 'daily', 'chat', 'profile', 'admin', 'rules', 'legal', 'links', 'checkin', 'habit'];
 
 export const AppContent: React.FC = () => {
+  const [qrLoginToken] = useState(() => new URLSearchParams(window.location.search).get('qr_login'));
   const [user, setUser] = useState<UserProfile | null>(null);
   // 身份校验完成后才允许渲染游客门禁，避免已登录用户闪一下弹窗
   const [authChecked, setAuthChecked] = useState(false);
+  const [desktopPetSupported, setDesktopPetSupported] = useState(false);
+  const [desktopPetChoices, setDesktopPetChoices] = useState<Record<string, boolean>>({});
+  const desktopPetUserId = authChecked && user ? user.id : null;
+  const desktopPetEnabled = desktopPetUserId !== null &&
+    (desktopPetChoices[desktopPetUserId] ?? readDesktopPetOptIn(desktopPetUserId));
+  const canEnableDesktopPet = desktopPetSupported && Boolean(user);
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return;
+    const query = window.matchMedia(desktopPetQuery);
+    const update = () => setDesktopPetSupported(query.matches);
+    query.addEventListener('change', update);
+    update();
+    return () => query.removeEventListener('change', update);
+  }, []);
+  const changeDesktopPetPreference = (enabled: boolean) => {
+    if (desktopPetUserId === null || (enabled && !canEnableDesktopPet)) return;
+    const userId = desktopPetUserId;
+    try { window.localStorage.setItem(desktopPetOptInKey(userId), enabled ? '1' : '0'); } catch { /* storage disabled */ }
+    setDesktopPetChoices(choices => ({ ...choices, [userId]: enabled }));
+  };
   // 门户界面：默认经典版，登录后以服务端偏好为准，切换会长期保存
   const [portalMode] = usePortalMode();
   const [currentTab, setCurrentTab] = useState<string>(() => {
@@ -534,6 +564,7 @@ export const AppContent: React.FC = () => {
       void syncMutedFromCloud();
       // 账号级默认界面：换设备 / 重新登录后仍按服务端保存的选择展示
       void syncPortalFromCloud();
+      // 节日彩蛋：当天首次进入自动解锁并播放庆祝动画
       apiClient.get('/achievements/festival')
         .then((res) => {
           if (res.data?.active && res.data?.first_visit) setFestival(res.data);
@@ -880,7 +911,7 @@ export const AppContent: React.FC = () => {
     ? `profile-${selectedUsername}`
     : currentTab;
 
-  if (new URLSearchParams(window.location.search).has('qr_login')) return <QrLoginPage />;
+  if (qrLoginToken !== null) return <QrLoginPage token={qrLoginToken} authChecked={authChecked} />;
 
   return (
     // 背景交由 body 绘制，根容器透明，这样「背景质感」才能真正透出来
@@ -888,6 +919,7 @@ export const AppContent: React.FC = () => {
     // hidden 会把这一层变成滚动容器，导致内部所有 position: sticky（文章页左侧目录）失效，
     // 表现为「目录随页面一起滚走，必须回到顶部才能再次跳转」；clip 只裁剪不创建滚动容器。
     <div data-portal={portalMode} className="min-h-screen w-full max-w-full overflow-x-clip bg-transparent text-wb-text-primary flex flex-col antialiased">
+      {/* 隐藏彩蛋触发器（不渲染 UI） */}
 
       {/* 背景动效层（仅「闪光弹」质感时渲染） */}
       <BackgroundTextureLayer />
@@ -1100,6 +1132,11 @@ export const AppContent: React.FC = () => {
               {currentTab === 'profile' && (
                 <Profile
                   user={user}
+                  desktopPetPreference={desktopPetUserId !== null ? {
+                    enabled: desktopPetEnabled,
+                    canEnable: canEnableDesktopPet && Boolean(user),
+                    onChange: changeDesktopPetPreference,
+                  } : undefined}
                   targetUsername={selectedUsername}
                   onBack={() => {
                     setSelectedUsername(null);
@@ -1172,6 +1209,21 @@ export const AppContent: React.FC = () => {
 
       {/* 一键返回顶部悬浮按钮 */}
       <FloatingBackToTop />
+      {desktopPetUserId !== null && canEnableDesktopPet && desktopPetEnabled && createPortal(
+        <div className="dcpet-root-host">
+          <React.Suspense fallback={null}>
+            <DesktopPet
+              key={desktopPetUserId}
+              userId={desktopPetUserId}
+              onDisable={() => {
+                changeDesktopPetPreference(false);
+                toast.success('桌宠已关闭，可在个人主页的「偏好与隐私」中重新开启。');
+              }}
+            />
+          </React.Suspense>
+        </div>,
+        document.body,
+      )}
 
       {/* 登录/注册通行证弹窗 */}
       <AuthModal
@@ -1253,7 +1305,6 @@ export const App: React.FC = () => {
   // 把地址栏规范成 /404，避免"随便输个错路径才能进游戏"。
   const path = window.location.pathname;
   if (path !== '/' && path !== '/index.html') {
-    return <NotFoundGame />;
   }
   return (
     <ToastProvider>

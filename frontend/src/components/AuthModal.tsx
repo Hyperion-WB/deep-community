@@ -30,9 +30,10 @@ interface Props {
   isOpen: boolean;
   onClose: () => void;
   onSuccess: () => void;
+  allowQr?: boolean;
 }
 
-export const AuthModal: React.FC<Props> = ({ isOpen, onClose, onSuccess }) => {
+export const AuthModal: React.FC<Props> = ({ isOpen, onClose, onSuccess, allowQr = true }) => {
   const [tab, setTab] = useState<'login' | 'register'>('login');
   // 忘记密码视图：独立于登录/注册 tab，避免 SegmentedControl 出现第三项
   const [resetMode, setResetMode] = useState(false);
@@ -69,32 +70,39 @@ export const AuthModal: React.FC<Props> = ({ isOpen, onClose, onSuccess }) => {
   const [qrImage, setQrImage] = useState('');
   const [qrStatus, setQrStatus] = useState('pending');
   const [qrNonce, setQrNonce] = useState(0);
-  const qrCredentials = useRef<{ scan_token: string; exchange_token: string } | null>(null);
+  const qrCallbacks = useRef({ onSuccess, onClose });
+  useEffect(() => { qrCallbacks.current = { onSuccess, onClose }; }, [onSuccess, onClose]);
 
   useEffect(() => {
     if (!isOpen || !qrMode || tab !== 'login' || resetMode) return undefined;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancelSession: (() => void) | undefined;
     const createQr = async () => {
       try {
         const response = await apiClient.post('/auth/qr/create');
+        const credentials = { scan_token: response.data.scan_token, exchange_token: response.data.exchange_token };
+        cancelSession = () => { void apiClient.post('/auth/qr/cancel', credentials).catch(() => {}); };
+        if (stopped) { cancelSession(); return; }
+        const image = await QRCode.toDataURL(response.data.url, { width: 220, margin: 1, color: { dark: '#111827', light: '#ffffff' } });
         if (stopped) return;
-        qrCredentials.current = { scan_token: response.data.scan_token, exchange_token: response.data.exchange_token };
-        setQrImage(await QRCode.toDataURL(response.data.url, { width: 220, margin: 1, color: { dark: '#111827', light: '#ffffff' } }));
+        setQrImage(image);
         const poll = async () => {
-          if (stopped || !qrCredentials.current) return;
+          if (stopped) return;
           try {
-            const state = await apiClient.post('/auth/qr/status', qrCredentials.current);
+            const state = await apiClient.post('/auth/qr/status', credentials);
             if (stopped) return;
             setQrStatus(state.data.status);
-            if (state.data.status === 'scanned') setQrStatus('scanned');
             if (state.data.status === 'confirmed') {
-              const exchanged = await apiClient.post('/auth/qr/exchange', qrCredentials.current);
+              const exchanged = await apiClient.post('/auth/qr/exchange', credentials);
+              if (stopped) return;
+              cancelSession = undefined;
               localStorage.setItem('access_token', exchanged.data.access_token);
-              onSuccess();
-              onClose();
+              qrCallbacks.current.onSuccess();
+              qrCallbacks.current.onClose();
               return;
             }
+            if (!['pending', 'scanned'].includes(state.data.status)) return;
           } catch {
             if (!stopped) setQrStatus('expired');
             return;
@@ -112,11 +120,9 @@ export const AuthModal: React.FC<Props> = ({ isOpen, onClose, onSuccess }) => {
     return () => {
       stopped = true;
       if (timer) clearTimeout(timer);
-      const credentials = qrCredentials.current;
-      qrCredentials.current = null;
-      if (credentials) void apiClient.post('/auth/qr/cancel', credentials).catch(() => {});
+      cancelSession?.();
     };
-  }, [isOpen, qrMode, tab, resetMode, qrNonce, onSuccess, onClose]);
+  }, [isOpen, qrMode, tab, resetMode, qrNonce]);
 
   // 弹窗打开时探测可用登录方式与邮箱服务状态
   useEffect(() => {
@@ -376,7 +382,7 @@ export const AuthModal: React.FC<Props> = ({ isOpen, onClose, onSuccess }) => {
     <>
       <Modal open={isOpen} onClose={onClose} widthClass="max-w-md">
         <div className="relative p-6 overflow-y-auto">
-        {!resetMode && tab === 'login' && (
+        {allowQr && !resetMode && tab === 'login' && (
           <button type="button" onClick={() => setQrMode((value) => !value)}
             aria-label={qrMode ? '返回账号登录' : '扫码登录'}
             title={qrMode ? '返回账号登录' : '扫码登录'}

@@ -1,10 +1,27 @@
 """勋章定义种子与查询辅助"""
 
+from collections.abc import Iterable
 from typing import List, Tuple
+from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.models.desktop_pet import DesktopPet
 
 from sqlalchemy import select
 from app.core.database import AsyncSessionLocal
 from app.models.achievement import AchievementDef
+
+
+async def get_desktop_pet_badges(db: AsyncSession, user_ids: Iterable[UUID]) -> dict[UUID, int]:
+    """批量读取已佩戴的桌宠勋章，不读取桌宠的其它状态。"""
+    ids = set(user_ids)
+    if not ids:
+        return {}
+    result = await db.execute(
+        select(DesktopPet.user_id, DesktopPet.state["badge"]).where(DesktopPet.user_id.in_(ids))
+    )
+    return {user_id: badge for user_id, badge in result if type(badge) is int and 1 <= badge <= 7}
+
 
 # (code, name, subtitle, description, icon, series, tier, target)
 SERIES_SEEDS: List[Tuple[str, str, str, str, str, str, int, int]] = []

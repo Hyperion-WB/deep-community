@@ -23,6 +23,7 @@ import { apiClient } from '../../api/client';
 import type { CommentItem, UserProfile } from '../../types';
 import { UserAvatar } from '../../components/UserAvatar';
 import { LevelBadge } from '../../components/LevelBadge';
+import { DesktopPetBadge } from '../../components/MedalIcon';
 import { ReactionPicker, type ReactionCounts } from '../../components/ReactionPicker';
 import { EmojiStickerPanel } from '../../components/EmojiStickerPanel';
 import { CommentMedia } from '../../components/CommentMedia';
@@ -1000,6 +1001,7 @@ export const CommentDrawer: React.FC<Props> = ({
                                 {item.author_nickname || item.author_username}
                               </span>
                               {item.author_level !== undefined && <LevelBadge level={item.author_level} size="sm" />}
+                              <DesktopPetBadge level={item.author_desktop_pet_badge} />
                             </div>
                           )}
                           {isPostAuthor && !item.is_anonymous && (
@@ -1187,6 +1189,7 @@ export const CommentDrawer: React.FC<Props> = ({
                                               {reply.author_level !== undefined && (
                                                 <LevelBadge level={reply.author_level} size="sm" />
                                               )}
+                                              <DesktopPetBadge level={reply.author_desktop_pet_badge} />
                                             </div>
                                           )}
                                           {isReplyAuthorPostAuthor && !reply.is_anonymous && (

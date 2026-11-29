@@ -115,6 +115,7 @@ class UserProfileResponse(BaseModel):
     is_online: bool = False  # 90 秒内有认证活动；开启隐私隐藏时对他人恒为 False
     has_checked_in_today: bool = False
     equipped_title: Optional[str] = None
+    desktop_pet_badge: Optional[int] = None
     continuous_checkin_days: int = 0
     likes_received_count: int = 0
     comments_count: int = 0

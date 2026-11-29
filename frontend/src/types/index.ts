@@ -40,6 +40,7 @@ export interface UserProfile {
   is_online?: boolean;
   has_checked_in_today?: boolean;
   equipped_title?: string | null;
+  desktop_pet_badge?: number | null;
   continuous_checkin_days?: number;
   likes_received_count?: number;
   comments_count?: number;
@@ -170,6 +171,7 @@ export interface CommentItem {
   author_nickname?: string;
   author_avatar?: string;
   author_level?: number;
+  author_desktop_pet_badge?: number | null;
   /** 该主楼下回复总数（首屏只带前 2 条，其余按需拉取） */
   reply_total?: number;
   replies: CommentItem[];

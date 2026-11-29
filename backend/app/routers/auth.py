@@ -35,6 +35,7 @@ from app.schemas.user import (
     PasswordForgotRequest,
     PasswordResetRequest,
 )
+from app.services.achievement_service import get_desktop_pet_badges
 from app.services.anon_service import get_remaining_anon_quota
 from app.services.ip_service import extract_client_ip, resolve_ip_location
 from app.services.email_service import (
@@ -123,6 +124,8 @@ async def qr_scan(
         raise HTTPException(status_code=409, detail="该登录请求已确认")
     if row["status"] == "consumed":
         raise HTTPException(status_code=410, detail="该登录请求已使用")
+    if row["status"] == "cancelled":
+        raise HTTPException(status_code=410, detail="该登录请求已取消，请重新扫描")
     bound = row.get("user_id")
     if bound and (not user or str(bound) != str(user.id)):
         raise HTTPException(status_code=409, detail="该二维码已被其他账号扫描")
@@ -1278,6 +1281,7 @@ async def get_me(user: User = Depends(get_current_user), db: AsyncSession = Depe
         level=user.level,
         experience=user.experience,
         equipped_title=user.equipped_title,
+        desktop_pet_badge=(await get_desktop_pet_badges(db, [user.id])).get(user.id),
         active_days=user.active_days,
         created_at=user.created_at,
         remaining_anon_quota=remaining_quota,

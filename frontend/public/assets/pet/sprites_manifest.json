@@ -1,0 +1,277 @@
+{
+  "angry_pout": {
+    "file": "angry_pout.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "drag_dangle": {
+    "file": "drag_dangle.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "drink_coffee": {
+    "file": "drink_coffee.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "eat_dizzy": {
+    "file": "eat_dizzy.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "eat_happy": {
+    "file": "eat_happy.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "fortune_shake": {
+    "file": "fortune_shake.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "game_net": {
+    "file": "game_net.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "idle": {
+    "file": "idle.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "jump_cheer": {
+    "file": "jump_cheer.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "shy_happy": {
+    "file": "shy_happy.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "sleep": {
+    "file": "sleep.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "walk": {
+    "file": "walk.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "work_barista": {
+    "file": "work_barista.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "work_cleaner": {
+    "file": "work_cleaner.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "work_coder": {
+    "file": "work_coder.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "work_delivery": {
+    "file": "work_delivery.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12
+  },
+  "idle_glasses": {
+    "file": "idle_glasses.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": false
+  },
+  "idle_music": {
+    "file": "idle_music.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": false,
+    "loopCount": 2
+  },
+  "idle_peek": {
+    "file": "idle_peek.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": false
+  },
+  "idle_phone": {
+    "file": "idle_phone.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": false,
+    "loopCount": 2
+  },
+  "idle_poke_ground": {
+    "file": "idle_poke_ground.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": false,
+    "loopCount": 2
+  },
+  "idle_stretch": {
+    "file": "idle_stretch.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": false
+  },
+  "react_404": {
+    "file": "react_404.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": false
+  },
+  "react_copy": {
+    "file": "react_copy.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": false
+  },
+  "react_cry": {
+    "file": "react_cry.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": true
+  },
+  "react_pet_head": {
+    "file": "react_pet_head.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": false
+  },
+  "rps_ready": {
+    "file": "rps_ready.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": true
+  },
+  "work_guard": {
+    "file": "work_guard.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": true
+  },
+  "work_miner": {
+    "file": "work_miner.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": true
+  },
+  "work_ops": {
+    "file": "work_ops.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": true
+  },
+  "work_streamer": {
+    "file": "work_streamer.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": true
+  },
+  "zen_pray": {
+    "file": "zen_pray.webp",
+    "frames": 36,
+    "cols": 6,
+    "rows": 6,
+    "frameSize": 240,
+    "fps": 12,
+    "loop": true
+  }
+}

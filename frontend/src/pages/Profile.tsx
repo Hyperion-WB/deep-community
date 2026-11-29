@@ -53,6 +53,7 @@ import { apiClient } from '../api/client';
 import type { UserProfile, PostSimple, BlockedUserItem } from '../types';
 import { MyReports } from '../components/MyReports';
 import { LevelBadge } from '../components/LevelBadge';
+import { DesktopPetBadge } from '../components/MedalIcon';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { CustomDropdown } from '../components/CustomDropdown';
 import { UserAvatar } from '../components/UserAvatar';
@@ -85,6 +86,7 @@ interface Props {
   onStartChat?: (targetUserId: string, targetUsername: string) => void;
   onRequireAuth?: () => void;
   onSelectUser?: (username: string) => void;
+  desktopPetPreference?: { enabled: boolean; canEnable: boolean; onChange: (enabled: boolean) => void };
 }
 
 const PRESET_AVATARS = [
@@ -198,6 +200,7 @@ const ProfileIdentity = ({ profile, own = false, hideIpLocation = false, onPrevi
             </span>
           )}
           <LevelBadge level={profile.level} status={profile.status} role={profile.role} size="sm" />
+          <DesktopPetBadge level={profile.desktop_pet_badge} />
           {profile.equipped_title && (
             <span className="inline-flex min-w-0 items-center gap-1 rounded-capsule border border-wb-border-subtle bg-wb-bg-subtle px-2 py-0.5 text-xs font-semibold text-wb-text-primary">
               <Sparkles className="h-3 w-3 shrink-0 text-wb-warn" aria-hidden="true" />
@@ -253,6 +256,7 @@ export const Profile: React.FC<Props> = ({
   onStartChat,
   onRequireAuth,
   onSelectUser,
+  desktopPetPreference,
 }) => {
   const toast = useToast();
   const [portalMode, changePortalMode] = usePortalMode();
@@ -2667,6 +2671,32 @@ export const Profile: React.FC<Props> = ({
                 </h3>
               </div>
 
+              {desktopPetPreference && (
+                <>
+                  <div className="py-2 flex items-center justify-between gap-4">
+                    <div className="min-w-0 space-y-0.5">
+                      <span id="profile-desktop-pet-label" className="block text-xs font-semibold text-wb-text-primary">桌面宠物</span>
+                      <p id="profile-desktop-pet-description" className="text-2xs text-wb-text-muted leading-relaxed">
+                        {!desktopPetPreference.canEnable ? '桌宠仅在支持鼠标悬停和精确指针的桌面窗口中显示。' : '默认关闭。桌宠会使用本站已有的状态、动作与动画；普通账号通过活动赚取 DC 和购买食物，超级管理员保留测试特权。此偏好仅保存在当前浏览器。'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={desktopPetPreference.enabled}
+                      aria-labelledby="profile-desktop-pet-label"
+                      aria-describedby="profile-desktop-pet-description"
+                      disabled={!desktopPetPreference.enabled && !desktopPetPreference.canEnable}
+                      onClick={() => desktopPetPreference.onChange(!desktopPetPreference.enabled)}
+                      className={`wb-pressable relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border border-wb-border-subtle p-0.5 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-wb-text-primary disabled:cursor-not-allowed disabled:opacity-50 ${desktopPetPreference.enabled ? 'bg-wb-text-primary' : 'bg-wb-bg-subtle'}`}
+                    >
+                      <span aria-hidden="true" className={`h-4 w-4 rounded-full shadow transition-transform ${desktopPetPreference.enabled ? 'translate-x-5 bg-wb-bg-page' : 'bg-wb-text-muted'}`} />
+                    </button>
+                  </div>
+                  <div className="h-px bg-wb-border-subtle" />
+                </>
+              )}
+
               {/* 默认门户界面：账号级持久化，换设备 / 重新登录仍生效 */}
               <div className="py-2 flex items-center justify-between gap-4">
                 <div className="space-y-0.5 min-w-0">
@@ -2720,6 +2750,7 @@ export const Profile: React.FC<Props> = ({
                   />
                 </button>
               </div>
+
 
               <div className="h-px bg-wb-border-subtle" />
 

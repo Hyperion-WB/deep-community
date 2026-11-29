@@ -26,6 +26,7 @@ import { UserAvatar } from '../components/UserAvatar';
 import { PostCardSkeleton } from '../components/Skeleton';
 import { useToast } from '../components/Toast';
 import { FriendLinksCard } from '../components/FriendLinksCard';
+import { DiscoveryPagination } from '../components/DiscoveryPagination';
 import { formatEast8Date, getSmartDailyTitle } from '../utils/format';
 
 export interface ProHomeProps {
@@ -117,6 +118,8 @@ export const ProHome: React.FC<ProHomeProps> = ({
   const PAGE_SIZE_PAGED = 30;      // 分页：一页多显示一些，避免每页只有十几条
   const pageSize = infinite ? PAGE_SIZE_INFINITE : PAGE_SIZE_PAGED;
   const totalPages = Math.max(1, Math.ceil(displayTotal / PAGE_SIZE_PAGED));
+  const paginationTotal = streamTab === 'following' ? 0 : displayTotal;
+  const paginationPages = Math.max(1, Math.ceil(paginationTotal / PAGE_SIZE_PAGED));
 
   // 设置页「首页无限滚动」开关与经典版共用偏好键，这里同步外部变更
   useEffect(() => {
@@ -216,8 +219,8 @@ export const ProHome: React.FC<ProHomeProps> = ({
 
   // 加载主列表数据
   const fetchPosts = async (page: number, append = false) => {
-    if (page === 1) setIsFetchingPosts(true);
-    else setLoadingMore(true);
+    setIsFetchingPosts(true);
+    if (append) setLoadingMore(true);
 
     try {
       // 专业版复用当前项目的文章列表契约：sort_by + 服务端 X-Total-Count，
@@ -253,6 +256,13 @@ export const ProHome: React.FC<ProHomeProps> = ({
       setLoadingMore(false);
     }
   };
+
+  useEffect(() => {
+    if (infinite || currentPage <= totalPages) return;
+    setCurrentPage(totalPages);
+    void fetchPosts(totalPages, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentPage, totalPages, infinite]);
 
   // 首次进入首页时拉第一页；之后从文章详情 / 其它 tab 返回不再重拉，
   // 列表内容、分页位置与滚动位置都原样保留（与经典版一致）
@@ -775,23 +785,13 @@ export const ProHome: React.FC<ProHomeProps> = ({
                 </div>
               )}
 
-              {/* 分页模式：一页 30 条，页码导航 */}
-              {!infinite && posts.length > 0 && (
-                <div className="py-4 flex items-center justify-center gap-3 border-t border-wb-border-subtle/50">
-                  <button type="button" disabled={currentPage <= 1 || isFetchingPosts}
-                    onClick={() => { const p = currentPage - 1; setCurrentPage(p); void fetchPosts(p, false); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
-                    className="h-7 px-2.5 rounded-md bg-wb-bg-subtle border border-wb-border-subtle text-3xs font-semibold text-wb-text-secondary hover:text-wb-text-primary disabled:opacity-40">
-                    上一页
-                  </button>
-                  <span className="text-3xs font-mono text-wb-text-muted">
-                    第 {currentPage} / {totalPages} 页 · 共 {displayTotal} 篇
-                  </span>
-                  <button type="button" disabled={currentPage >= totalPages || isFetchingPosts}
-                    onClick={() => { const p = currentPage + 1; setCurrentPage(p); void fetchPosts(p, false); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
-                    className="h-7 px-2.5 rounded-md bg-wb-bg-subtle border border-wb-border-subtle text-3xs font-semibold text-wb-text-secondary hover:text-wb-text-primary disabled:opacity-40">
-                    下一页
-                  </button>
-                </div>
+              {!infinite && streamTab === 'all' && posts.length > 0 && (
+                <DiscoveryPagination page={currentPage} totalPages={paginationPages} totalPosts={paginationTotal}
+                  busy={isFetchingPosts} onPageChange={(page) => {
+                    setCurrentPage(page);
+                    void fetchPosts(page, false);
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }} />
               )}
             </>
           ) : isFetchingPosts ? (
