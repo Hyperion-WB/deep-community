@@ -1,0 +1,230 @@
+.wb-novel-reader {
+  --novel-bg: var(--wb-bg-page, #fbfaf6);
+  --novel-ink: var(--wb-text-primary, #24221e);
+  --novel-muted: var(--wb-text-secondary, #655e52);
+  --novel-line: color-mix(in srgb, var(--novel-ink) 16%, transparent);
+  --novel-accent: #99704a;
+  position: fixed;
+  inset: 0;
+  z-index: 110;
+  display: flex;
+  flex-direction: column;
+  background: var(--novel-bg);
+  color: var(--novel-ink);
+  color-scheme: light dark;
+  animation: wb-novel-arrive 180ms ease-out;
+}
+.wb-novel-reader [hidden] { display: none !important; }
+.wb-novel-reader[data-measure="narrow"] .wb-novel-page { max-width: 36rem; }
+.wb-novel-reader[data-measure="wide"] .wb-novel-page { max-width: 54rem; }
+.wb-novel-reader[data-focus="true"] .wb-novel-top { border-bottom-color: transparent; }
+.wb-novel-reader[data-focus="true"] .wb-novel-bottom { opacity: .82; }
+.wb-novel-reader[data-palette="paper"] {
+  --novel-bg: #f6edde;
+  --novel-ink: #34291f;
+  --novel-muted: #665644;
+  color-scheme: light;
+}
+.wb-novel-reader[data-palette="night"] {
+  --novel-bg: #191817;
+  --novel-ink: #e7dfd0;
+  --novel-muted: #b7aa98;
+  --novel-accent: #dcb17c;
+  color-scheme: dark;
+}
+@keyframes wb-novel-arrive { from { opacity: .65; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .wb-novel-reader { animation: none; } }
+.wb-novel-top, .wb-novel-bottom { flex: none; background: var(--novel-bg); z-index: 1; }
+.wb-novel-top { position: relative; padding-top: env(safe-area-inset-top, 0px); border-bottom: 1px solid var(--novel-line); }
+.wb-novel-bottom { padding-bottom: env(safe-area-inset-bottom, 0px); }
+.wb-novel-row {
+  box-sizing: border-box;
+  margin: 0 auto;
+  max-width: 46rem;
+  padding: 4px max(8px, env(safe-area-inset-right, 0px)) 4px max(8px, env(safe-area-inset-left, 0px));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+}
+.wb-novel-row strong {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: .875rem;
+}
+.wb-novel-row strong svg { flex: none; }
+.wb-novel-row strong span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-novel-reader button:not(.wb-novel-image), .wb-novel-options summary {
+  min-height: 44px;
+  border-radius: 12px;
+  padding: 0 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  font-size: .8125rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.wb-novel-reader button:focus-visible, .wb-novel-options summary:focus-visible { outline: 2px solid var(--novel-accent); outline-offset: 1px; }
+.wb-novel-reader button:disabled { opacity: .42; cursor: default; }
+.wb-novel-reader button[aria-pressed="true"], .wb-novel-options[open] summary {
+  background: color-mix(in srgb, var(--novel-ink) 10%, transparent);
+}
+@media (hover: hover) {
+  .wb-novel-reader button:not(:disabled):hover, .wb-novel-options summary:hover { background: color-mix(in srgb, var(--novel-ink) 7%, transparent); }
+}
+.wb-novel-options summary { list-style: none; }
+.wb-novel-options summary::-webkit-details-marker { display: none; }
+.wb-novel-settings {
+  position: absolute;
+  top: 100%;
+  inset-inline: 0;
+  max-width: 27rem;
+  margin-inline: auto;
+  max-height: min(65dvh, 28rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 12px 16px;
+  border: 1px solid var(--novel-line);
+  border-radius: 0 0 16px 16px;
+  box-shadow: 0 10px 25px #0002;
+  background: var(--novel-bg);
+}
+.wb-novel-setting-title { display:flex; justify-content:space-between; align-items:center; }
+.wb-novel-settings fieldset { display:flex; gap: 4px; flex-wrap:wrap; margin: 0 0 8px; }
+.wb-novel-settings legend { color: var(--novel-muted); font-size: .8rem; }
+.wb-novel-settings fieldset button { padding-inline: 11px !important; }
+.wb-novel-auto { display: flex; align-items: center; gap: 8px; min-height: 44px; font-size: .8125rem; }
+.wb-novel-track { height: 2px; background: var(--novel-line); overflow: hidden; }
+.wb-novel-track span { display: block; height: 2px; background: var(--novel-accent); transform: scaleX(0); transform-origin: left; }
+.wb-novel-bottom output { min-width: 2.4rem; text-align: center; font-size: .75rem; color: var(--novel-muted); font-variant-numeric: tabular-nums; }
+.wb-novel-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.wb-novel-page {
+  box-sizing: border-box;
+  max-width: 44rem;
+  margin: 0 auto;
+  padding: clamp(24px, 6vw, 60px) max(21px, env(safe-area-inset-right, 0px)) 32px max(21px, env(safe-area-inset-left, 0px));
+  overflow-wrap: anywhere;
+}
+.wb-novel-chapter p { color: var(--novel-muted); font-size: .82rem; margin-bottom: 9px; }
+.wb-novel-chapter h1 { font-size: clamp(1.55rem, 5vw, 2.1rem); font-weight: 650; line-height: 1.3; margin-bottom: 1.25em; }
+.wb-novel-reader .wb-novel-prose {
+  color: var(--novel-ink);
+  font-family: "Songti SC", "Noto Serif CJK SC", SimSun, Georgia, serif;
+  font-size: var(--novel-size);
+  line-height: var(--novel-leading);
+}
+[data-face="sans"] .wb-novel-prose { font-family: system-ui, sans-serif; }
+.wb-novel-prose p, .wb-novel-prose ul, .wb-novel-prose ol, .wb-novel-prose blockquote { margin-block: 0 .85em; }
+.wb-novel-prose ul, .wb-novel-prose ol { padding-inline-start: 1.4em; }
+.wb-novel-prose ul { list-style: disc; }
+.wb-novel-prose ol { list-style: decimal; }
+.wb-novel-prose h2, .wb-novel-prose h3, .wb-novel-prose h4 { margin-block: 1em .45em; font-weight: 650; }
+.wb-novel-prose blockquote { border-inline-start: 2px solid var(--novel-line); padding-inline-start: .8em; color: var(--novel-muted); }
+.wb-novel-prose a { text-decoration: underline; text-underline-offset: .18em; }
+.wb-novel-prose pre, .wb-novel-prose table { display: block; max-width: 100%; overflow: auto; }
+.wb-novel-prose td, .wb-novel-prose th { border: 1px solid var(--novel-line); padding: .3em .5em; }
+.wb-novel-prose pre { padding: .7em; border: 1px solid var(--novel-line); font-size: .82em; }
+.wb-novel-plain span { display: block; white-space: pre-wrap; }
+.wb-novel-image { display: inline-block; width: auto; max-width: 100%; cursor: zoom-in; }
+.wb-novel-image img { max-width: 100%; max-height: 65dvh; object-fit: contain; border-radius: 10px; }
+.wb-novel-end { margin-top: 28px; padding-top: 15px; border-top: 1px solid var(--novel-line); display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; color: var(--novel-muted); }
+@media (max-width: 430px) { .wb-novel-wide { display: none; } .wb-novel-bottom svg { display: none; } }
+.wb-novel-top .wb-novel-tool { min-width: 44px; padding-inline: 4px; }
+.wb-novel-top .wb-novel-tool[aria-expanded="true"] { background: color-mix(in srgb, var(--novel-ink) 10%, transparent); }
+.wb-novel-top strong { flex: 1; }
+.wb-novel-search {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 46rem;
+  padding: 3px max(8px, env(safe-area-inset-right, 0px)) 4px max(8px, env(safe-area-inset-left, 0px));
+  margin: auto;
+}
+.wb-novel-search input {
+  min-width: 0;
+  min-height: 40px;
+  flex: 1;
+  border: 1px solid var(--novel-line);
+  border-radius: 10px;
+  padding: 0 9px;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+}
+.wb-novel-search input:focus-visible { outline: 2px solid var(--novel-accent); }
+.wb-novel-search button { min-width: 39px; }
+.wb-novel-hit-count { white-space: nowrap; font-variant-numeric: tabular-nums; font-size: .74rem; color: var(--novel-muted); }
+::highlight(wb-novel-hit) { background: #f5d172; color: #282014; }
+.wb-novel-hit-fallback { outline: 2px solid var(--novel-accent); outline-offset: 3px; border-radius: 4px; }
+.wb-novel-bookmarks p { font-size: .82rem; color: var(--novel-muted); margin-block: 2px 10px; }
+.wb-novel-bookmarks .wb-novel-add-mark {
+  background: color-mix(in srgb, var(--novel-ink) 9%, transparent);
+  padding-inline: 12px;
+  margin-bottom: 8px;
+}
+.wb-novel-marks li {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  border-top: 1px solid var(--novel-line);
+}
+.wb-novel-bookmarks .wb-novel-mark-link {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  white-space: normal;
+  text-align: left;
+  padding: 7px;
+  overflow-wrap: anywhere;
+}
+.wb-novel-mark-link span {
+  max-width: 100%;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--novel-muted);
+}
+.wb-novel-bottom { position: relative; }
+.wb-novel-seek {
+  position: absolute;
+  z-index: 2;
+  inset-inline: 10px;
+  bottom: calc(100% + 8px);
+  width: min(calc(100% - 20px), 30rem);
+  box-sizing: border-box;
+  margin-inline: auto;
+  padding: 8px 14px;
+  background: var(--novel-bg);
+  color: var(--novel-ink);
+  border: 1px solid var(--novel-line);
+  border-radius: 16px;
+  box-shadow: 0 8px 26px #0003;
+}
+.wb-novel-seek label { display: grid; gap: 3px; font-size: .84rem; color: var(--novel-muted); }
+.wb-novel-seek input { width: 100%; min-height: 38px; accent-color: var(--novel-accent); }
+.wb-novel-seek-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.wb-novel-seek-actions button { border: 1px solid var(--novel-line); margin-bottom: 4px; }
+.wb-novel-bottom button:has(output) { min-width: 44px; }
+.wb-novel-notice {
+  position: absolute;
+  pointer-events: none;
+  inset-inline: 8px;
+  bottom: calc(100% + 8px);
+  width: fit-content;
+  margin: auto;
+  padding: 4px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--novel-line);
+  background: var(--novel-bg);
+  color: var(--novel-ink);
+  font-size: .78rem;
+  text-align: center;
+}

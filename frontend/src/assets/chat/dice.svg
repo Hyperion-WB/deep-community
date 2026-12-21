@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 120" preserveAspectRatio="none" fill="none">
+<defs>
+ <pattern id="felt" width="6" height="6" patternUnits="userSpaceOnUse"><path d="M1 1l2 2m0 0l2-2" stroke="#9cf6d4" opacity=".09"/></pattern>
+ <g id="die" stroke="#f8da88" stroke-width="2" stroke-linejoin="round">
+   <path d="M0 0L36-19L72 0L36 19ZM0 0V42L36 62V19ZM36 19V62L72 42V0Z"/>
+   <g fill="#f8da88" stroke="none"><ellipse cx="36" rx="6" ry="3.5"/>
+   <g transform="skewY(28)"><circle cx="9" cy="11" r="3.6"/><circle cx="27" cy="31" r="3.6"/><circle cx="18" cy="21" r="3.6"/></g>
+   <g transform="translate(36 19) skewY(-28)"><circle cx="9" cy="11" r="3.6"/><circle cx="27" cy="31" r="3.6"/><circle cx="27" cy="11" r="3.6"/><circle cx="9" cy="31" r="3.6"/></g></g>
+ </g>
+</defs>
+<path fill="url(#felt)" d="M0 0h360v120H0z"/>
+<g stroke="#dbbc74" opacity=".68"><circle cx="284" cy="61" r="83"/><circle cx="284" cy="61" r="75" stroke-dasharray="2 5"/><circle cx="284" cy="61" r="66"/><path d="M0 9h156l14 14h39M0 111h156l14-14h39"/></g>
+<use href="#die" transform="translate(259 50) rotate(-20) scale(.92)"/><use href="#die" transform="translate(211 65) rotate(17) scale(.5)" opacity=".65"/>
+<path fill="#ffe7a1" d="M240 14l3 9 9 3-9 3-3 9-3-9-9-3 9-3zm91 57 2 7 7 2-7 2-2 7-2-7-7-2 7-2z"/>
+</svg>

@@ -60,7 +60,7 @@ AI_KEYS = {
     "ai_emotion_intensity": "50",   # 情绪强度 0-100，影响 emoji / 感叹号 / 句长
     # ---- 趣味 ----
     "ai_mood_enabled": "1",         # 每日心情
-    "ai_fun_enabled": "1",          # 口头禅 + 周四彩蛋联动
+    "ai_fun_enabled": "1",          # 口头禅与心情
 }
 
 # 8 种情感：每种都有「必须做 / 禁止做 / 示范」，不再是换一个形容词那么微弱。
@@ -138,7 +138,6 @@ DAILY_MOODS = [
     "周末前夜，注意力只剩三格电",
     "认真模式，想把每句话都说准",
 ]
-THURSDAY_MOOD = "疯狂星期四限定心情：满脑子都是 V 我 50，但绝不硬蹭无关话题"
 
 
 def daily_mood() -> str:
@@ -147,8 +146,6 @@ def daily_mood() -> str:
     from datetime import datetime, timedelta, timezone
 
     now = datetime.now(timezone(timedelta(hours=8)))
-    if now.weekday() == 3:
-        return THURSDAY_MOOD
     seed = now.date().isoformat().encode()
     return DAILY_MOODS[int(hashlib.md5(seed).hexdigest(), 16) % len(DAILY_MOODS)]
 
@@ -241,7 +238,7 @@ async def load_ai_config(db: AsyncSession) -> Dict[str, str]:
     return cfg
 
 
-async def save_ai_config(db: AsyncSession, values: Dict[str, Any]) -> Dict[str, str]:
+async def save_ai_config(db: AsyncSession, values: Dict[str, Any], *, commit: bool = True) -> Dict[str, str]:
     for k, v in values.items():
         if k not in AI_KEYS or v is None:
             continue
@@ -251,7 +248,10 @@ async def save_ai_config(db: AsyncSession, values: Dict[str, Any]) -> Dict[str, 
             row.value = text
         else:
             db.add(SystemSetting(key=k, value=text, description="AI 管理配置"))
-    await db.commit()
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
     return await load_ai_config(db)
 
 
@@ -319,11 +319,12 @@ async def chat_completion(cfg: Dict[str, str], messages: List[Dict[str, str]]) -
         raise RuntimeError("模型返回格式异常")
 
 
-async def get_ai_user(db: AsyncSession, cfg: Dict[str, str]) -> Optional[User]:
+async def get_ai_user(db: AsyncSession, cfg: Dict[str, str], *, commit: bool = True, sync_avatar: bool = False) -> Optional[User]:
     """AI 机器人账号：is_bot=True，不能登录。名称/头像可在管理端改。"""
     name = (cfg.get("ai_user_name") or "AI 小助手").strip()[:30]
     avatar = (cfg.get("ai_user_avatar") or "").strip()[:500]
-    user = (await db.execute(select(User).where(User.is_bot.is_(True)).limit(1))).scalar_one_or_none()
+    user = (await db.execute(select(User).where(User.is_bot.is_(True))
+                              .order_by((User.username == "ai_companion").desc(), User.created_at.asc()).limit(1))).scalar_one_or_none()
     if not user:
         import secrets
         import uuid as _uuid
@@ -340,17 +341,20 @@ async def get_ai_user(db: AsyncSession, cfg: Dict[str, str]) -> Optional[User]:
             is_bot=True,
         )
         db.add(user)
-        await db.commit()
-        await db.refresh(user)
+        if commit:
+            await db.commit()
+            await db.refresh(user)
+        else:
+            await db.flush()
     else:
         changed = False
         if name and user.nickname != name:
             user.nickname = name
             changed = True
-        if avatar and user.avatar_url != avatar:
-            user.avatar_url = avatar
+        if (avatar or sync_avatar) and user.avatar_url != (avatar or None):
+            user.avatar_url = avatar or None
             changed = True
-        if changed:
+        if changed and commit:
             await db.commit()
     return user
 

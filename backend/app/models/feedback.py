@@ -47,6 +47,8 @@ class Feedback(Base):
     
     # v2：数据驱动子分区 / 草稿 / 撤回
     category = Column(String(32), nullable=False, default="other", server_default="other")
+    priority = Column(String(8), nullable=True)
+    duplicate_of = Column(UUID(as_uuid=True), ForeignKey("feedbacks.id", ondelete="SET NULL"), nullable=True, index=True)
     is_draft = Column(Boolean, nullable=False, default=False, server_default="false")
     withdrawn_at = Column(DateTime(timezone=True), nullable=True)
 
@@ -78,6 +80,8 @@ class FeedbackCategory(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     parent_type = Column(String(16), nullable=False)
+    owner_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    priority = Column(String(8), nullable=False, default="medium", server_default="medium")
     name = Column(String(32), nullable=False)
     sort = Column(Integer, nullable=False, default=0, server_default="0")
     active = Column(Boolean, nullable=False, default=True, server_default="true")
@@ -85,3 +89,13 @@ class FeedbackCategory(Base):
     __table_args__ = (
         UniqueConstraint("parent_type", "name", name="uq_feedback_category"),
     )
+
+
+class FeedbackComment(Base):
+    __tablename__ = "feedback_comments"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    feedback_id = Column(UUID(as_uuid=True), ForeignKey("feedbacks.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    content = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)

@@ -1,15 +1,21 @@
+import { TopicControls } from '../../components/TopicControls';
+import { motionScroll } from '../../utils/motion';
 import { CommentDrawer, type CommentFontSize } from './CommentDrawer';
-import React, { useEffect, useState, useRef, useMemo } from 'react';
+import React, { lazy, Suspense, useEffect, useLayoutEffect, useState, useRef, useMemo } from 'react';
+import { precompressImage, validateUploadFile } from '../../utils/imageCompress';
+import { prefetchComments } from '../../utils/commentCache';
 import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
+import { remarkRichTypography } from '../../utils/richMarkdown';
 import { ArrowLeft, ArrowUp, SmilePlus, Clock, SlidersHorizontal, Tag, Heart, Eye, ShieldAlert, BarChart3, Bookmark, Share2, Edit3, Trash2, Archive, CornerDownRight, Pin, Lock, Unlock, Maximize2, Minimize2, Sparkles, ExternalLink, ChevronDown, MessageSquare, Quote, Copy, RefreshCw, ListFilter, ChevronRight, ImagePlus } from 'lucide-react';
 import { apiClient } from '../../api/client';
 import { trimUrlEnding } from '../../components/ExternalLinkModal';
 import { thumbUrl, thumbSrcSet } from '../../utils/thumb';
 import { Modal } from '../../components/Modal';
-import type { PostDetail as PostDetailType, CommentItem, PollDetail, UserProfile } from '../../types';
+import { CustomDropdown } from '../../components/CustomDropdown';
+import type { PostDeclaration, PostDetail as PostDetailType, CommentItem, PollDetail, UserProfile } from '../../types';
 import { LevelBadge } from '../../components/LevelBadge';
 import { CodeBlock } from '../../components/CodeBlock';
 import { UserAvatar } from '../../components/UserAvatar';
@@ -31,18 +37,33 @@ import { mdTableComponents } from '../../utils/mdComponents';
 import { useScrollVisibility } from '../../hooks/useScrollVisibility';
 import { buildTocFromMarkdown } from '../../utils/heading';
 import { ImageLightbox } from '../../components/ImageLightbox';
-import { SafeImage } from '../../components/SafeImage';
+import { ReadingImage } from '../../components/ReadingImage';
 import { QaBountyCard, type QaState } from '../../components/QaBountyCard';
 import { acquireScrollLock } from '../../utils/overlay';
 import { readPosition, savePosition } from '../../utils/readingPosition';
 import { openCollectionModal, onCollectionChanged } from '../../utils/collection';
+import { useChapterPosition } from './useChapterPosition';
 import { AddToSeriesButton } from '../../components/AddToSeriesButton';
 import { MobileTocSheet } from '../../components/MobileTocSheet';
+import { BookCover } from '../../components/BookCover';
+import { BookChapterList } from '../../components/BookChapterList';
+import { chapterTitle, type BookDetail } from '../../types/books';
+import { NovelReader, readNovelPrefs, writeNovelPrefs, type NovelPrefs } from './NovelReader';
+import { captureNovelAnchor, restoreNovelAnchor, type NovelAnchor, type ParagraphBookmark } from './novelLocations';
 
+const RichTextEditor = lazy(() => import('../../components/RichTextEditor'));
+
+function postMarkdown(post: PostDetailType | null) {
+  const content = post?.content_md || '';
+  return post?.content_type === 'plain' ? content.replace(/[!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~]/g, '\\$&') : content;
+}
 
 // 旧内嵌评论区专用组件已移除，统一由 CommentDrawer 承担
 
 export interface PostDetailPopupProps {
+  resume?: boolean;
+  continueNovel?: boolean;
+  novelEntryBookmark?: ParagraphBookmark;
   postId: string;
   targetCommentId?: string | null;
   commentFocusSeq?: number;
@@ -51,32 +72,65 @@ export interface PostDetailPopupProps {
   user: UserProfile | null;
   onBack: () => void;
   onSelectPost?: (postId: string) => void;
+  onOpenBook?: (bookId: string) => void;
+  onReadChapter?: (postId: string, keepNovel?: boolean, bookmark?: ParagraphBookmark) => void;
   onRequireAuth: () => void;
   onSelectUser?: (username: string) => void;
   onToggleMode?: () => void;
 }
 
-export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, targetCommentId, commentFocusSeq = 0, commentsAutoOpenToken = null, onConsumeAutoOpen, user, onBack, onRequireAuth, onSelectUser, onSelectPost, onToggleMode }) => {
+export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, resume, continueNovel, novelEntryBookmark, targetCommentId, commentFocusSeq = 0, commentsAutoOpenToken = null, onConsumeAutoOpen, user, onBack, onRequireAuth, onSelectUser, onSelectPost, onOpenBook, onReadChapter, onToggleMode }) => {
   const confirm = useConfirm();
   const [post, setPost] = useState<PostDetailType | null>(null);
+  const [book, setBook] = useState<BookDetail | null>(null);
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const [catalogBookmarksOnly, setCatalogBookmarksOnly] = useState(false);
+  const [savingBookmark, setSavingBookmark] = useState(false);
+  const bookId = post?.book_id;
+  useEffect(() => {
+    if (!bookId) return;
+    const controller = new AbortController();
+    apiClient.get<BookDetail>(`/books/${bookId}`, { params: { window_size: 3, around: postId }, signal: controller.signal })
+      .then(response => { if (!controller.signal.aborted) setBook(response.data); })
+      .catch(() => { if (!controller.signal.aborted) setBook(null); });
+    return () => controller.abort();
+  }, [bookId, user?.id, postId]);
   // 'notfound' = 确实不存在/无权；'network' = 请求失败（可重试），二者不能混为一谈
   const [loadError, setLoadError] = useState<'notfound' | 'network' | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const scrollHidden = useScrollVisibility();
 
   const [comments, setComments] = useState<CommentItem[]>([]);
-  const [, setCommentPage] = useState(1);
-  const [, setCommentsHasMore] = useState(false);
   const [poll, setPoll] = useState<PollDetail | null>(null);
   const [selectedPollOptions, setSelectedPollOptions] = useState<number[]>([]);
   const votingRef = useRef(false);
+  const [voting, setVoting] = useState(false);
+  const [pollPending, setPollPending] = useState(false);
+  const currentPost = useRef(postId);
+  currentPost.current = postId;
   const [zenMode, setZenMode] = useState(false);
+  const [novelPrefs, setNovelPrefs] = useState(readNovelPrefs);
+  const [novelOverride, setNovelOverride] = useState<boolean | undefined>();
+  const autoBlocked = Boolean(targetCommentId || commentsAutoOpenToken);
+  const novelOpen = !!bookId && !loading &&
+    (novelOverride ?? (!autoBlocked && (!!continueNovel || novelPrefs.auto)));
+  const novelScroll = useRef<HTMLElement | null>(null);
+  const novelAnchor = useRef<NovelAnchor | null>(null);
+  const novelSwitched = useRef(false);
+  const returnNovelFocus = useRef(false);
+  // 文章打开期间隐藏 window 滚动条，但保留滚动能力
+  useEffect(() => {
+    document.documentElement.classList.add('reader-open');
+    return () => document.documentElement.classList.remove('reader-open');
+  }, []);
+
   // 沉浸模式下隐藏顶部导航与底部导航条，避免与「返回 / 退出沉浸」按钮重叠
   useEffect(() => {
     try {
       document.body.classList.toggle('zen-active', zenMode);
       // 沉浸模式正文由 window 滚动，根节点也要用可拖拽的阅读滚动条
       document.documentElement.classList.toggle('reader-scrollbar', zenMode);
+
     } catch {}
     return () => {
       try {
@@ -161,12 +215,17 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
     return () => vv.removeEventListener('resize', onResize);
   }, []);
 
-  // 滚到底时通知底栏回来（离开页面时复位）
+  // 普通阅读模式滚动正文，沉浸模式滚动文档。两者在读到底时恢复站点导航。
   useEffect(() => {
+    if (!post?.id || novelOpen) return;
+    const scroller = zenMode ? null : articleScrollRef.current;
+    const target = scroller ?? window;
     let last = false;
     const check = () => {
-      const nearBottom =
-        window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 140;
+      const total = scroller ? scroller.scrollHeight : document.documentElement.scrollHeight;
+      const height = scroller ? scroller.clientHeight : window.innerHeight;
+      const offset = scroller ? scroller.scrollTop : window.scrollY;
+      const nearBottom = window.innerWidth < 1024 && total > height + 12 && offset + height >= total - 48;
       if (nearBottom !== last) {
         last = nearBottom;
         setAtComments(nearBottom);
@@ -174,12 +233,15 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
       }
     };
     check();
-    window.addEventListener('scroll', check, { passive: true });
+    target.addEventListener('scroll', check, { passive: true });
+    window.addEventListener('resize', check);
     return () => {
-      window.removeEventListener('scroll', check);
+      target.removeEventListener('scroll', check);
+      window.removeEventListener('resize', check);
+      setAtComments(false);
       window.dispatchEvent(new CustomEvent('geek:article-bottom', { detail: false }));
     };
-  }, []);
+  }, [post?.id, zenMode, novelOpen]);
 
   // 评论草稿本地保存：误触遮罩关掉后内容不丢
   useEffect(() => {
@@ -209,6 +271,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
     if (!text) return;
     setQuickSending(true);
     try {
+
       await apiClient.post('/comments', {
         post_id: postId,
         content: text,
@@ -309,13 +372,16 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
 
   const scrollToComments = () => {
     const el = document.getElementById('comments-section');
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth' });
-      setTimeout(() => {
-        const textarea = el.querySelector('textarea');
-        if (textarea) textarea.focus();
-      }, 400);
+    if (!el) {
+      // 窄屏没有内嵌评论区，直接打开评论抽屉，避免点击无反应
+      setCommentDrawerOpen(true);
+      return;
     }
+    el.scrollIntoView({ behavior: motionScroll() });
+    setTimeout(() => {
+      const textarea = el.querySelector('textarea');
+      if (textarea) textarea.focus();
+    }, 400);
   };
   
   const [quoteTooltip, setQuoteTooltip] = useState<{
@@ -651,7 +717,9 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                   onClick={() => {
                     setManagementMenuOpen(false);
                     setEditTitle(post?.title || '');
-                    setEditContent(post?.content_md || '');
+                    setEditContent(postMarkdown(post));
+                    setEditDeclaration(post?.declaration || '');
+                    setEditMode('markdown');
                     setEditPostOpen(true);
                   }}
                   className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs text-wb-text-secondary hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors text-left"
@@ -774,6 +842,9 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
   const [editPostOpen, setEditPostOpen] = useState(false);
   const [editTitle, setEditTitle] = useState('');
   const [editContent, setEditContent] = useState('');
+  const [editDeclaration, setEditDeclaration] = useState<PostDeclaration>('');
+  const [editMode, setEditMode] = useState<'markdown' | 'rich'>('markdown');
+  const [editUploads, setEditUploads] = useState(0);
   // 编辑历史
   const [commentDrawerOpen, setCommentDrawerOpen] = useState(false);
   // 删除/下架后的延时返回：用户若在 800ms 内自己点了返回，这里必须能被取消，
@@ -792,25 +863,21 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
   // 令牌是一次性的：文章页挂载后立刻消费，避免普通方式打开文章也弹抽屉。
   useEffect(() => {
     if (!commentsAutoOpenToken) return;
+    setNovelOverride(false);
     if (zenMode) {
-      scrollToComments();
+      if (!targetCommentId) scrollToComments();
     } else {
       setCommentDrawerOpen(true);
     }
     onConsumeAutoOpen?.();
   }, [commentsAutoOpenToken, zenMode]);
 
-  // 从通知中心 / 分享链接带评论 id 进来时：
-  //   非沉浸 → 自动打开评论抽屉（评论区已不再内嵌常驻）
-  //   沉浸   → 评论区本来就在下方，滚过去即可
-  // 只在同一目标首次到达时触发，用户手动关掉抽屉不会被反复弹开
+  // Embedded comments handle their own exact scroll position.
   useEffect(() => {
-    if (!targetCommentId) return;
-    if (zenMode) {
-      const timer = window.setTimeout(() => scrollToComments(), 320);
-      return () => window.clearTimeout(timer);
+    if (targetCommentId && !zenMode) {
+      setNovelOverride(false);
+      setCommentDrawerOpen(true);
     }
-    setCommentDrawerOpen(true);
   }, [targetCommentId, zenMode, commentFocusSeq]);
   const [floatingReactionOpen, setFloatingReactionOpen] = useState(false);
   const articleScrollRef = useRef<HTMLElement | null>(null);
@@ -850,7 +917,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
 
   // 桌面端文章页是全屏阅读：锁住整页滚动，避免底部出现一条可滚动的空白
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || novelOpen) return;
     // 沉浸模式走整页文档流：显式放开滚动，保证滚轮生效
     if (zenMode) {
       document.body.style.overflow = 'auto';
@@ -874,11 +941,11 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
       mq.removeEventListener('change', sync);
       if (release) release();
     };
-  }, [zenMode]);
+  }, [zenMode, novelOpen]);
 
   // 阅读位置记忆：按文章保存滚动比例，重新打开时回到原位（普通模式滚内部容器，沉浸模式滚 window）
   useEffect(() => {
-    if (!postId || !post?.id) return;
+    if (!postId || !post?.id || novelOpen) return;
     const pid = postId;
     let saveTimer: number | undefined;
     const ratioOf = () => {
@@ -895,6 +962,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
       saveTimer = window.setTimeout(() => savePosition(pid, ratioOf()), 250);
     };
     const restoreTimer = window.setTimeout(() => {
+      if (novelSwitched.current) return;
       const ratio = readPosition(pid);
       if (ratio <= 0) return;
       if (zenMode) {
@@ -913,13 +981,13 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
       window.clearTimeout(saveTimer);
       target?.removeEventListener?.('scroll', onScroll);
     };
-  }, [postId, post?.id, zenMode]);
+  }, [postId, post?.id, zenMode, novelOpen, resume]);
 
   const handleScrollToTop = () => {
     if (articleScrollRef.current) {
-      articleScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+      articleScrollRef.current.scrollTo({ top: 0, behavior: motionScroll() });
     } else {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      window.scrollTo({ top: 0, behavior: motionScroll() });
     }
   };
 
@@ -933,14 +1001,14 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
       if (activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select' || active?.isContentEditable) return;
       // 有选中文本时也不抢快捷键：用户可能刚选完字准备复制
       if (window.getSelection()?.toString()) return;
-      if (e.key === 'c' || e.key === 'C') {
+      if (!novelOpen && (e.key === 'c' || e.key === 'C')) {
         e.preventDefault();
         setCommentDrawerOpen((prev) => !prev);
       }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, []);
+  }, [novelOpen]);
 
   // 渲染右侧竖列胶囊悬浮交互栏 (放大尺寸、深层毛玻璃高通透质感、精致光效与微动效)
   const renderFloatingVerticalDock = () => {
@@ -951,7 +1019,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
 
         {/* 胶囊主体轨道: 尺寸加宽加大 (w-14)、高透光真实毛玻璃质感 (bg-white/60 backdrop-blur-2xl) */}
         <div
-          className="relative w-14 py-4 px-1.5 rounded-full bg-gradient-to-b from-white/72 via-white/50 to-white/38 dark:from-white/[0.10] dark:via-[#0f1116]/60 dark:to-[#0f1116]/45 backdrop-blur-[28px] backdrop-saturate-150 border border-white/70 dark:border-white/15 flex flex-col items-center gap-3 select-none transition-all duration-300
+          className="wb-dock-snap relative w-14 py-4 px-1.5 rounded-full bg-gradient-to-b from-white/72 via-white/50 to-white/38 dark:from-white/[0.10] dark:via-[#0f1116]/60 dark:to-[#0f1116]/45 backdrop-blur-[28px] backdrop-saturate-150 border border-white/70 dark:border-white/15 flex flex-col items-center gap-3 select-none transition-all duration-300
             shadow-[0_10px_36px_rgba(0,0,0,0.14),0_2px_8px_rgba(0,0,0,0.06),inset_0_1px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(255,255,255,0.35),inset_0_0_24px_rgba(255,255,255,0.18)]
             dark:shadow-[0_10px_36px_rgba(0,0,0,0.65),0_2px_8px_rgba(0,0,0,0.4),inset_0_1px_0_rgba(255,255,255,0.22),inset_0_-1px_0_rgba(255,255,255,0.06),inset_0_0_24px_rgba(255,255,255,0.06)]
             hover:shadow-[0_16px_46px_rgba(0,0,0,0.2),inset_0_1px_0_rgba(255,255,255,0.95),inset_0_0_28px_rgba(255,255,255,0.22)]"
@@ -964,6 +1032,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
           <div className="relative group">
             <button
               type="button"
+              aria-pressed={!!post?.is_liked}
               onClick={handleLike}
               className={`w-11 h-11 rounded-full flex flex-col items-center justify-center transition-all duration-200 cursor-pointer ${
                 post?.is_liked
@@ -971,9 +1040,11 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                   : 'bg-white/25 dark:bg-white/[0.04] hover:bg-white/85 dark:hover:bg-white/15 backdrop-blur-md text-wb-text-secondary hover:text-wb-text-primary border border-white/45 dark:border-white/10 hover:border-white/95 hover:scale-110 active:scale-95 shadow-[inset_0_1px_0_rgba(255,255,255,0.9),inset_0_-1px_0_rgba(255,255,255,0.25),0_1px_2px_rgba(0,0,0,0.05)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
               }`}
             >
-              <Heart className={`w-4 h-4 transition-transform duration-200 ${post?.is_liked ? 'fill-current scale-110' : 'group-hover:scale-110'}`} />
+              <span key={post?.is_liked ? 'liked' : 'unliked'} className={`relative inline-flex ${post?.is_liked ? 'wb-icon-pop' : ''}`}>
+                <Heart className={`w-4 h-4 transition-transform duration-200 ${post?.is_liked ? 'fill-current scale-110' : 'group-hover:scale-110'}`} />
+              </span>
               {post?.like_count !== undefined && post.like_count > 0 && (
-                <span className="text-[11px] font-mono font-bold leading-none mt-0.5">
+                <span key={post.like_count} className="wb-count text-[11px] font-mono font-bold leading-none mt-0.5">
                   {post.like_count > 999 ? '999+' : post.like_count}
                 </span>
               )}
@@ -1009,6 +1080,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
           {/* 3. 表情互动反应 */}
           <div className="relative group">
             <button
+              aria-label="表情回应" aria-expanded={floatingReactionOpen}
               type="button"
               onClick={() => setFloatingReactionOpen((prev) => !prev)}
               className={`w-11 h-11 rounded-full flex items-center justify-center transition-all duration-200 cursor-pointer ${
@@ -1064,6 +1136,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
           <div className="relative group">
             <button
               type="button"
+              aria-pressed={!!post?.is_collected}
               onClick={handleCollect}
               className={`w-11 h-11 rounded-full flex items-center justify-center transition-all duration-200 cursor-pointer ${
                 post?.is_collected
@@ -1071,7 +1144,9 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                   : 'bg-white/70 dark:bg-white/5 hover:bg-white/95 dark:hover:bg-white/15 backdrop-blur-md text-wb-text-secondary hover:text-wb-text-primary border border-white/80 dark:border-white/10 hover:border-wb-border-strong hover:scale-110 active:scale-95 shadow-xs'
               }`}
             >
-              <Bookmark className={`w-4 h-4 transition-transform duration-200 ${post?.is_collected ? 'fill-current scale-110' : 'group-hover:scale-110'}`} />
+              <span key={post?.is_collected ? 'collected' : 'uncollected'} className={`relative inline-flex ${post?.is_collected ? 'wb-icon-pop' : ''}`}>
+                <Bookmark className={`w-4 h-4 transition-transform duration-200 ${post?.is_collected ? 'fill-current scale-110' : 'group-hover:scale-110'}`} />
+              </span>
             </button>
             <div className="absolute right-full mr-3.5 top-1/2 -translate-y-1/2 px-2.5 py-1.5 rounded-xl bg-slate-900/90 dark:bg-white/95 text-white dark:text-slate-900 text-2xs font-semibold whitespace-nowrap opacity-0 group-hover:opacity-100 max-sm:opacity-70 pointer-events-none transition-all duration-200 shadow-xl z-30 scale-95 group-hover:scale-100 origin-right backdrop-blur-md">
               {post?.is_collected ? '取消收藏' : '收藏文章'}
@@ -1081,6 +1156,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
           {/* 5. 分享 */}
           <div className="relative group">
             <button
+              aria-label="分享文章"
               type="button"
               onClick={handleShare}
               className="w-11 h-11 rounded-full flex items-center justify-center transition-all duration-200 cursor-pointer bg-white/70 dark:bg-white/5 hover:bg-white/95 dark:hover:bg-white/15 backdrop-blur-md text-wb-text-secondary hover:text-wb-text-primary border border-white/80 dark:border-white/10 hover:border-wb-border-strong hover:scale-110 active:scale-95 shadow-xs"
@@ -1095,6 +1171,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
           {/* 6. 举报 */}
           <div className="relative group">
             <button
+              aria-label="举报文章"
               type="button"
               onClick={() => setReportOpen(true)}
               className="w-11 h-11 rounded-full flex items-center justify-center transition-all duration-200 cursor-pointer bg-white/70 dark:bg-white/5 hover:bg-white/95 dark:hover:bg-white/15 backdrop-blur-md text-wb-text-secondary hover:text-wb-danger border border-white/80 dark:border-white/10 hover:border-wb-border-strong hover:scale-110 active:scale-95 shadow-xs"
@@ -1112,6 +1189,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
           {/* 7. 回到顶部 (平滑滚动独立正文区域) */}
           <div className="relative group">
             <button
+              aria-label="回到顶部"
               type="button"
               onClick={handleScrollToTop}
               className="w-11 h-11 rounded-full flex items-center justify-center transition-all duration-200 cursor-pointer bg-white/70 dark:bg-white/5 hover:bg-white/95 dark:hover:bg-white/15 backdrop-blur-md text-wb-text-secondary hover:text-wb-text-primary border border-white/80 dark:border-white/10 hover:border-wb-border-strong hover:scale-110 active:scale-95 shadow-xs"
@@ -1131,6 +1209,24 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
     { id: number; old_title: string; old_content_md: string; created_at: string; editor_username?: string; editor_nickname?: string }[]
   >([]);
   const [loadingEdits, setLoadingEdits] = useState(false);
+  const [comparedIds, setComparedIds] = useState<number[]>([]);
+  const [copyingVersion, setCopyingVersion] = useState(false);
+  const [copiedVersion, setCopiedVersion] = useState<number | null>(null);
+  const compared = edits.filter(item => comparedIds.includes(item.id)).reverse();
+  const restoreVersion = async (id: number) => {
+    if (copyingVersion || !isPostAuthor) return;
+    setCopyingVersion(true);
+    try {
+      if (!await confirm({ title: '恢复到新草稿？', description: '只复制该版本的标题和正文，当前文章和已有草稿不会更改。', confirmText: '创建草稿' })) return;
+      await apiClient.post(`/posts/${postId}/edits/${id}/draft`);
+      setCopiedVersion(id);
+      showToast('已创建私人草稿，请到写文章 → 草稿箱查看');
+    } catch (err: any) {
+      showToast(err.response?.data?.detail || '未能创建草稿，请稍后重试');
+    } finally {
+      setCopyingVersion(false);
+    }
+  };
   const [expandedEditId, setExpandedEditId] = useState<number | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
@@ -1145,10 +1241,8 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
 
   const fetchDetail = async () => {
     try {
-      const [pRes, cRes] = await Promise.all([
-        apiClient.get(`/posts/${postId}`),
-        apiClient.get(`/comments/post/${postId}`, { params: { page: 1, size: 20 } }).catch(() => ({ data: [], headers: {} })),
-      ]);
+      const pRes = await apiClient.get(`/posts/${postId}`);
+      if (currentPost.current !== postId) return;
 
       if (pRes.data && pRes.data.title) {
         setPost(pRes.data);
@@ -1158,11 +1252,11 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
         } else if (pRes.data.poll_id) {
           apiClient.get(`/polls/post/${postId}`)
             .then((pollRes) => {
-              if (pollRes.data && pollRes.data.title) {
+              if (currentPost.current === postId && pollRes.data && pollRes.data.title) {
                 setPoll(pollRes.data);
               }
             })
-            .catch(() => setPoll(null));
+            .catch(() => { if (currentPost.current === postId) setPoll(null); });
         } else {
           setPoll(null);
         }
@@ -1173,15 +1267,8 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
         removeReadingHistoryItem(postId);
       }
 
-      if (cRes.data && Array.isArray(cRes.data)) {
-        setComments(cRes.data);
-        setCommentPage(1);
-        const hdrs = cRes.headers as any;
-        setCommentsHasMore(hdrs?.['x-comments-has-more'] === '1');
-      } else {
-        setComments([]);
-      }
     } catch (err: any) {
+      if (currentPost.current !== postId) return;
       // 区分「真的不存在」与「网络/服务端异常」：后者不能谎报删除，也不能清空本地阅读历史
       const status = err?.response?.status;
       setPost(null);
@@ -1199,6 +1286,14 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
 
   useEffect(() => {
     fetchDetail();
+    setPoll(null);
+    setPollPending(false);
+    setSelectedPollOptions([]);
+    let active = true;
+    void prefetchComments(postId).then((page) => {
+      if (active) setComments(page?.items ?? []);
+    });
+    return () => { active = false; };
   }, [postId]);
 
   // 点赞：先乐观翻转，失败回滚，避免请求失败仍提示"已点赞"
@@ -1245,28 +1340,74 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
     setShareModalOpen(true);
   };
 
-  const submitPollVotes = async (optionIds: number[]) => {
-    if (!user) return onRequireAuth();
-    if (!poll || votingRef.current || optionIds.length === 0) return;
-    votingRef.current = true;
+  const refreshBallot = async (accepted: boolean) => {
     try {
-      await apiClient.post(`/polls/${poll.id}/vote`, optionIds);
-      showToast('投票成功！');
-      setSelectedPollOptions([]);
-      const res = await apiClient.get(`/polls/post/${postId}`);
-      if (res.data) {
-        setPoll(res.data);
-      }
-    } catch (err: any) {
-      showToast(err.response?.data?.detail || '投票提交失败');
-    } finally {
-      votingRef.current = false;
+      const { data } = await apiClient.get<PollDetail>(`/polls/post/${postId}`);
+      if (currentPost.current !== postId) return;
+      if (accepted && !data.has_voted) return;
+      setPoll(data);
+      setPollPending(false);
+      if (data.has_voted) setSelectedPollOptions([]);
+    } catch {
+      if (currentPost.current === postId) setPollPending(true);
     }
   };
 
+  const submitPollVotes = async (optionIds: number[]) => {
+    if (!user) return onRequireAuth();
+    if (!poll || poll.has_voted || poll.pending || poll.is_expired || votingRef.current || pollPending || !optionIds.length) return;
+    votingRef.current = true;
+    setVoting(true);
+    try {
+      const { data } = await apiClient.post<{already_voted: boolean; poll?: PollDetail}>(`/polls/${poll.id}/vote`, optionIds);
+      if (currentPost.current !== postId) return;
+      setSelectedPollOptions([]);
+      showToast(data.already_voted ? '已经投过，已保留原选择' : '投票成功！');
+      if (data.poll?.has_voted) setPoll(data.poll);
+      else {
+        setPoll({ ...poll, has_voted: true });
+        setPollPending(true);
+        await refreshBallot(true);
+      }
+    } catch (err: any) {
+      if (currentPost.current !== postId) return;
+      if (err.response && err.response.status < 500) showToast(err.response.data?.detail || '请核对投票选项');
+      else {
+        setPollPending(true);
+        await refreshBallot(false);
+      }
+    } finally {
+      votingRef.current = false;
+      setVoting(false);
+    }
+  };
+
+  const pollStatus = voting ? <p role="status">正在确认投票…</p> : pollPending ? (
+    <button type="button" className="text-xs underline" onClick={() => void refreshBallot(Boolean(poll?.has_voted))}>
+      {poll?.has_voted ? '已提交，结果尚未更新' : '投票状态待确认'} · 刷新结果
+    </button>
+  ) : null;
+
+  useEffect(() => {
+    if (!poll || poll.pending || poll.is_expired) return;
+    let timer: number;
+    const check = () => {
+      const left = new Date(poll.expires_at).getTime() - Date.now();
+      if (left <= 0) {
+        setPoll(current => current?.id === poll.id ? { ...current, is_expired: true } : current);
+        // A fast local clock must not repeatedly reopen/refetch before the server deadline.
+        void apiClient.get<PollDetail>(`/polls/post/${postId}`).then(({ data }) => {
+          if (data.is_expired && currentPost.current === postId) setPoll(data);
+        }).catch(() => { if (currentPost.current === postId) setPollPending(true); });
+      } else timer = window.setTimeout(check, Math.min(left + 200, 86400000));
+    };
+    timer = window.setTimeout(check, 500);
+    return () => window.clearTimeout(timer);
+  }, [poll?.id, poll?.pending, poll?.is_expired, poll?.expires_at]);
+
   const handleVote = (optionId: number) => {
     if (!user) return onRequireAuth();
-    if (!poll || poll.is_expired || poll.has_voted) return;
+    if (!poll || poll.pending || poll.is_expired || poll.has_voted) return;
 
     if (poll.is_multiple) {
       // 多选：先本地勾选，统一提交，受 max_choices 约束
@@ -1349,16 +1490,34 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
   };
 
 
+  const uploadEditImage = async (file: File): Promise<string | undefined> => {
+    const error = validateUploadFile(file);
+    if (error) { showToast(error); return; }
+    setEditUploads((count) => count + 1);
+    try {
+      const fd = new FormData();
+      fd.append('file', await precompressImage(file, 1600));
+      const response = await apiClient.post('/posts/upload-image', fd, { timeout: 90_000 });
+      return response.data.url;
+    } catch {
+      showToast('图片上传失败，请重试');
+    } finally {
+      setEditUploads((count) => count - 1);
+    }
+  };
+
   const handleSavePostEdit = async () => {
+    if (editUploads > 0) return;
     if (!editTitle.trim() || !editContent.trim()) {
       showToast('标题与正文不能为空');
       return;
     }
     setSavingEdit(true);
     try {
-      const res = await apiClient.put(`/posts/${postId}`, {
+      const res = await apiClient.put<PostDetailType>(`/posts/${postId}`, {
         title: editTitle.trim(),
-        content_md: editContent.trim(),
+        ...(editContent !== postMarkdown(post) && { content_md: editContent.trim(), content_type: 'markdown' }),
+        declaration: editDeclaration,
       });
       setPost((prev) =>
         prev
@@ -1367,7 +1526,9 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
               title: res.data.title,
               content_md: res.data.content_md,
               content_html: res.data.content_html,
-              edits_count: (prev.edits_count || 0) + 1,
+              content_type: res.data.content_type,
+              declaration: res.data.declaration,
+              edits_count: res.data.edits_count,
             }
           : null
       );
@@ -1425,6 +1586,8 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
   // 已移除旧内嵌评论区专用逻辑：handleDeleteComment
 
   const openEditHistory = async () => {
+    setComparedIds([]);
+    setCopiedVersion(null);
     setEditsOpen(true);
     setExpandedEditId(null);
     setLoadingEdits(true);
@@ -1448,22 +1611,133 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
   // 评论数统一用后端计数：本地树只加载了分页内的一部分，
   // 用它取 max 会导致「删了评论数字不降」以及三处口径不一致
   const totalCommentsCount = post?.comment_count || 0;
+  const readingBook = book?.id === bookId ? book : null;
+  useEffect(() => {
+    if (novelOpen && readingBook?.title) {
+      window.dispatchEvent(new CustomEvent('dcpet:reading', {detail: readingBook.title}));
+    }
+  }, [novelOpen, readingBook?.title]);
+  const chapterIndex = readingBook?.chapters.findIndex(chapter => chapter.id === postId) ?? -1;
+  const currentChapter = readingBook?.chapters[chapterIndex];
+  const switchNovel = (open: boolean, toComments = false) => {
+    novelAnchor.current = captureNovelAnchor(novelOpen ? novelScroll.current : zenMode ? null : articleScrollRef.current);
+    novelSwitched.current = true;
+    returnNovelFocus.current = !open && !toComments;
+    setZenMode(false);
+    setNovelOverride(open);
+    setCommentDrawerOpen(toComments);
+    if (open) setQuickOpen(false);
+  };
+  const updateNovelPrefs = (prefs: NovelPrefs) => {
+    if (prefs.size !== novelPrefs.size || prefs.spacing !== novelPrefs.spacing || prefs.face !== novelPrefs.face || prefs.measure !== novelPrefs.measure) {
+      novelAnchor.current = captureNovelAnchor(novelScroll.current);
+    }
+    setNovelPrefs(prefs);
+    writeNovelPrefs(prefs);
+  };
+  useLayoutEffect(() => {
+    if (novelAnchor.current) {
+      restoreNovelAnchor(novelOpen ? novelScroll.current : articleScrollRef.current, novelAnchor.current);
+      novelAnchor.current = null;
+    }
+    if (!novelOpen && returnNovelFocus.current) {
+      returnNovelFocus.current = false;
+      articleScrollRef.current?.querySelector<HTMLElement>('[data-open-novel]')?.focus({ preventScroll: true });
+    }
+  }, [novelOpen, novelPrefs]);
+  const positionNote = useChapterPosition(
+    !loading && readingBook?.kind === 'long' && currentChapter ? readingBook : null,
+    user?.id, postId, novelOpen ? novelScroll : articleScrollRef, zenMode && !novelOpen, !!resume,
+  );
+  const previousChapter = chapterIndex > 0 ? readingBook?.chapters[chapterIndex - 1] : undefined;
+  const nextChapter = chapterIndex >= 0 ? readingBook?.chapters[chapterIndex + 1] : undefined;
+  const bookmarked = readingBook?.bookmark_ids?.includes(postId) ?? false;
+  const openCatalog = () => {
+    setCatalogBookmarksOnly(false);
+    setCatalogOpen(true);
+  };
+  const toggleBookmark = async () => {
+    if (!user) { onRequireAuth(); return; }
+    if (!bookId || !currentChapter || savingBookmark) return;
+    setSavingBookmark(true);
+    try {
+      const path = `/books/${bookId}/bookmarks/${postId}`;
+      if (bookmarked) await apiClient.delete(path);
+      else await apiClient.put(path);
+      setBook(previous => {
+        if (previous?.id !== bookId) return previous;
+        const others = (previous.bookmark_ids || []).filter(id => id !== postId);
+        return { ...previous, bookmark_ids: bookmarked ? others : [postId, ...others] };
+      });
+    } catch {
+      toast.error('书签保存失败，请重试');
+    } finally {
+      setSavingBookmark(false);
+    }
+  };
+  const bookmarkButton = readingBook?.kind === 'long' && currentChapter && (
+    <button type="button" aria-pressed={bookmarked} disabled={savingBookmark} onClick={toggleBookmark}
+      className="wb-control inline-flex items-center gap-1.5 rounded-lg border border-wb-border-subtle px-3 text-sm hover:bg-wb-bg-subtle disabled:opacity-50">
+      <Bookmark className={`h-4 w-4 ${bookmarked ? 'fill-current text-wb-brand' : ''}`} aria-hidden />
+      {bookmarked ? '移除书签' : '添加书签'}
+    </button>
+  );
+  const bookHeader = bookId && onOpenBook && (
+    <div className="wb-reading-heading text-sm">
+      {readingBook?.kind === 'short' && <div className="w-16 shrink-0"><BookCover book={readingBook} /></div>}
+      <div className="wb-reading-info min-w-0">
+        <button type="button" onClick={() => onOpenBook(bookId)} className="break-words text-left font-semibold hover:underline">
+          {readingBook?.kind === 'long' ? readingBook.title : '作品信息'}
+        </button>
+        {readingBook?.kind === 'long' && currentChapter && <p className="mt-1 text-xs text-wb-text-muted">第 {currentChapter.number} 章</p>}
+        {positionNote && <p role="status" className="text-xs text-wb-text-muted">{positionNote}</p>}
+        {readingBook?.kind === 'short' && readingBook.description && <p className="mt-1 break-words text-xs text-wb-text-secondary">{readingBook.description}</p>}
+      </div>
+      <div className="wb-reading-actions wb-action-row">
+        <button type="button" data-open-novel onClick={() => switchNovel(true)}
+          className="wb-control wb-pressable bg-wb-text-primary px-3 text-sm font-medium text-wb-bg-page">
+          <Maximize2 className="h-4 w-4" aria-hidden />进入小说模式
+        </button>
+        {readingBook?.kind === 'long' && <>
+          {bookmarkButton}
+          <button type="button" onClick={openCatalog} className="wb-control border border-wb-border-subtle px-3 text-sm hover:bg-wb-bg-subtle">目录</button>
+        </>}
+      </div>
+    </div>
+  );
+  const selectChapter = onReadChapter ?? onSelectPost;
+  const navigateNovelChapter = (id: string, bookmark?: ParagraphBookmark) => {
+    if (id === postId) return;
+    if (onReadChapter) onReadChapter(id, true, bookmark);
+    else onSelectPost?.(id);
+  };
+  const bookFooter = bookId && (
+    <div className="space-y-3 border-t border-wb-border-subtle pt-4">
+      {readingBook?.kind === 'long' && currentChapter && (
+        <nav className="wb-action-row text-sm" aria-label="章节导航">
+          {previousChapter && selectChapter && <button type="button" className="rounded-lg border border-wb-border-subtle px-3 py-2 hover:bg-wb-bg-subtle"
+            onClick={() => selectChapter(previousChapter.id)} aria-label={`上一章，${chapterTitle(previousChapter.number, previousChapter.title)}`}>上一章</button>}
+          <button type="button" className="rounded-lg border border-wb-border-subtle px-3 py-2 hover:bg-wb-bg-subtle" onClick={openCatalog}>目录</button>
+          {nextChapter && selectChapter ? <button type="button" className="rounded-lg bg-wb-text-primary px-3 py-2 text-wb-bg-page"
+            onClick={() => selectChapter(nextChapter.id)} aria-label={`下一章，${chapterTitle(nextChapter.number, nextChapter.title)}`}>下一章</button>
+            : <span className="text-wb-text-muted">{readingBook.completed ? '全书完' : '已读到最新章'}</span>}
+        </nav>
+      )}
+      <div className="wb-action-row">
+        <button type="button" className="wb-control border border-wb-border-subtle px-3 text-sm hover:bg-wb-bg-subtle"
+          onClick={scrollToComments}>
+          <MessageSquare className="h-4 w-4" aria-hidden />{readingBook?.kind === 'long' ? '本章评论' : '作品评论'} · {totalCommentsCount}
+        </button>
+        {bookmarkButton}
+      </div>
+    </div>
+  );
 
   // 多维排序与楼主筛选后的评论列表
   // 已移除旧内嵌评论区专用逻辑：safeComments
 
   if (loading && !post) {
     return <PostDetailSkeleton />;
-  }
-
-  if (post?.post_type === 'food_topic') {
-    // 美食帖是特殊类型：点开直接进入卡片流；portal 避免被祖先 transform 限制
-    return createPortal(
-      <div className="fixed inset-0 z-[200] bg-wb-bg-page overflow-y-auto">
-        <FoodTopic onClose={onBack} user={user} embedded />
-      </div>,
-      document.body,
-    );
   }
 
   if (!post) {
@@ -1521,6 +1795,17 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
     );
   }
 
+  if (post?.post_type === 'food_topic') {
+    // 美食帖是特殊类型帖子：点开直接进入卡片流，而不是普通文章详情。
+    // 必须 portal 到 body：详情弹层所在祖先可能带 transform，fixed 会被限制成半屏。
+    return createPortal(
+      <div className="fixed inset-0 z-[200] bg-wb-bg-page overflow-y-auto">
+        <FoodTopic onClose={onBack} user={user} embedded />
+      </div>,
+      document.body,
+    );
+  }
+
   if (!post) {
     return (
       <div className="max-w-md mx-auto my-16 p-8 rounded-3xl surface border border-wb-border-subtle shadow-card text-center space-y-4">
@@ -1545,12 +1830,24 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
     );
   }
 
+  const declarationLabels: Record<PostDeclaration, string> = {
+    '': '不添加说明',
+    original: '原创',
+    repost: '转载',
+    ai_assisted: 'AI 辅助',
+  };
+  const declarationBadge = post.declaration && (
+    <span className="inline-flex items-center rounded-capsule border border-wb-border-subtle bg-wb-bg-subtle px-2 py-0.5 text-2xs font-semibold text-wb-text-secondary">
+      {declarationLabels[post.declaration]}
+    </span>
+  );
+
   return (
     <div
       className={`relative ${
         zenMode
           ? "min-h-screen py-4 sm:py-6 pb-24 lg:h-auto lg:min-h-screen lg:overflow-y-auto lg:pt-6 lg:pb-12"
-          : "article-viewport overflow-hidden flex flex-col lg:min-h-0 lg:h-[calc(100dvh-4.75rem)]"
+          : "article-viewport flex min-h-0 flex-col overflow-hidden"
       }`}
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
@@ -1573,11 +1870,26 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
       )}
 
       {/* 顶部阅读进度条 */}
-      <ReadingProgressBar targetRef={articleScrollRef} />
+      {!novelOpen && <ReadingProgressBar targetRef={articleScrollRef} />}
 
-      {zenMode ? (
+      {novelOpen ? (
+        <NovelReader
+          prefs={novelPrefs} onPrefs={updateNovelPrefs} scroller={novelScroll}
+          title={post.title} work={readingBook?.title || post.title}
+          bookId={bookId!} chapterId={postId} owner={user?.id ?? 'guest'}
+          entryBookmark={novelSwitched.current ? undefined : novelEntryBookmark} onBookmarkChapter={mark => navigateNovelChapter(mark.chapterId, mark)}
+          author={post.author_nickname || post.author_username} number={currentChapter?.number}
+          content={post.content_md} plain={post.content_type === 'plain'}
+          serial={readingBook?.kind === 'long'} finished={!!readingBook?.completed}
+          bookmarked={bookmarked} bookmarkPending={savingBookmark || !currentChapter}
+          onClose={() => switchNovel(false)} onCatalog={openCatalog} onBookmark={toggleBookmark}
+          onPrevious={previousChapter && selectChapter ? () => navigateNovelChapter(previousChapter.id) : undefined}
+          onNext={nextChapter && selectChapter ? () => navigateNovelChapter(nextChapter.id) : undefined}
+          onComments={() => switchNovel(false, true)} onImage={openLightbox}
+        />
+      ) : zenMode ? (
         /* 沉浸专注模式 (单栏居中无侧边干扰)：顶部给固定导航留出空间 */
-        <div className="max-w-3xl mx-auto px-4 pb-10 space-y-6 transition-all duration-300">
+        <div className="wb-layout-page max-w-3xl space-y-6 transition-all duration-300">
           <div className="flex items-center justify-between">
             <button
               onClick={onBack}
@@ -1598,6 +1910,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
 
           {/* 文章正文卡片 */}
           <article className="p-6 md:p-8 rounded-3xl surface border border-wb-border-subtle shadow-card space-y-6">
+            {bookHeader}
             <div className="space-y-3 border-b border-wb-border-subtle pb-6">
               <div className="flex items-center gap-2 text-xs text-wb-text-secondary flex-wrap">
                 <div
@@ -1632,7 +1945,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                 )}
               </div>
 
-              <h1 className="text-xl md:text-3xl font-bold text-wb-text-primary leading-tight">
+              <h1 style={{ viewTransitionName: 'post-title' }} className="text-xl md:text-3xl font-bold text-wb-text-primary leading-tight">
                 {getSmartDailyTitle(post.title, post.content_md)}
               </h1>
 
@@ -1640,6 +1953,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                 <span className="inline-flex items-center gap-1 font-mono">
                   <Clock className="w-3.5 h-3.5" /> 发布于 {formatEast8Full(post.created_at)}
                 </span>
+                {declarationBadge}
                 <span className="inline-flex items-center gap-1 font-mono">
                   约 {wordCount} 字
                 </span>
@@ -1699,19 +2013,16 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
 
             {/* Markdown 正文 */}
             <div
-              className={`prose dark:prose-invert max-w-none max-w-full min-w-0 text-wb-text-primary space-y-4 ${
-                fontSize === 'sm'
-                  ? 'text-sm leading-normal'
-                  : fontSize === 'lg'
-                  ? 'text-lg leading-loose'
-                  : 'text-base leading-relaxed'
-              }`}
+              data-reading-size={fontSize}
+              className="prose wb-article-prose wb-rich-typography max-w-full min-w-0"
             >
               {(post as any).content_type === 'plain' ? (
-                <div className="whitespace-pre-wrap break-words text-sm md:text-base leading-relaxed">{post.content_md}</div>
+                <div className="whitespace-pre-wrap break-words text-sm md:text-base leading-relaxed">{readingBook?.kind === 'long'
+                    ? post.content_md.split(/\r?\n/).map((line, index) => <span data-plain-line key={index} className="block">{line || '\u00a0'}</span>)
+                    : post.content_md}</div>
               ) : (
               <ReactMarkdown
-                remarkPlugins={[remarkGfm, remarkBreaks]}
+                remarkPlugins={[remarkGfm, remarkBreaks, remarkRichTypography]}
                 components={{
                   ...buildHeadingComponents(),
                   code({ inline, className, children, ...props }: any) {
@@ -1729,17 +2040,9 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                   img({ src, alt, ...props }: any) {
                     return (
                       <span className="block my-4 text-center">
-                        <SafeImage
-                          compatiblePreview
-                          fallback={<span className="text-wb-text-muted">图片加载失败</span>}
-                          src={src}
-                          alt={alt}
-                          onClick={() => openLightbox(src || '', alt)}
-                          className="rounded-2xl max-h-[520px] max-w-full w-auto h-auto mx-auto object-contain cursor-zoom-in border border-wb-border-subtle hover:brightness-105 transition-all shadow-sm"
-                          loading="lazy"
-                          decoding="async"
-                          {...props}
-                        />
+                        <ReadingImage src={src} alt={alt} title={props.title} width={props.width} height={props.height} maxHeight={520}
+                          onOpen={(original, caption) => openLightbox(original, caption)}
+                          imageClassName="rounded-2xl border border-wb-border-subtle hover:brightness-105 transition-all shadow-sm" />
                         {alt && <span className="block text-center text-xs text-wb-text-muted mt-2 font-mono">{alt}</span>}
                       </span>
                     );
@@ -1769,6 +2072,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
               )}
             </div>
 
+            {bookFooter}
             {/* 附加投票 */}
             {poll && (
               <div className="p-5 rounded-2xl bg-wb-bg-subtle border border-wb-border-subtle space-y-3 my-6">
@@ -1778,7 +2082,9 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                     <h4 className="font-semibold text-sm text-wb-text-primary">{poll.title}</h4>
                   </div>
                   <span className="text-2xs text-wb-text-muted">
-                    {poll.is_expired ? '已截止' : '进行中'} · 共 {poll.total_votes} 票
+                    {poll.pending ? '待开放' : poll.is_expired ? '已截止' : '进行中'} · {poll.voter_count ?? '—'} 人参与 · {poll.total_votes} 票
+                    {poll.pending && poll.opens_at && <> · 预计 {new Date(poll.opens_at).toLocaleString()} 开放</>}
+                    {(!poll.pending || poll.opens_at) && <> · {new Date(poll.expires_at).toLocaleString()} 截止</>}
                   </span>
                 </div>
 
@@ -1788,7 +2094,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                     return (
                       <button
                         key={opt.id}
-                        disabled={poll.is_expired || poll.has_voted}
+                        disabled={poll.pending || poll.is_expired || poll.has_voted || voting || pollPending}
                         onClick={() => handleVote(opt.id)}
                         className={`w-full relative overflow-hidden text-left p-3 rounded-xl border text-xs transition-all ${
                           opt.is_voted || isSelected
@@ -1796,15 +2102,15 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                             : 'border-wb-border-subtle bg-wb-bg-surface hover:border-wb-border-strong'
                         }`}
                       >
-                        {poll.has_voted && (
+                        {(poll.has_voted || poll.is_expired) && (
                           <div
-                            className="absolute inset-0 bg-wb-border-subtle/40 -z-0 transition-all duration-500"
+                            className={`absolute inset-y-0 left-0 z-0 transition-all duration-500 ${opt.percentage >= Math.max(...poll.options.map((item) => item.percentage)) ? 'bg-wb-brand/35' : 'bg-wb-brand/15'}`}
                             style={{ width: `${opt.percentage}%` }}
                           />
                         )}
                         <div className="relative z-10 flex items-center justify-between">
-                          <span>{poll.is_multiple && !poll.has_voted ? `${isSelected ? '☑' : '☐'} ` : ''}{opt.option_text}</span>
-                          {poll.has_voted && (
+                          <span className="text-wb-text-primary">{poll.is_multiple && !poll.pending && !poll.is_expired && !poll.has_voted ? `${isSelected ? '☑' : '☐'} ` : ''}{opt.option_text}</span>
+                          {(poll.has_voted || poll.is_expired) && (
                             <span className="font-mono text-wb-text-muted">
                               {opt.vote_count} 票 ({opt.percentage}%)
                             </span>
@@ -1815,13 +2121,14 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                   })}
                 </div>
 
-                {poll.is_multiple && !poll.has_voted && !poll.is_expired && (
+                {pollStatus}
+                {poll.is_multiple && !poll.pending && !poll.is_expired && !poll.has_voted && (
                   <button
                     onClick={() => submitPollVotes(selectedPollOptions)}
-                    disabled={selectedPollOptions.length === 0}
+                    disabled={selectedPollOptions.length === 0 || voting || pollPending}
                     className={`w-full py-2.5 rounded-xl text-xs font-semibold transition-all ${
                       selectedPollOptions.length > 0
-                        ? 'bg-wb-text-primary text-wb-bg hover:opacity-90'
+                        ? 'bg-wb-brand text-white hover:opacity-90'
                         : 'bg-wb-bg-subtle text-wb-text-muted cursor-not-allowed'
                     }`}
                   >
@@ -1904,13 +2211,13 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
         </div>
       ) : (
         /* 全屏宽屏三栏专业布局 (左目录与作者名片 + 中文章正文 + 右互动与讨论交流) */
-        <div className="h-full min-h-0 max-w-[1440px] mx-auto px-3 sm:px-6 xl:px-8 lg:h-[calc(100dvh-4.75rem)] lg:overflow-hidden">
+        <div className="wb-layout-page h-full min-h-0 max-w-[1440px] overflow-hidden !py-0">
           <div
             ref={layoutRef}
-            className="flex flex-col lg:flex-row items-center justify-center gap-5 xl:gap-6 h-full min-h-0"
+            className="flex h-full min-h-0 flex-col items-center justify-center gap-4 xl:flex-row xl:gap-6"
           >
             {/* 左侧栏：固定在视口中保持静止，支持独立静默滚动 */}
-            <aside data-left-column="1" className="w-56 xl:w-60 shrink-0 hidden lg:flex flex-col gap-4 h-full pt-10 pb-4 overflow-y-auto thin-scrollbar overscroll-contain">
+            <aside data-left-column="1" className="wb-post-left hidden h-full w-[clamp(10rem,16vw,14rem)] shrink-0 flex-col gap-4 overflow-y-auto overscroll-contain pb-4 pt-6 thin-scrollbar xl:flex">
               {/* 快捷导航与设置 */}
               <div className="p-4 rounded-3xl surface border border-wb-border-subtle shadow-card space-y-3">
                 <div className="flex items-center justify-between gap-2">
@@ -2005,20 +2312,22 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
               {post.content_md && (
                 <>
                   <TableOfContents contentMd={post.content_md} defaultOpen={true} />
-                  <RelatedPosts
-                    postId={post.id}
-                    categoryId={(post as any).category_id}
-                    categoryName={(post as any).category?.name || (post as any).category_name}
-                    onSelectPost={onSelectPost}
-                  />
+                  <div className="hidden xl:block">
+                    <RelatedPosts
+                      postId={post.id}
+                      categoryId={(post as any).category_id}
+                      categoryName={(post as any).category?.name || (post as any).category_name}
+                      onSelectPost={onSelectPost}
+                    />
+                  </div>
                 </>
               )}
             </aside>
 
             {/* 中间栏：正文内容 */}
-            <main ref={articleScrollRef} className="flex-1 min-w-0 max-w-[820px] xl:max-w-[860px] w-full h-full min-h-0 overflow-y-auto overflow-x-clip overscroll-contain py-4 px-1 pb-28 lg:pb-4 reader-scrollbar space-y-6 scroll-smooth">
+            <main ref={articleScrollRef} className="wb-post-main reader-scrollbar h-full min-h-0 w-full min-w-0 max-w-[820px] flex-1 space-y-5 overflow-y-auto overflow-x-clip overscroll-contain scroll-smooth px-1 py-4 pb-24 sm:space-y-6 xl:max-w-[860px] xl:pb-4">
               {/* 移动端顶部快捷条 */}
-              <div className="flex lg:hidden items-center justify-between gap-2 overflow-x-auto no-scrollbar -mx-1 px-1">
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 xl:hidden">
                 <button
                   onClick={onBack}
                   className="wb-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-capsule bg-wb-bg-surface border border-wb-border-subtle text-xs font-medium text-wb-text-secondary hover:text-wb-text-primary shadow-sm shrink-0"
@@ -2027,7 +2336,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                   <span>返回列表</span>
                 </button>
 
-                <div className="flex items-center gap-2 flex-wrap shrink-0">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   <a
                     href={`/?post=${post.id}`}
                     target="_blank"
@@ -2036,7 +2345,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                     className="wb-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-capsule bg-wb-bg-surface border border-wb-border-subtle text-xs text-wb-text-secondary hover:text-wb-text-primary shadow-sm"
                   >
                     <ExternalLink className="w-3 h-3" />
-                    <span>新窗口</span>
+                    <span className="hidden min-[365px]:inline">新窗口</span>
                   </a>
 
                   {/* 弹出抽屉快捷按钮 */}
@@ -2083,24 +2392,28 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                   </div>
 
                   <button
+                    aria-label="沉浸阅读"
                     type="button"
                     onClick={() => setZenMode(true)}
-                    className="wb-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-capsule bg-wb-bg-surface border border-wb-border-subtle text-xs text-wb-text-secondary"
+                    className="wb-icon-action wb-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-capsule bg-wb-bg-surface border border-wb-border-subtle text-xs text-wb-text-secondary"
                   >
                     <Maximize2 className="w-3.5 h-3.5" />
                     <span className="hidden sm:inline">沉浸</span>
                   </button>
 
                   <button
+                    aria-label="分享文章" type="button"
                     onClick={handleShare}
-                    className="wb-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-capsule bg-wb-bg-surface border border-wb-border-subtle text-xs text-wb-text-secondary"
+                    className="wb-icon-action wb-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-capsule bg-wb-bg-surface border border-wb-border-subtle text-xs text-wb-text-secondary"
                   >
                     <Share2 className="w-3.5 h-3.5" />
                   </button>
 
                   <button
+                    aria-label="收藏文章" type="button"
+                    aria-pressed={!!post?.is_collected}
                     onClick={handleCollect}
-                    className="wb-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-capsule bg-wb-bg-surface border border-wb-border-subtle text-xs text-wb-text-secondary"
+                    className="wb-icon-action wb-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-capsule bg-wb-bg-surface border border-wb-border-subtle text-xs text-wb-text-secondary"
                   >
                     <Bookmark className={`w-3.5 h-3.5 ${post.is_collected ? 'fill-current' : ''}`} />
                   </button>
@@ -2109,6 +2422,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
 
               {/* 主文章卡片 */}
               <article className="p-6 md:p-8 rounded-3xl surface border border-wb-border-subtle shadow-card space-y-6">
+                {bookHeader}
                 {/* 元信息 */}
                 <div className="space-y-3 border-b border-wb-border-subtle pb-6">
                   <div className="flex items-center justify-between gap-3 text-xs text-wb-text-secondary flex-wrap pb-1">
@@ -2150,7 +2464,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                     </div>
                   </div>
 
-                  <h1 className="text-xl md:text-3xl font-bold text-wb-text-primary leading-tight">
+                  <h1 style={{ viewTransitionName: 'post-title' }} className="text-xl md:text-3xl font-bold text-wb-text-primary leading-tight">
                     {getSmartDailyTitle(post.title, post.content_md)}
                   </h1>
 
@@ -2158,6 +2472,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                     <span className="inline-flex items-center gap-1 font-mono">
                       <Clock className="w-3.5 h-3.5" /> 发布于 {formatEast8Full(post.created_at)}
                     </span>
+                    {declarationBadge}
                     <span className="inline-flex items-center gap-1 font-mono">
                       约 {wordCount} 字
                     </span>
@@ -2169,14 +2484,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                   {/* 话题标签 */}
                   {post.tags && post.tags.length > 0 && (
                     <div className="flex items-center gap-1.5 flex-wrap pt-1">
-                      {post.tags.map((tag) => (
-                        <span
-                          key={tag}
-                          className="text-xs font-mono px-2.5 py-0.5 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle text-wb-text-secondary select-none"
-                        >
-                          #{tag}
-                        </span>
-                      ))}
+                      <TopicControls key={post.id} tags={post.tags} />
                     </div>
                   )}
                 </div>
@@ -2240,19 +2548,16 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
 
                 {/* Markdown 正文渲染 */}
                 <div
-                  className={`prose dark:prose-invert max-w-none max-w-full min-w-0 text-wb-text-primary space-y-4 ${
-                    fontSize === 'sm'
-                      ? 'text-sm leading-normal'
-                      : fontSize === 'lg'
-                      ? 'text-lg leading-loose'
-                      : 'text-base leading-relaxed'
-                  }`}
+                  data-reading-size={fontSize}
+                  className="prose wb-article-prose wb-rich-typography max-w-full min-w-0"
                 >
                   {(post as any).content_type === 'plain' ? (
-                    <div className="whitespace-pre-wrap break-words text-sm md:text-base leading-relaxed">{post.content_md}</div>
+                    <div className="whitespace-pre-wrap break-words text-sm md:text-base leading-relaxed">{readingBook?.kind === 'long'
+                    ? post.content_md.split(/\r?\n/).map((line, index) => <span data-plain-line key={index} className="block">{line || '\u00a0'}</span>)
+                    : post.content_md}</div>
                   ) : (
                   <ReactMarkdown
-                    remarkPlugins={[remarkGfm, remarkBreaks]}
+                    remarkPlugins={[remarkGfm, remarkBreaks, remarkRichTypography]}
                     components={{
                       ...buildHeadingComponents(),
                       code({ inline, className, children, ...props }: any) {
@@ -2270,17 +2575,9 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                       img({ src, alt, ...props }: any) {
                         return (
                           <span className="block my-4 text-center">
-                            <SafeImage
-                              compatiblePreview
-                              fallback={<span className="text-wb-text-muted">图片加载失败</span>}
-                              src={src}
-                              alt={alt}
-                              onClick={() => openLightbox(src || '', alt)}
-                              className="rounded-2xl max-h-[520px] max-w-full w-auto h-auto mx-auto object-contain cursor-zoom-in border border-wb-border-subtle hover:brightness-105 transition-all shadow-sm"
-                              loading="lazy"
-                              decoding="async"
-                              {...props}
-                            />
+                            <ReadingImage src={src} alt={alt} title={props.title} width={props.width} height={props.height} maxHeight={520}
+                          onOpen={(original, caption) => openLightbox(original, caption)}
+                          imageClassName="rounded-2xl border border-wb-border-subtle hover:brightness-105 transition-all shadow-sm" />
                             {alt && <span className="block text-center text-xs text-wb-text-muted mt-2 font-mono">{alt}</span>}
                           </span>
                         );
@@ -2310,6 +2607,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                   )}
                 </div>
 
+                {bookFooter}
                 {/* 嵌入式投票组件 */}
                 {poll && (
                   <div className="p-5 rounded-2xl bg-wb-bg-subtle border border-wb-border-subtle space-y-3 my-6">
@@ -2319,7 +2617,9 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                         <h4 className="font-semibold text-sm text-wb-text-primary">{poll.title}</h4>
                       </div>
                       <span className="text-2xs text-wb-text-muted">
-                        {poll.is_expired ? '已截止' : '进行中'} · 共 {poll.total_votes} 票
+                        {poll.pending ? '待开放' : poll.is_expired ? '已截止' : '进行中'} · {poll.voter_count ?? '—'} 人参与 · {poll.total_votes} 票
+                    {poll.pending && poll.opens_at && <> · 预计 {new Date(poll.opens_at).toLocaleString()} 开放</>}
+                    {(!poll.pending || poll.opens_at) && <> · {new Date(poll.expires_at).toLocaleString()} 截止</>}
                       </span>
                     </div>
 
@@ -2329,7 +2629,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                         return (
                           <button
                             key={opt.id}
-                            disabled={poll.is_expired || poll.has_voted}
+                            disabled={poll.pending || poll.is_expired || poll.has_voted || voting || pollPending}
                             onClick={() => handleVote(opt.id)}
                             className={`w-full relative overflow-hidden text-left p-3 rounded-xl border text-xs transition-all ${
                               opt.is_voted || isSelected
@@ -2337,15 +2637,15 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                                 : 'border-wb-border-subtle bg-wb-bg-surface hover:border-wb-border-strong'
                             }`}
                           >
-                            {poll.has_voted && (
+                            {(poll.has_voted || poll.is_expired) && (
                               <div
-                                className="absolute inset-0 bg-wb-border-subtle/40 -z-0 transition-all duration-500"
+                                className={`absolute inset-y-0 left-0 z-0 transition-all duration-500 ${opt.percentage >= Math.max(...poll.options.map((item) => item.percentage)) ? 'bg-wb-brand/35' : 'bg-wb-brand/15'}`}
                                 style={{ width: `${opt.percentage}%` }}
                               />
                             )}
                             <div className="relative z-10 flex items-center justify-between">
-                              <span>{poll.is_multiple && !poll.has_voted ? `${isSelected ? '☑' : '☐'} ` : ''}{opt.option_text}</span>
-                              {poll.has_voted && (
+                              <span className="text-wb-text-primary">{poll.is_multiple && !poll.pending && !poll.is_expired && !poll.has_voted ? `${isSelected ? '☑' : '☐'} ` : ''}{opt.option_text}</span>
+                              {(poll.has_voted || poll.is_expired) && (
                                 <span className="font-mono text-wb-text-muted">
                                   {opt.vote_count} 票 ({opt.percentage}%)
                                 </span>
@@ -2356,13 +2656,14 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                       })}
                     </div>
 
-                    {poll.is_multiple && !poll.has_voted && !poll.is_expired && (
+                    {pollStatus}
+                    {poll.is_multiple && !poll.pending && !poll.is_expired && !poll.has_voted && (
                       <button
                         onClick={() => submitPollVotes(selectedPollOptions)}
-                        disabled={selectedPollOptions.length === 0}
+                        disabled={selectedPollOptions.length === 0 || voting || pollPending}
                         className={`w-full py-2.5 rounded-xl text-xs font-semibold transition-all ${
                           selectedPollOptions.length > 0
-                            ? 'bg-wb-text-primary text-wb-bg hover:opacity-90'
+                            ? 'bg-wb-text-primary text-wb-bg-page hover:opacity-90'
                             : 'bg-wb-bg-subtle text-wb-text-muted cursor-not-allowed'
                         }`}
                       >
@@ -2378,6 +2679,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-6 border-t border-wb-border-subtle">
                   <div className="flex items-center gap-2 flex-wrap">
                     <button
+                      aria-pressed={!!post?.is_liked}
                       onClick={handleLike}
                       className={`wb-pressable flex items-center gap-2 px-5 py-2.5 rounded-capsule border text-xs font-semibold shadow-sm transition-all whitespace-nowrap shrink-0 ${
                         post.is_liked
@@ -2385,8 +2687,10 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                           : 'bg-wb-bg-surface text-wb-text-primary border-wb-border-strong hover:bg-wb-bg-subtle'
                       }`}
                     >
-                      <Heart className={`w-4 h-4 shrink-0 ${post.is_liked ? 'fill-current' : ''}`} />
-                      <span className="whitespace-nowrap">{post.is_liked ? '已点赞' : '点赞支持'}{post.like_count > 0 ? ` (${post.like_count})` : ''}</span>
+                      <span key={post.is_liked ? 'liked' : 'unliked'} className={`relative inline-flex shrink-0 ${post.is_liked ? 'wb-icon-pop' : ''}`}>
+                        <Heart className={`w-4 h-4 ${post.is_liked ? 'fill-current' : ''}`} />
+                      </span>
+                      <span key={post.like_count} className="wb-count whitespace-nowrap">{post.is_liked ? '已点赞' : '点赞支持'}{post.like_count > 0 ? ` (${post.like_count})` : ''}</span>
                     </button>
 
                     {/* 极客表情反应选择器 */}
@@ -2400,6 +2704,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
 
                   <div className="flex items-center gap-2 flex-wrap shrink-0">
                     <button
+                      aria-pressed={!!post?.is_collected}
                       onClick={handleCollect}
                       className={`wb-pressable flex items-center gap-2 px-4 py-2.5 rounded-capsule border text-xs font-semibold shadow-sm transition-all whitespace-nowrap shrink-0 ${
                         post.is_collected
@@ -2407,7 +2712,9 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                           : 'bg-wb-bg-surface text-wb-text-secondary border-wb-border-strong hover:text-wb-text-primary hover:bg-wb-bg-subtle'
                       }`}
                     >
-                      <Bookmark className={`w-4 h-4 shrink-0 ${post.is_collected ? 'fill-current' : ''}`} />
+                      <span key={post.is_collected ? 'collected' : 'uncollected'} className={`relative inline-flex shrink-0 ${post.is_collected ? 'wb-icon-pop' : ''}`}>
+                        <Bookmark className={`w-4 h-4 ${post.is_collected ? 'fill-current' : ''}`} />
+                      </span>
                       <span className="whitespace-nowrap">{post.is_collected ? '已收藏' : '收藏'}</span>
                     </button>
 
@@ -2510,10 +2817,18 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                   <CornerDownRight className="w-3.5 h-3.5" />
                 </button>
               </div>
+              <div className="xl:hidden pt-4 border-t border-wb-border-subtle">
+                <RelatedPosts
+                  postId={post.id}
+                  categoryId={(post as any).category_id}
+                  categoryName={(post as any).category?.name || (post as any).category_name}
+                  onSelectPost={onSelectPost}
+                />
+              </div>
             </main>
 
             {/* 右侧栏：与左侧栏完全对等 (w-56 xl:w-60)，全高上下居中 (justify-center) 悬浮胶囊，pl-2 紧贴文章右侧 */}
-            <aside className="w-56 xl:w-60 shrink-0 hidden lg:flex flex-col items-start justify-center h-full pl-2 pointer-events-none">
+            <aside className="pointer-events-none hidden h-full w-[clamp(10rem,16vw,14rem)] shrink-0 flex-col items-start justify-center pl-2 xl:flex">
               <div className="pointer-events-auto">
                 {renderFloatingVerticalDock()}
               </div>
@@ -2524,7 +2839,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
 
       {/* 消息通知样式的右侧滑出抽屉评论中心 */}
       {/* 沉浸模式已有下方常驻评论区，不再重复挂载弹出抽屉 */}
-      {!zenMode && (
+      {!novelOpen && !zenMode && (
       <CommentDrawer
         fontSize={commentFontSize}
         onFontSizeChange={setCommentFontSize}
@@ -2730,6 +3045,32 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
 
       {/* 作者编辑文章模态弹窗 */}
       {/* 编辑历史弹窗 */}
+      <Modal open={catalogOpen && !!readingBook} onClose={() => setCatalogOpen(false)} labelledBy="book-catalog-title" widthClass="max-w-md" phoneSheet={novelOpen}>
+        {readingBook && (
+          <div className="p-4 sm:p-5">
+            <div className="mb-3 flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h2 id="book-catalog-title" className="text-lg font-semibold">章节目录</h2>
+                <p className="mt-1 break-words text-sm text-wb-text-secondary">{readingBook.title}</p>
+              </div>
+              <button type="button" onClick={() => setCatalogOpen(false)} className="shrink-0 rounded-lg border border-wb-border-subtle px-3 py-1.5 text-sm">关闭</button>
+            </div>
+            {user && <button type="button" aria-pressed={catalogBookmarksOnly}
+              onClick={() => setCatalogBookmarksOnly(value => !value)}
+              className="mb-2 rounded-lg border border-wb-border-subtle px-3 py-1.5 text-sm aria-pressed:bg-wb-brand/10">
+              只看书签
+            </button>}
+            <div className="max-h-[52dvh] overflow-y-auto overscroll-contain">
+              <BookChapterList key={postId + String(catalogBookmarksOnly)} book={readingBook} currentId={postId} bookmarksOnly={catalogBookmarksOnly} onRead={id => {
+                setCatalogOpen(false);
+                if (novelOpen) navigateNovelChapter(id);
+                else if (id !== postId) selectChapter?.(id);
+              }} />
+            </div>
+          </div>
+        )}
+      </Modal>
+
       <Modal open={editsOpen} onClose={() => setEditsOpen(false)} widthClass="max-w-2xl">
         <div className="p-5 md:p-6 space-y-4 max-h-[75vh] overflow-y-auto">
           <div className="flex items-center justify-between gap-2">
@@ -2745,6 +3086,23 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
             <p className="py-10 text-center text-xs text-wb-text-muted">暂无历史版本</p>
           ) : (
             <div className="space-y-2">
+              {edits.length > 1 && <p className="text-xs text-wb-text-secondary">选择两个版本对比（{compared.length}/2），标记处为有变化的段落。</p>}
+              {compared.length === 2 && <div className="grid gap-3 sm:grid-cols-2">
+                {compared.map((version, index) => {
+                  const lines = version.old_content_md.split('\n');
+                  const other = compared[1 - index].old_content_md.split('\n');
+                  let start = 0, tail = 0;
+                  while (start < lines.length && lines[start] === other[start]) start++;
+                  while (tail < Math.min(lines.length, other.length) - start && lines[lines.length - tail - 1] === other[other.length - tail - 1]) tail++;
+                  const fields = [lines.slice(0, start), lines.slice(start, lines.length - tail), lines.slice(lines.length - tail)];
+                  return <section key={version.id} className="min-w-0 rounded-xl border border-wb-border-subtle p-3 text-xs">
+                    <p>{index === 0 ? '较早版' : '较新版'} · {formatEast8Date(version.created_at)}</p>
+                    <h4 className={version.old_title !== compared[1 - index].old_title ? 'my-2 font-bold text-wb-brand' : 'my-2 font-bold'}>{version.old_title}</h4>
+                    <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words">{fields.map((lines, i) =>
+                      lines.length ? <span key={i} className={i === 1 ? 'bg-wb-brand/20' : ''}>{lines.join('\n')}{'\n'}</span> : null)}</pre>
+                  </section>;
+                })}
+              </div>}
               {edits.map((item) => (
                 <div
                   key={item.id}
@@ -2770,6 +3128,13 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                       {expandedEditId === item.id ? '收起版本' : '查看该版本正文'}
                     </button>
                   </div>
+                  <div className="flex flex-wrap gap-3 text-xs">
+                    {edits.length > 1 && <label><input type="checkbox" checked={comparedIds.includes(item.id)}
+                      disabled={comparedIds.length === 2 && !comparedIds.includes(item.id)}
+                      onChange={ev => setComparedIds(ev.target.checked ? [...comparedIds, item.id] : comparedIds.filter(id => id !== item.id))} /> 对比此版</label>}
+                    {isPostAuthor && post?.status === 'published' && <button className="text-wb-brand" disabled={copyingVersion || copiedVersion === item.id}
+                      onClick={() => void restoreVersion(item.id)}>{copiedVersion === item.id ? '已保存到草稿箱' : '恢复为新草稿'}</button>}
+                  </div>
                   {expandedEditId === item.id && (
                     <pre className="mt-1 p-3 rounded-xl bg-wb-bg-surface border border-wb-border-subtle text-2xs text-wb-text-secondary whitespace-pre-wrap break-words max-h-64 overflow-y-auto">
                       {item.old_content_md}
@@ -2787,11 +3152,12 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
           <div
             role="dialog"
             aria-modal="true"
-            aria-label="操作对话框"
-            className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in"
+            aria-label="修改文章内容"
+            className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-sm animate-fade-in"
             onClick={(e) => {
               if (e.target === e.currentTarget) {
-                const isDirty = editTitle !== (post?.title || '') || editContent !== (post?.content_md || '');
+                const isDirty = editTitle !== post.title || editContent !== postMarkdown(post) ||
+                  editDeclaration !== (post.declaration || '');
                 if (!isDirty) {
                   setEditPostOpen(false);
                 }
@@ -2799,7 +3165,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
             }}
           >
             <div
-              className="w-full max-w-2xl bg-wb-bg-elevated border border-wb-border-strong rounded-3xl p-6 md:p-8 shadow-2xl space-y-5 animate-scale-up max-h-[90vh] overflow-y-auto"
+              className="w-full max-w-4xl bg-wb-bg-elevated border border-wb-border-strong rounded-3xl p-4 sm:p-6 shadow-2xl space-y-5 animate-scale-up max-h-[90dvh] overflow-y-auto"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between pb-3 border-b border-wb-border-subtle">
@@ -2830,18 +3196,39 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                   />
                 </div>
 
-                <div>
-                  <label className="block text-xs font-semibold text-wb-text-secondary mb-1">
-                    Markdown 正文
-                  </label>
-                  <textarea
-                    rows={12}
-                    value={editContent}
-                    onChange={(e) => setEditContent(e.target.value)}
-                    placeholder="编辑 Markdown 正文..."
-                    className="w-full p-3.5 bg-wb-bg-subtle border border-wb-border-subtle rounded-xl text-wb-text-primary font-mono text-xs focus:outline-none focus:border-wb-border-strong leading-relaxed resize-y"
-                  />
-                </div>
+                <section className="rounded-xl border border-wb-border-subtle bg-wb-bg-surface" aria-label="正文编辑器">
+                  <div className="flex items-center justify-between gap-2 rounded-t-xl border-b border-wb-border-subtle bg-wb-bg-subtle px-3 py-2">
+                    <span className="font-semibold text-wb-text-secondary">文章正文</span>
+                    <div className="flex gap-1" role="group" aria-label="编辑模式">
+                      {(['markdown', 'rich'] as const).map((mode) => (
+                        <button key={mode} type="button" aria-pressed={editMode === mode} disabled={editUploads > 0}
+                          className="rounded-lg px-2.5 py-1.5 text-wb-text-secondary hover:text-wb-text-primary aria-pressed:bg-wb-bg-elevated aria-pressed:text-wb-text-primary"
+                          onClick={() => setEditMode(mode)}>{mode === 'markdown' ? 'Markdown' : '富文本'}</button>
+                      ))}
+                    </div>
+                  </div>
+                  {editMode === 'rich' ? (
+                    <Suspense fallback={<p className="p-4 text-wb-text-muted" role="status">正在载入编辑器…</p>}>
+                      <RichTextEditor value={editContent} onChange={setEditContent} uploadImage={uploadEditImage} />
+                    </Suspense>
+                  ) : (
+                    <textarea
+                      aria-label="Markdown 正文"
+                      rows={12}
+                      value={editContent}
+                      onChange={(e) => setEditContent(e.target.value)}
+                      placeholder="编辑 Markdown 正文…"
+                      className="block w-full resize-y rounded-b-xl bg-transparent p-3.5 font-mono text-sm leading-relaxed text-wb-text-primary focus-visible:outline-wb-border-strong"
+                    />
+                  )}
+                </section>
+
+                <CustomDropdown
+                  label="文章说明"
+                  value={editDeclaration}
+                  onChange={setEditDeclaration}
+                  options={Object.entries(declarationLabels).map(([value, label]) => ({ value, label }))}
+                />
               </div>
 
               <div className="flex items-center justify-end gap-3 pt-2 border-t border-wb-border-subtle">
@@ -2854,7 +3241,7 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
                 </button>
                 <button
                   type="button"
-                  disabled={savingEdit}
+                  disabled={savingEdit || editUploads > 0}
                   onClick={handleSavePostEdit}
                   className="wb-pressable px-5 py-2 rounded-capsule bg-wb-text-primary text-wb-bg-page text-xs font-semibold shadow-sm hover:opacity-90 disabled:opacity-50"
                 >
@@ -2876,9 +3263,9 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
       />
 
       {/* 内联快速评论：点底栏直接在原地写，不打断当前阅读位置 */}
-      {quickOpen && (
+      {!novelOpen && quickOpen && (
         <div
-          className="lg:hidden fixed inset-0 z-[80] bg-black/40"
+          className="fixed inset-0 z-[80] bg-black/40 xl:hidden"
           onClick={() => setQuickOpen(false)}
         >
           <div
@@ -2928,9 +3315,8 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
 
       {/* 移动端吸底操作栏 (底栏浮动唤起) */}
       <div
-        className="lg:hidden fixed left-3 right-3 z-40 frost border border-wb-border-subtle rounded-2xl px-3 h-14 shadow-lg flex items-center justify-between gap-3 transition-[transform,opacity] duration-300 ease-out will-change-transform"
+        className="wb-reader-actions fixed z-40 flex h-12 items-center justify-between gap-1.5 rounded-2xl border border-wb-border-subtle px-2 frost shadow-lg transition-[transform,opacity] duration-[420ms] ease-[cubic-bezier(.34,1.56,.64,1)] sm:h-14 sm:gap-3 sm:px-3 xl:hidden"
         style={{
-          bottom: 'calc(0.65rem + env(safe-area-inset-bottom, 0px))',
           transform: barHidden ? 'translateY(170%)' : 'translateY(0)',
           opacity: barHidden ? 0 : 1,
         }}
@@ -2939,25 +3325,27 @@ export const PostDetailPopup: React.FC<PostDetailPopupProps> = ({ postId, target
         <button
           type="button"
           onClick={() => setQuickOpen(true)}
-          className="flex-1 flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-wb-bg-subtle border border-wb-border-subtle text-xs text-wb-text-muted hover:text-wb-text-primary text-left transition-colors"
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-full border border-wb-border-subtle bg-wb-bg-subtle px-2 py-1.5 text-left text-xs text-wb-text-muted transition-colors hover:text-wb-text-primary sm:px-3.5"
         >
-          <Edit3 className="w-3.5 h-3.5 text-wb-text-muted" />
-          <span className="truncate">写下你的极客见解...</span>
+          <Edit3 className="h-3.5 w-3.5 shrink-0 text-wb-text-muted" />
+          <span className="truncate">写评论</span>
         </button>
 
         {/* 快捷互动小动作 */}
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-3">
           <button
             type="button"
+            aria-pressed={!!post?.is_liked}
             onClick={handleLike}
             className="inline-flex items-center gap-1 text-xs text-wb-text-secondary hover:text-wb-text-primary"
           >
             <Heart className={`w-4 h-4 ${post.is_liked ? 'text-wb-danger fill-current' : ''}`} />
-            <span>{post.like_count > 0 ? post.like_count : ''}</span>
+            <span key={post.like_count} className="wb-count">{post.like_count > 0 ? post.like_count : ''}</span>
           </button>
 
           <button
             type="button"
+            aria-pressed={!!post?.is_collected}
             onClick={handleCollect}
             className="inline-flex items-center gap-1 text-xs text-wb-text-secondary hover:text-wb-text-primary"
           >

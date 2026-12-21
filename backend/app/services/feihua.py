@@ -14,6 +14,7 @@ import random
 import re
 import sqlite3
 import threading
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -144,8 +145,14 @@ def validate(raw_verse: str, flag: str, mode: str = "auto") -> Tuple[bool, str, 
     return True, "", verse, info
 
 
+@lru_cache(maxsize=1)
 def stats() -> Dict[str, object]:
-    """词库规模（后台/面板展示用）。"""
+    """词库规模（后台/面板展示用）。
+
+    诗词库是只读静态文件，行数在进程生命周期内不会变化，因此结果缓存一份即可。
+    否则每次调用都要对 80 万行的 verses 表做全表 COUNT，单次约 200ms，
+    放在事件循环里会阻塞整个 worker。
+    """
     conn = _db()
     if conn is None:
         return {"available": False, "verses": 0, "works": 0, "flags": 0, "path": str(_DB_PATH)}

@@ -1,27 +1,33 @@
+import base64
+from collections import OrderedDict
+import hashlib
+import json
 import logging
 import re
 import math
 from datetime import datetime, timezone, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, File, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc, func, and_, or_, delete, update, case, text
+from sqlalchemy import Float, cast, select, desc, func, and_, or_, delete, update, case, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from app.core.database import get_db, get_redis
-from app.core.timezone import utc_now, format_utc_iso
+from app.core.timezone import utc_now, format_utc_iso, SITE_TZ
 from app.models.post import Post, Category, PostEdit, PostImage, Like, Collection, PostSeries, SeriesItem
 from app.models.poll import Poll, PollOption, PollVote
 from app.models.user import User, Follow
 from app.models.system import Notification
-from app.schemas.interaction import PollDetailResponse, PollOptionResponse
+from app.services.polls import build_poll_detail_response, poll_window, sync_poll_window
+from app.routers.books import attach_book_cover, book_id_for_post, group_long_books, notify_new_chapter, prepare_book
 from app.schemas.post import (
     PostCreateRequest,
     PostUpdateRequest,
     PostSimpleResponse,
     PostDetailResponse,
+    FeedBook,
     TOCItem,
     PostDraftRequest,
     PostMoveCategoryRequest,
@@ -40,7 +46,8 @@ from app.routers.deps import (
     get_current_moderator,
     is_admin_role,
 )
-from app.services.sensitive_service import sensitive_filter
+from app.services.checkin_rewards import credit_daily_task
+from app.services.sensitive_service import scan_publication_text
 from app.services.level_service import (
     add_user_experience,
     deduct_user_experience,
@@ -48,8 +55,16 @@ from app.services.level_service import (
     get_system_setting_int,
 )
 from app.services.image_service import get_compatible_upload_preview, save_upload_image
-from app.utils.sanitizer import clean_html
-from app.core.cache import get_cached_json, set_cached_json, invalidate_posts_cache, invalidate_categories_cache
+from app.utils.sanitizer import clean_html, strip_rich_typography
+from app.utils.reading import reading_minutes as _reading_minutes
+from app.core.cache import (
+    get_cached_json,
+    invalidate_cache_pattern,
+    invalidate_categories_cache,
+    invalidate_posts_cache,
+    invalidate_engagement, changed_counts, feed_lock, feed_revision,
+    set_cached_json,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +138,7 @@ async def _claim_album_weekly_slot(db: AsyncSession, author: User) -> datetime:
 def extract_toc_and_reading_time(md_content: str):
     """从 Markdown 提取大纲目录与预估阅读时间"""
     toc: List[TOCItem] = []
+    md_content = strip_rich_typography(md_content)
     lines = md_content.split("\n")
     for line in lines:
         match = re.match(r'^(#{1,3})\s+(.+)$', line.strip())
@@ -132,13 +148,8 @@ def extract_toc_and_reading_time(md_content: str):
             anchor_id = re.sub(r'[^\w\u4e00-\u9fa5]+', '-', text).strip('-').lower()
             toc.append(TOCItem(id=anchor_id, text=text, level=level))
 
-    # 计算预计阅读时长 (中文约 400 字/分)
-    chinese_chars = len(re.findall(r'[\u4e00-\u9fa5]', md_content))
-    words = len(re.findall(r'\b\w+\b', md_content))
-    total_effective = chinese_chars + words
-    minutes = max(1, math.ceil(total_effective / 350))
+    return toc, _reading_minutes(md_content)
 
-    return toc, minutes
 
 def smart_extract_title_from_md(content_md: str, post_type: str = "post", created_at: Optional[datetime] = None) -> Optional[str]:
     """
@@ -151,7 +162,7 @@ def smart_extract_title_from_md(content_md: str, post_type: str = "post", create
     if not content_md or not content_md.strip():
         return None
 
-    lines = content_md.strip().split("\n")
+    lines = strip_rich_typography(content_md).strip().split("\n")
     extracted_topic = None
 
     for raw_line in lines:
@@ -206,56 +217,17 @@ def smart_extract_title_from_md(content_md: str, post_type: str = "post", create
             date_str = datetime.now(timezone.utc).strftime("%m-%d")
         return f"【极客早报 · {date_str}】{extracted_topic}"
 
-async def build_poll_detail_response(poll: Optional[Poll], user: Optional[User], db: AsyncSession) -> Optional[PollDetailResponse]:
-    if not poll:
-        return None
-    # 显式异步载入全部选项，避免 relationship lazyload MissingGreenlet 错误
-    opt_q = select(PollOption).where(PollOption.poll_id == poll.id).order_by(PollOption.id.asc())
-    opt_res = await db.execute(opt_q)
-    options = opt_res.scalars().all()
-    now = datetime.now(timezone.utc)
-    exp = poll.expires_at if (poll.expires_at and poll.expires_at.tzinfo) else (poll.expires_at.replace(tzinfo=timezone.utc) if poll.expires_at else now)
-    is_expired = exp < now if exp else False
-
-    user_voted_options = set()
-    has_voted = False
-    if user:
-        v_q = select(PollVote.option_id).where(PollVote.poll_id == poll.id, PollVote.user_id == user.id)
-        v_res = await db.execute(v_q)
-        user_voted_options = set(v_res.scalars().all())
-        has_voted = len(user_voted_options) > 0
-
-    total_votes = sum(o.vote_count for o in options)
-    options_res = []
-    for o in options:
-        pct = round((o.vote_count / total_votes * 100), 1) if total_votes > 0 else 0.0
-        options_res.append(PollOptionResponse(
-            id=o.id,
-            option_text=o.option_text,
-            vote_count=o.vote_count,
-            percentage=pct,
-            is_voted=(o.id in user_voted_options)
-        ))
-
-    return PollDetailResponse(
-        id=poll.id,
-        title=poll.title,
-        is_multiple=poll.is_multiple,
-        max_choices=poll.max_choices,
-        expires_at=poll.expires_at,
-        is_expired=is_expired,
-        total_votes=total_votes,
-        has_voted=has_voted,
-        options=options_res
-    )
-
-
 def _plain_summary(md: str, limit: int = 110) -> str:
     """从 Markdown 正文提取一段纯文本摘要，供专业版卡片流展示。"""
+    from html import unescape
     import re as _re
-    text = _re.sub(r"```[\s\S]*?```", " ", md or "")
+    text = _re.sub(r"```[\s\S]*?```", " ", strip_rich_typography(md or ""))
     text = _re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
     text = _re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    # Editors may save whitespace as HTML entities or literal line breaks.
+    text = unescape(unescape(text))
+    text = _re.sub(r"<\s*/?\s*(?:br|p|div)\b[^>]*>", " ", text, flags=_re.IGNORECASE)
+    text = _re.sub(r"&(?:nbsp|ensp|emsp|thinsp);?|[\u200b\u2060\ufeff]", " ", text, flags=_re.IGNORECASE)
     text = _re.sub(r"[#>*`|~_\-]+", " ", text)
     text = _re.sub(r"\s+", " ", text).strip()
     return text[:limit]
@@ -359,27 +331,7 @@ async def mark_images_attached(
 
 
 async def maybe_unlock_word_tribulation(db, user, post) -> None:
-    """彩蛋「字数渡劫人」。
-
-    字数口径与编辑器显示的「N 字符」完全一致：直接用 content_md 的原始长度，
-    不去空白、不解析 Markdown。作者看到 666 就是 666。
-    仅在「已发布」文章上判定，草稿/定时/编辑历史都不占用当天额度。
-    """
-    if getattr(post, "status", None) != "published":
-        return
-    try:
-        if len(getattr(post, "content_md", "") or "") in (666, 888, 999):
-            from app.services.achievement_engine import unlock_egg
-            result = await unlock_egg(db, user, "egg_word_tribulation")
-            if not result.get("unlocked"):
-                logger.info(
-                    "word_tribulation skipped: post=%s reason=%s",
-                    getattr(post, "id", "?"), result.get("reason"),
-                )
-    except Exception:
-        # 不能再静默吞掉：否则「条件命中但不解锁」完全无法排查
-        logger.exception("word_tribulation check failed: post=%s", getattr(post, "id", "?"))
-
+    return None  # Public edition does not include hidden achievements.
 
 @router.get("/album-quota")
 async def album_quota(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
@@ -399,6 +351,7 @@ async def album_quota(user: User = Depends(get_current_user), db: AsyncSession =
 @router.post("", response_model=PostDetailResponse)
 async def create_post(
     req: PostCreateRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
@@ -413,6 +366,47 @@ async def create_post(
     requested_status = (req.status or "published").lower()
     if requested_status not in ("draft", "scheduled", "published"):
         raise HTTPException(status_code=400, detail="不支持的发布状态，仅支持 draft / scheduled / published")
+
+    category = await db.get(Category, req.category_id) if req.category_id else None
+    # Resolve the actual stored category before choosing the word-filter policy.
+    if category is None:
+        if req.category_id:
+            gen_res = await db.execute(select(Category).where(or_(Category.slug == "general", Category.name == "综合交流")))
+            category = gen_res.scalar_one_or_none()
+        if category is None:
+            first_cat_res = await db.execute(select(Category).order_by(Category.sort_order.asc(), Category.id.asc()).limit(1))
+            category = first_cat_res.scalar_one_or_none()
+    category_slug = category.slug if category is not None else None
+    is_share = category_slug == "share"
+    book = None
+    book_number = None
+    draft = None
+    publish_id = None
+    if req.book:
+        if not is_share or requested_status != "published" or req.post_type != "post":
+            raise HTTPException(400, "作品须通过好文分享板块直接发布")
+        if not (req.title or "").strip():
+            raise HTTPException(400, "请填写作品名或章节标题")
+        publish_id = req.draft_id or req.book.request_id
+        if publish_id:
+            # 串行处理同一草稿或客户端发布请求，避免重试创建重复的书或章节。
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"bookshelf:{publish_id}"},
+            )
+            draft = await db.scalar(select(Post).where(Post.id == publish_id).with_for_update())
+            if draft:
+                if draft.author_id != user.id:
+                    raise HTTPException(404, "草稿不存在")
+                existing_book = await db.scalar(select(book_id_for_post(draft.id)))
+                if existing_book and draft.status == "published":
+                    await _drop_post_detail_cache(draft.id, user.id)
+                    return await get_post_detail(draft.id, request, user, db)
+                saved_request = (draft.book_draft or {}).get("request_id")
+                if existing_book or draft.status != "draft" or (not req.draft_id and saved_request != str(publish_id)):
+                    raise HTTPException(409, "这份草稿已无法作为新作品或章节发布")
+            elif req.draft_id:
+                raise HTTPException(404, "草稿不存在，请重新保存后发布")
 
     scheduled_at_value = None
     if requested_status == "scheduled":
@@ -447,6 +441,8 @@ async def create_post(
 
     # 官方新闻早报/每日日报只有管理员与超级管理员可发，普通用户自动降级为普通帖子
     effective_post_type = req.post_type
+    if effective_post_type == "food_topic":
+        raise HTTPException(status_code=410, detail="美食帖已下线，午餐转盘仍可使用")
     if effective_post_type == "news" and user.role not in ["super_admin", "admin"]:
         effective_post_type = "post"
 
@@ -460,63 +456,30 @@ async def create_post(
             raw_title = "极客技术前沿讨论"
 
     # 敏感词审查
-    is_blocked, hit_words, replaced_title = sensitive_filter.scan(raw_title)
+    is_blocked, hit_words, replaced_title = scan_publication_text(raw_title, category_slug)
     if is_blocked:
         raise HTTPException(status_code=400, detail=f"标题包含违规内容: {', '.join(hit_words)}")
 
-    is_blocked_c, hit_words_c, replaced_content = sensitive_filter.scan(req.content_md)
+    is_blocked_c, hit_words_c, replaced_content = scan_publication_text(req.content_md, category_slug)
     if is_blocked_c:
         raise HTTPException(status_code=400, detail=f"正文包含违规内容: {', '.join(hit_words_c)}")
 
     toc, read_time = extract_toc_and_reading_time(replaced_content)
 
     # 好文分享：必须声明原创/转载；转载必须注明来源，否则不允许发布
-    try:
-        from app.models.post import Category as _Cat
-        _cat = (await db.execute(
-            select(_Cat).where(_Cat.id == req.category_id)
-        )).scalar_one_or_none() if req.category_id else None
-        if _cat and _cat.slug == "share":
-            _st = (getattr(req, "source_type", None) or "").strip()
-            _note = (getattr(req, "source_note", None) or "").strip()
-            if _st not in ("original", "repost"):
-                raise HTTPException(status_code=400, detail="好文分享需选择「原创」或「转载」")
-            if _st == "repost" and len(_note) < 2:
-                raise HTTPException(status_code=400, detail="转载必须注明文章来源")
-            if req.status == "published" and not getattr(req, "source_ack", False):
-                raise HTTPException(status_code=400, detail="请先勾选「我已知晓」承诺书")
-    except HTTPException:
-        raise
-    except Exception:
-        pass
+    if is_share:
+        if requested_status != "draft" and not req.book:
+            raise HTTPException(400, "请选择发布短篇、创建长篇或续写长篇")
+        if req.source_type not in ("original", "repost"):
+            raise HTTPException(400, "好文分享需选择「原创」或「转载」")
+        if req.source_type == "repost" and len((req.source_note or "").strip()) < 2:
+            raise HTTPException(400, "转载必须注明文章来源")
+        if requested_status == "published" and not req.source_ack:
+            raise HTTPException(400, "请先勾选「我已知晓」承诺书")
 
-    # 验证分类是否存在，若不存在自动降级到首选默认分类
-    valid_category_id = None
-    category_name = "综合交流"
-    if req.category_id:
-        cat_res = await db.execute(select(Category).where(Category.id == req.category_id))
-        cat_obj = cat_res.scalar_one_or_none()
-        if cat_obj:
-            valid_category_id = cat_obj.id
-            category_name = cat_obj.name
-        else:
-            gen_res = await db.execute(select(Category).where(or_(Category.slug == "general", Category.name == "综合交流")))
-            gen_cat = gen_res.scalar_one_or_none()
-            if gen_cat:
-                valid_category_id = gen_cat.id
-                category_name = gen_cat.name
-            else:
-                first_cat_res = await db.execute(select(Category).order_by(Category.sort_order.asc(), Category.id.asc()).limit(1))
-                first_cat = first_cat_res.scalar_one_or_none()
-                if first_cat:
-                    valid_category_id = first_cat.id
-                    category_name = first_cat.name
-    else:
-        first_cat_res = await db.execute(select(Category).order_by(Category.sort_order.asc(), Category.id.asc()).limit(1))
-        first_cat = first_cat_res.scalar_one_or_none()
-        if first_cat:
-            valid_category_id = first_cat.id
-            category_name = first_cat.name
+    # 与审核使用同一已解析分类，避免实际板块与规则不一致。
+    valid_category_id = category.id if category is not None else None
+    category_name = category.name if category is not None else "综合交流"
 
     # 限制每日文章发布上限 (超级管理员与管理员免限制)
     beijing_tz = timezone(timedelta(hours=8))
@@ -546,12 +509,17 @@ async def create_post(
     if _uses_album_quota(requested_status, req.image_urls):
         album_quota_at = await _claim_album_weekly_slot(db, user)
 
-    new_post = Post(
+    if req.book:
+        book, book_number = await prepare_book(db, req.book, user.id, replaced_title)
+
+    post_values = dict(
         author_id=user.id,
         category_id=valid_category_id,
         title=replaced_title,
         content_md=replaced_content,
+        read_minutes=read_time,
         content_html=clean_html(replaced_content),
+        declaration=req.declaration,
         source_type=(getattr(req, "source_type", None) or None),
         source_note=((getattr(req, "source_note", None) or "").strip()[:500] or None),
         content_type=getattr(req, "content_type", "markdown") or "markdown",
@@ -564,10 +532,31 @@ async def create_post(
         image_urls=(req.image_urls or None),
         cover_image=(req.image_urls[0] if req.image_urls else req.cover_image),
     )
-    if requested_status == "published":
+    if draft:
+        new_post = draft
+        for field, value in post_values.items():
+            setattr(new_post, field, value)
+        new_post.book_draft = None
+        new_post.poll_draft = None
+        if new_post.first_published_at is None:
+            # 从未公开的草稿按实际发布时间计入日配额。
+            new_post.created_at = utc_now()
+    else:
+        new_post = Post(**post_values)
+        if publish_id:
+            new_post.id = publish_id
+        db.add(new_post)
+    first_publication = requested_status == "published" and new_post.first_published_at is None
+    if first_publication:
         new_post.first_published_at = utc_now()
-    db.add(new_post)
     await db.flush()
+    if book:
+        db.add(SeriesItem(series_id=book.id, post_id=new_post.id, sort_order=book_number))
+        if req.book and req.book.kind == "chapter":
+            await notify_new_chapter(db, book, new_post, book_number, first_publication=first_publication)
+    work_cover = req.book.cover_image if req.book and req.book.kind != "chapter" else None
+    if work_cover:
+        await attach_book_cover(db, user.id, new_post.id, work_cover)
     await mark_images_attached(
         db, new_post.id,
         f"{req.content_md or ''} {req.cover_image or ''}",
@@ -575,11 +564,11 @@ async def create_post(
     )
 
     # 发帖经验奖励：正文有效字符 >= 15 字，受系统每日经验获取上限保护
-    clean_content_text = re.sub(r'[\s#*`\-_~>|\[\]\(\)!]+', '', req.content_md or "")
+    clean_content_text = re.sub(r'[\s#*`\-_~>|\[\]\(\)!]+', '', strip_rich_typography(req.content_md or ""))
     is_substantive = len(clean_content_text) >= 15
 
     # 只有真正公开发布才计入发帖经验，避免"存草稿刷经验"
-    if is_substantive and requested_status == "published":
+    if is_substantive and first_publication:
         post_exp_reward = await get_system_setting_int(db, "post_exp_reward", 15)
         await add_user_experience(user, post_exp_reward, db)
     await record_user_activity(user, db)
@@ -595,7 +584,7 @@ async def create_post(
             title=poll_req.title,
             is_multiple=poll_req.is_multiple,
             max_choices=poll_req.max_choices,
-            expires_at=datetime.now(timezone.utc) + timedelta(days=duration)
+            **poll_window(requested_status, scheduled_at_value, duration, utc_now())
         )
         db.add(new_poll)
         await db.flush()
@@ -619,16 +608,19 @@ async def create_post(
             await db.flush()
             await create_qa_question(db, new_post, user)
 
-    if requested_status == "published":
+    if first_publication:
         from app.services.desktop_pet import award_tech_post_drop
 
         await award_tech_post_drop(db, new_post)
+        await credit_daily_task(db, user.id, "post", new_post.first_published_at.astimezone(SITE_TZ).date())
     await db.commit()
     await db.refresh(new_post)
     await invalidate_posts_cache()
+    if draft:
+        await invalidate_cache_pattern(f"cache:post:{new_post.id}:*")
 
     # 新帖发布后立即触发一条 AI 评论（新闻早报类由 auto_comment_post 内部过滤）
-    if requested_status == "published" and effective_post_type != "news":
+    if first_publication and effective_post_type != "news":
         from app.services.ai_service import schedule_ai_comment
         schedule_ai_comment(str(new_post.id))
 
@@ -638,6 +630,7 @@ async def create_post(
 
     return PostDetailResponse(
         id=new_post.id,
+        book_id=book.id if book else None,
         title=new_post.title,
         content_md=new_post.content_md,
         content_html=new_post.content_html,
@@ -645,6 +638,7 @@ async def create_post(
         source_type=getattr(new_post, "source_type", None),
         source_note=getattr(new_post, "source_note", None),
         post_type=new_post.post_type,
+        declaration=new_post.declaration,
         status=new_post.status,
         comment_policy=new_post.comment_policy,
         is_pinned=new_post.is_pinned,
@@ -670,7 +664,7 @@ async def create_post(
 
 def _build_match_snippet(content_md: str, query: str, length: int = 120) -> Optional[str]:
     """搜索结果摘要：截取关键词附近的纯文本片段，说明"为什么命中"。"""
-    plain = re.sub(r"[#*`>~\-\[\]\(\)!|]+", " ", content_md or "")
+    plain = re.sub(r"[#*`>~\-\[\]\(\)!|]+", " ", strip_rich_typography(content_md or ""))
     plain = " ".join(plain.split())
     keyword = (query or "").strip()
     if not plain or not keyword:
@@ -690,27 +684,12 @@ def _build_match_snippet(content_md: str, query: str, length: int = 120) -> Opti
     return ("…" if start > 0 else "") + plain[start:end] + ("…" if end < len(plain) else "")
 
 
-@router.get("", response_model=List[PostSimpleResponse])
-async def list_posts(
-    response: Response,
-    q: Optional[str] = None,
-    category_id: Optional[int] = None,
-    category: Optional[str] = None,
-    post_type: Optional[str] = None,
-    tag: Optional[str] = None,
-    author: Optional[str] = None,
-    time_range: Optional[str] = Query(None, pattern="^(week|month|year)$"),
-    sort_by: str = Query("latest", pattern="^(latest|oldest|hot|comments|relevance)$"),
-    page: int = Query(1, ge=1),
-    size: int = Query(50, ge=1, le=200),
-    db: AsyncSession = Depends(get_db)
-):
-    # 公共过滤条件：列表查询与总数统计共用，保证「共 N 篇」与分页一致
-    where_clauses = [
-        Post.status == "published",
-        User.status.not_in(("banned", "deactivated", "deleting")),
-    ]
+def _public_feed_key(category_id, category, post_type, tag, sort_by, size, revision, compact):
+    scope = [category_id, category, post_type, tag, sort_by, size, revision, compact]
+    return "cache:posts:feed_v3:" + hashlib.sha256(json.dumps(scope).encode()).hexdigest()
 
+
+def _feed_search(where_clauses, q):
     if q and q.strip():
         tokens = [t.strip() for t in q.strip().split() if t.strip()][:10]
         token_clauses = []
@@ -728,6 +707,139 @@ async def list_posts(
         if token_clauses:
             where_clauses.append(and_(*token_clauses))
 
+
+class FeedAnchor(BaseModel):
+    scope: str
+    as_of: datetime
+    pinned: bool
+    at: datetime
+    post_id: UUID
+    rank: float = Field(0, allow_inf_nan=False, ge=0, le=1e12)
+    title: int = Field(0, ge=0, le=1)
+    tag: int = Field(0, ge=0, le=1)
+
+
+def _decode_cursor(value, scope):
+    if not value:
+        return None
+    try:
+        anchor = FeedAnchor.model_validate_json(base64.urlsafe_b64decode(value))
+        if anchor.scope != scope or anchor.as_of.tzinfo is None or anchor.at.tzinfo is None:
+            raise ValueError
+        return anchor
+    except (ValueError, TypeError):
+        raise HTTPException(422, "列表条件已改变，请从第一页重新加载")
+
+
+def _encode_cursor(row, scope, as_of, sort_by):
+    post = row[0]
+    values = row._mapping
+    at = values.get("feed_time", post.created_at)
+    anchor = FeedAnchor(
+        scope=scope, as_of=as_of, pinned=post.is_pinned, post_id=post.id,
+        at=at if at.tzinfo else at.replace(tzinfo=timezone.utc),
+        rank=(values.get("hot_rank", 0) if sort_by == "hot" else
+              post.comment_count if sort_by == "comments" else post.like_count if sort_by == "relevance" else 0),
+        title=values.get("title_hit", 0), tag=values.get("tag_hit", 0),
+    )
+    return base64.urlsafe_b64encode(anchor.model_dump_json().encode()).decode()
+
+
+def _ordered_feed(query, sort_by, q, feed_time, *, anchor=None, as_of=None):
+    # Every ordering ends with a unique tie break. Freeze the hotness clock for
+    # the entire continuation; live likes/edits may still change the underlying rows.
+    fields = []
+    if sort_by == "hot":
+        # 工业级 Hacker News / Reddit 热度衰减算法（SQL 全量排序，修复此前 150 条
+        # 候选截断导致深分页返回空页的问题）:
+        # Score = (点赞*2 + 评论*3 + 浏览*0.2 + 收藏*3) / (距离发布小时数 + 2)^1.5
+        hours_elapsed = func.greatest(
+            0.0,
+            func.extract("epoch", (as_of if as_of is not None else func.now()) - feed_time) / 3600.0
+        )
+        decay_score = (
+            (Post.like_count * 2.0) + (Post.comment_count * 3.0)
+            + (Post.view_count * 0.2) + (func.coalesce(Post.collect_count, 0) * 3.0)
+        ) / func.power(hours_elapsed + 2.0, 1.5)
+        score = cast(decay_score, Float).label("hot_rank")
+        query = query.add_columns(score)
+        fields.append((score, False, anchor.rank if anchor else None))
+    elif sort_by == "comments":
+        # 「热议」= 评论数优先，而不是与「热门互动」共用同一套热度公式
+        fields.append((Post.comment_count, False, int(anchor.rank) if anchor else None))
+    elif sort_by == "relevance" and q and q.strip():
+        # 综合匹配：标题命中 > 标签命中 > 互动量 > 时间
+        first_token = q.strip().split()[0][:50]
+        escaped_token = first_token.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+        like_token = f"%{escaped_token}%"
+        title_hit = case((Post.title.ilike(like_token, escape='\\'), 0), else_=1)
+        tag_hit = case((Post.tags.ilike(like_token, escape='\\'), 0), else_=1)
+        query = query.add_columns(title_hit.label("title_hit"), tag_hit.label("tag_hit"))
+        fields.extend([(title_hit, True, anchor.title if anchor else None),
+                       (tag_hit, True, anchor.tag if anchor else None),
+                       (Post.like_count, False, int(anchor.rank) if anchor else None)])
+    if sort_by != "hot":
+        fields.append((feed_time, sort_by == "oldest", anchor.at if anchor else None))
+    fields.append((Post.id, False, anchor.post_id if anchor else None))
+    if anchor:
+        tie = [Post.is_pinned.is_(anchor.pinned)]
+        after = [Post.is_pinned.is_(False)] if anchor.pinned else []
+        for expr, ascending, value in fields:
+            after.append(and_(*tie, expr > value if ascending else expr < value))
+            tie.append(expr == value)
+        query = query.where(or_(*after))
+    return query.order_by(Post.is_pinned.desc(), *(col.asc() if asc else col.desc() for col, asc, _ in fields))
+
+
+# Bounded fallback for historical rows: no mass backfill or full-article retention.
+# Content digest also covers edits made outside this worker.
+_read_minutes = OrderedDict()
+
+
+def _feed_minutes(post):
+    if isinstance(getattr(post, "read_minutes", None), int) and post.read_minutes > 0:
+        return post.read_minutes
+    content = post.content_md or ""
+    key = (post.id, hashlib.sha256(content.encode()).digest())
+    if key not in _read_minutes:
+        clean = strip_rich_typography(content)
+        _read_minutes[key] = _reading_minutes(clean)
+        if len(_read_minutes) > 4096:
+            _read_minutes.popitem(last=False)
+    _read_minutes.move_to_end(key)
+    return _read_minutes[key]
+
+
+@router.get("", response_model=List[PostSimpleResponse])
+async def list_posts(
+    response: Response,
+    q: Optional[str] = None,
+    category_id: Optional[int] = None,
+    category: Optional[str] = None,
+    post_type: Optional[str] = None,
+    tag: Optional[str] = None,
+    author: Optional[str] = None,
+    time_range: Optional[str] = Query(None, pattern="^(week|month|year)$"),
+    sort_by: str = Query("latest", pattern="^(latest|oldest|hot|comments|relevance)$"),
+    page: int = Query(1, ge=1),
+    size: int = Query(50, ge=1, le=200),
+    compact: bool = False,
+    cursor: str | None = Query(None, max_length=768),
+    db: AsyncSession = Depends(get_db)
+):
+    signature = hashlib.sha256(json.dumps([q, category_id, category, post_type, tag, author, time_range,
+                                           sort_by, size]).encode()).hexdigest()[:24]
+    anchor = _decode_cursor(cursor, signature) if compact else None
+    as_of = anchor.as_of if anchor else datetime.now(timezone.utc)
+    # 公共过滤条件：列表查询与总数统计共用，保证「共 N 篇」与分页一致
+    where_clauses = [
+        Post.status == "published",
+        Post.post_type != "food_topic",
+        User.status.not_in(("banned", "deactivated", "deleting")),
+    ]
+
+    _feed_search(where_clauses, q)
+
     if category_id:
         where_clauses.append(Post.category_id == category_id)
     if category and category != "全部":
@@ -739,138 +851,143 @@ async def list_posts(
         where_clauses.append(Post.tags.like(f"%{clean_t}%", escape='\\'))
     if author:
         where_clauses.append(User.username == author.strip())
-    if time_range:
-        days = {"week": 7, "month": 30, "year": 365}[time_range]
-        where_clauses.append(Post.created_at >= datetime.now(timezone.utc) - timedelta(days=days))
-
     base_query = (
         select(Post)
         .join(User, Post.author_id == User.id)
         .where(*where_clauses)
     )
+    feed_time = Post.created_at
+    if not (q and q.strip()):
+        base_query, chapters, feed_time = group_long_books(base_query)
+        base_query = base_query.add_columns(*chapters, feed_time)
+    if time_range:
+        days = {"week": 7, "month": 30, "year": 365}[time_range]
+        base_query = base_query.where(feed_time >= as_of - timedelta(days=days))
 
-    # 首页第一页（无关键词、无作者/时间筛选）优先读 Redis 缓存；
-    # 缓存同时保存列表与总数，命中时无需再执行一次 COUNT。
     cache_key = None
-    if page == 1 and not q and not author and not time_range:
-        # 注意：category（分类名）与 size 都必须进入缓存键。
-        # size 不参与键控时，先到的 10 条请求会把缓存写死，后到的 size=100 也只能拿到 10 条，
-        # 前端据此判定「没有更多」→ 无限滚动直接卡死。
-        cache_key = (
-            f"cache:posts:cat_{category_id or 0}_{category or 'all'}"
-            f"_type_{post_type or 'all'}_tag_{tag or 'none'}_sort_{sort_by}_size_{size}"
+    if page == 1 and not anchor and not q and not author and not time_range:
+        revision = await feed_revision(sort_by)
+        if revision is not None:
+            cache_key = _public_feed_key(category_id, category, post_type, tag, sort_by, size, revision, compact)
+
+    async def load_page():
+        if cache_key:
+            cached = await get_cached_json(cache_key)
+            if isinstance(cached, dict) and isinstance(cached.get("items"), list):
+                items = cached["items"]
+                dirty = await changed_counts(items)
+                if dirty:
+                    counts = (await db.execute(select(Post.id, Post.like_count, Post.comment_count)
+                                              .join(User, Post.author_id == User.id)
+                                              .where(*where_clauses, Post.id.in_([UUID(value) for value in dirty])))).all()
+                    by_id = {str(row.id): row for row in counts}
+                    if len(by_id) != len(dirty):
+                        return await query_page()
+                    for item in items:
+                        if row := by_id.get(item["id"]):
+                            item.update(like_count=row.like_count, comment_count=row.comment_count)
+                if compact:
+                    response.headers["X-Has-More"] = "1" if cached.get("cursor") else "0"
+                    if cached.get("cursor"):
+                        response.headers["X-Next-Cursor"] = cached["cursor"]
+                else:
+                    response.headers["X-Total-Count"] = str(cached["total"])
+                response.headers["X-Page"] = str(page)
+                response.headers["X-Page-Size"] = str(size)
+                return items
+        return await query_page()
+
+    async def query_page():
+        total = None
+        if not compact:
+            total = (await db.execute(base_query.with_only_columns(func.count(Post.id)))).scalar_one()
+            response.headers["X-Total-Count"] = str(int(total or 0))
+        response.headers["X-Page"] = str(page)
+        response.headers["X-Page-Size"] = str(size)
+
+        query = base_query.options(
+            selectinload(Post.author), selectinload(Post.category), selectinload(Post.poll)
         )
-        cached = await get_cached_json(cache_key)
-        if isinstance(cached, dict) and isinstance(cached.get("items"), list):
-            response.headers["X-Total-Count"] = str(int(cached.get("total") or len(cached["items"])))
-            response.headers["X-Page"] = str(page)
-            response.headers["X-Page-Size"] = str(size)
-            return cached["items"]
-        if isinstance(cached, list) and cached:
-            # 兼容旧格式缓存（只有列表、没有总数），30 秒 TTL 后自然淘汰；
-            # 仍按本次 size 截断，避免跨 size 复用导致条数错乱
-            return cached[:size]
 
-    # 总数：用同一组条件统计，前端据此渲染「共 N 篇」与分页
-    total = (await db.execute(
-        select(func.count(Post.id))
-        .select_from(Post)
-        .join(User, Post.author_id == User.id)
-        .where(*where_clauses)
-    )).scalar_one()
-    response.headers["X-Total-Count"] = str(int(total or 0))
-    response.headers["X-Page"] = str(page)
-    response.headers["X-Page-Size"] = str(size)
+        query = _ordered_feed(query, sort_by, q, feed_time, anchor=anchor, as_of=as_of)
+        if not anchor and page > 1:
+            query = query.offset((page - 1) * size)
+        rows = (await db.execute(query.limit(size + int(compact)))).all()
+        next_cursor = None
+        if compact:
+            response.headers["X-Has-More"] = "1" if len(rows) > size else "0"
+            if len(rows) > size:
+                rows = rows[:size]
+                next_cursor = _encode_cursor(rows[-1], signature, as_of, sort_by)
+                response.headers["X-Next-Cursor"] = next_cursor
+        result = []
+        for row in rows:
+            p = row[0]
+            book_fields = _feed_book_fields(row)
+            r_time = _feed_minutes(p)
+            actual_title = p.title
+            if not actual_title or "今日技术头条与架构前沿精选" in actual_title:
+                extracted = smart_extract_title_from_md(p.content_md, p.post_type, p.created_at)
+                if extracted:
+                    actual_title = extracted
 
-    query = base_query.options(
-        selectinload(Post.author), selectinload(Post.category), selectinload(Post.poll)
+            result.append(PostSimpleResponse(
+                id=p.id,
+                post_type=p.post_type,
+                declaration=p.declaration,
+                status=p.status,
+                is_pinned=p.is_pinned,
+                is_essence=bool(getattr(p, 'is_essence', False)),
+                view_count=p.view_count,
+                like_count=p.like_count,
+                comment_count=p.comment_count,
+                **(book_fields or _feed_post_fields(p, actual_title)),
+                reading_time_minutes=r_time,
+                author_id=p.author_id,
+                author_username=p.author.username if p.author else "用户已注销",
+                author_nickname=p.author.nickname if p.author else None,
+                author_avatar=p.author.avatar_url if p.author else "",
+                author_level=p.author.level if p.author else 0,
+                category_id=p.category_id,
+                category_name=p.category.name if p.category else None,
+                tags=[t for t in p.tags.split(",") if t] if p.tags else [],
+                poll_id=p.poll.id if p.poll else None,
+                match_snippet=_build_match_snippet(p.content_md, q) if q else None,
+            ))
+
+        if cache_key and result:
+            cache_data = [p.model_dump(mode='json') for p in result]
+            await set_cached_json(cache_key, {"items": cache_data, "total": total, "cursor": next_cursor}, ttl=30)
+
+        return result
+
+
+    if cache_key:
+        async with feed_lock(cache_key):
+            return await load_page()
+    return await query_page()
+
+
+def _feed_post_fields(post: Post, title: str):
+    return dict(
+        title=title, cover_image=post.cover_image, image_urls=post.image_urls,
+        display_image=post.cover_image or _first_content_image(post.content_md),
+        created_at=post.created_at, summary=_plain_summary(post.content_md),
     )
 
-    if sort_by == "hot":
-        # 工业级 Hacker News / Reddit 热度衰减算法（SQL 全量排序，修复此前 150 条
-        # 候选截断导致深分页返回空页的问题）:
-        # Score = (点赞*2 + 评论*3 + 浏览*0.2 + 收藏*3) / (距离发布小时数 + 2)^1.5
-        hours_elapsed = func.greatest(
-            0.0,
-            func.extract("epoch", func.now() - Post.created_at) / 3600.0
-        )
-        decay_score = (
-            (Post.like_count * 2.0) + (Post.comment_count * 3.0)
-            + (Post.view_count * 0.2) + (func.coalesce(Post.collect_count, 0) * 3.0)
-        ) / func.power(hours_elapsed + 2.0, 1.5)
-        query = query.order_by(Post.is_pinned.desc(), decay_score.desc())
-        query = query.offset((page - 1) * size).limit(size)
-        res = await db.execute(query)
-        posts = res.scalars().all()
-    elif sort_by == "comments":
-        # 「热议」= 评论数优先，而不是与「热门互动」共用同一套热度公式
-        query = query.order_by(Post.is_pinned.desc(), Post.comment_count.desc(), Post.created_at.desc())
-        query = query.offset((page - 1) * size).limit(size)
-        res = await db.execute(query)
-        posts = res.scalars().all()
-    elif sort_by == "relevance" and q and q.strip():
-        # 综合匹配：标题命中 > 标签命中 > 互动量 > 时间
-        first_token = q.strip().split()[0][:50]
-        escaped_token = first_token.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
-        like_token = f"%{escaped_token}%"
-        title_hit = case((Post.title.ilike(like_token, escape='\\'), 0), else_=1)
-        tag_hit = case((Post.tags.ilike(like_token, escape='\\'), 0), else_=1)
-        query = query.order_by(
-            Post.is_pinned.desc(), title_hit, tag_hit, Post.like_count.desc(), Post.created_at.desc()
-        )
-        query = query.offset((page - 1) * size).limit(size)
-        res = await db.execute(query)
-        posts = res.scalars().all()
-    else:
-        # latest = 最新在前（倒序）；oldest = 最早在前（正序），置顶帖仍优先
-        _time_dir = Post.created_at.asc() if sort_by == "oldest" else Post.created_at.desc()
-        query = query.order_by(Post.is_pinned.desc(), _time_dir)
-        query = query.offset((page - 1) * size).limit(size)
-        res = await db.execute(query)
-        posts = res.scalars().all()
 
-    result = []
-    for p in posts:
-        _, r_time = extract_toc_and_reading_time(p.content_md)
-        actual_title = p.title
-        if not actual_title or "今日技术头条与架构前沿精选" in actual_title:
-            extracted = smart_extract_title_from_md(p.content_md, p.post_type, p.created_at)
-            if extracted:
-                actual_title = extracted
-
-        result.append(PostSimpleResponse(
-            id=p.id,
-            title=actual_title,
-            post_type=p.post_type,
-            status=p.status,
-            is_pinned=p.is_pinned,
-            is_essence=bool(getattr(p, 'is_essence', False)),
-            view_count=p.view_count,
-            like_count=p.like_count,
-            comment_count=p.comment_count,
-            cover_image=p.cover_image,
-            image_urls=getattr(p, 'image_urls', None),
-            display_image=p.cover_image or _first_content_image(p.content_md),
-            created_at=p.created_at,
-            reading_time_minutes=r_time,
-            author_id=p.author_id,
-            author_username=p.author.username if p.author else "用户已注销",
-            author_nickname=p.author.nickname if p.author else None,
-            author_avatar=p.author.avatar_url if p.author else "",
-            author_level=p.author.level if p.author else 0,
-            category_id=p.category_id,
-            category_name=p.category.name if p.category else None,
-            tags=[t for t in p.tags.split(",") if t] if p.tags else [],
-            poll_id=p.poll.id if p.poll else None,
-            match_snippet=_build_match_snippet(p.content_md, q) if q else None,
-            summary=_plain_summary(p.content_md),
-        ))
-
-    if cache_key and result:
-        cache_data = [p.model_dump(mode='json') for p in result]
-        await set_cached_json(cache_key, {"items": cache_data, "total": int(total or 0)}, ttl=30)
-
-    return result
+def _feed_book_fields(row):
+    values = row._mapping
+    if not values.get("book_id"):
+        return {}
+    return dict(
+        title=values["book_title"], cover_image=values["book_cover"], display_image=values["book_cover"],
+        created_at=values["feed_time"], summary=values["book_description"],
+        book=FeedBook(
+            id=values["book_id"], chapter_count=values["chapter_count"],
+            latest_number=values["latest_number"], latest_title=values["latest_title"],
+        ),
+    )
 
 @router.get("/latest-news", response_model=Optional[PostSimpleResponse])
 async def get_latest_news(db: AsyncSession = Depends(get_db)):
@@ -880,6 +997,14 @@ async def get_latest_news(db: AsyncSession = Depends(get_db)):
     结果就是切到「热议」时置顶卡片跳到几天前的旧日报，分类筛空时甚至会把普通文章当日报展示。
     这里固定按创建时间倒序取一条，与任何前端筛选状态无关。
     """
+    # 首页每次加载都会请求一次，30 秒缓存足够；发新日报后最多延迟半分钟出现。
+    cache_key = "cache:posts:latest-news:v1"
+    cached = await get_cached_json(cache_key)
+    if cached is not None:
+        try:
+            return PostSimpleResponse(**cached)
+        except Exception:
+            pass
     row = (await db.execute(
         select(Post)
         .join(User, Post.author_id == User.id)
@@ -896,17 +1021,18 @@ async def get_latest_news(db: AsyncSession = Depends(get_db)):
     if not row:
         return None
 
-    _, r_time = extract_toc_and_reading_time(row.content_md)
+    r_time = _feed_minutes(row)
     actual_title = row.title
     if not actual_title or "今日技术头条与架构前沿精选" in actual_title:
         extracted = smart_extract_title_from_md(row.content_md, row.post_type, row.created_at)
         if extracted:
             actual_title = extracted
 
-    return PostSimpleResponse(
+    response = PostSimpleResponse(
         id=row.id,
         title=actual_title,
         post_type=row.post_type,
+        declaration=row.declaration,
         status=row.status,
         is_pinned=row.is_pinned,
         is_essence=bool(getattr(row, 'is_essence', False)),
@@ -928,22 +1054,77 @@ async def get_latest_news(db: AsyncSession = Depends(get_db)):
         tags=[t for t in row.tags.split(",") if t] if row.tags else [],
         poll_id=row.poll.id if row.poll else None,
     )
+    await set_cached_json(cache_key, response.model_dump(mode='json'), ttl=30)
+    return response
+
+class TopicChange(BaseModel):
+    topic: str = Field(min_length=1, max_length=60)
+    followed: bool
+
+
+def topic_name(raw: str) -> str:
+    key = raw.strip().lstrip("#").strip()
+    if not key or "," in key or len(key) > 50 or not key.isprintable():
+        raise HTTPException(422, "话题需为 1–50 字，不含逗号")
+    return key
+
+
+@router.get("/feed/topics")
+async def my_topics(user: User = Depends(get_current_user)):
+    return {"topics": user.followed_topics or []}
+
+
+@router.put("/feed/topics")
+async def change_topic(payload: TopicChange, user: User = Depends(get_current_user),
+                       db: AsyncSession = Depends(get_db)):
+    key = topic_name(payload.topic)
+    owner = await db.scalar(select(User).where(User.id == user.id).with_for_update()
+                            .execution_options(populate_existing=True))
+    topics = {t.lower(): t for t in owner.followed_topics or []}
+    if payload.followed:
+        topics.setdefault(key.lower(), key)
+        if len(topics) > 50:
+            raise HTTPException(400, "最多关注 50 个话题")
+    else:
+        topics.pop(key.lower(), None)
+    owner.followed_topics = list(topics.values())
+    await db.commit()
+    return {"topics": list(topics.values())}
+
+
+def topic_filter(topics):
+    # Delimited equality, not substring search: e.g. C, C++ and C# are distinct.
+    from sqlalchemy import literal
+    tags = literal(",") + func.lower(func.coalesce(Post.tags, "")) + literal(",")
+    return or_(*(tags.contains("," + tag.lower() + ",", autoescape=True) for tag in topics))
 
 
 @router.get("/feed/following", response_model=List[PostSimpleResponse])
 async def list_following_feed(
+    response: Response,
+    q: Optional[str] = Query(None, max_length=200),
+    category: Optional[str] = None,
+    author: Optional[str] = None,
+    time_range: Optional[str] = Query(None, pattern="^(week|month|year)$"),
+    sort_by: Optional[str] = Query(None, pattern="^(latest|hot|comments|relevance)$"),
+    source: str = Query("authors", pattern="^(authors|topics)$"),
+    topic: Optional[str] = Query(None, max_length=50),
     page: int = Query(1, ge=1),
-    # 前端关注流无分页入口，单次拉取 size=100；此处上限需 >= 100，否则会 422 导致列表恒为空
     size: int = Query(20, ge=1, le=200),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """当前登录用户所关注创作者的专属动态流"""
-    fol_q = select(Follow.following_id).where(Follow.follower_id == current_user.id)
-    fol_res = await db.execute(fol_q)
-    following_ids = fol_res.scalars().all()
-    if not following_ids:
-        return []
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["X-Has-More"] = "0"
+    if source == "topics":
+        topics = current_user.followed_topics or []
+        if topic:
+            topics = [item for item in topics if item.lower() == topic_name(topic).lower()]
+        if not topics:
+            return []
+        match = topic_filter(topics)
+    else:
+        match = Post.author_id.in_(select(Follow.following_id).where(Follow.follower_id == current_user.id))
 
     query = (
         select(Post)
@@ -951,19 +1132,30 @@ async def list_following_feed(
         .join(User, Post.author_id == User.id)
         .where(
             Post.status == "published",
-            Post.author_id.in_(following_ids),
+            match,
             User.status.not_in(("banned", "deactivated", "deleting"))  # 被关注者封禁/注销后其历史动态不再出现在关注流
         )
-        .order_by(Post.created_at.desc())
-        .offset((page - 1) * size)
-        .limit(size)
     )
-    res = await db.execute(query)
-    posts = res.scalars().all()
+    query, chapters, feed_time = group_long_books(query)
+    filters = []
+    _feed_search(filters, q)
+    if category and category != "全部":
+        filters.append(Post.category.has(Category.name == category))
+    if author and author.strip():
+        filters.append(User.username == author.strip())
+    if time_range:
+        days = {"week": 7, "month": 30, "year": 365}[time_range]
+        filters.append(feed_time >= datetime.now(timezone.utc) - timedelta(days=days))
+    query = query.add_columns(*chapters, feed_time).where(*filters)
+    query = _ordered_feed(query, sort_by, q, feed_time) if sort_by else query.order_by(feed_time.desc(), Post.id.desc())
+    rows = (await db.execute(query.offset((page - 1) * size).limit(size + 1))).all()
+    response.headers["X-Has-More"] = "1" if len(rows) > size else "0"
+    rows = rows[:size]
 
     result = []
-    for p in posts:
-        _, r_time = extract_toc_and_reading_time(p.content_md)
+    for row in rows:
+        p = row[0]
+        r_time = _feed_minutes(p)
         actual_title = p.title
         if not actual_title or "今日技术头条与架构前沿精选" in actual_title:
             extracted = smart_extract_title_from_md(p.content_md, p.post_type, p.created_at)
@@ -972,18 +1164,15 @@ async def list_following_feed(
 
         result.append(PostSimpleResponse(
             id=p.id,
-            title=actual_title,
             post_type=p.post_type,
+            declaration=p.declaration,
             status=p.status,
             is_pinned=p.is_pinned,
             is_essence=bool(getattr(p, 'is_essence', False)),
             view_count=p.view_count,
             like_count=p.like_count,
             comment_count=p.comment_count,
-            cover_image=p.cover_image,
-            image_urls=getattr(p, 'image_urls', None),
-            display_image=p.cover_image or _first_content_image(p.content_md),
-            created_at=p.created_at,
+            **(_feed_book_fields(row) or _feed_post_fields(p, actual_title)),
             reading_time_minutes=r_time,
             author_username=p.author.username if p.author else "用户已注销",
             author_nickname=p.author.nickname if p.author else None,
@@ -1001,7 +1190,7 @@ def clean_post_title(title: str, content_md: str = "") -> str:
     if "今日技术头条与架构前沿精选" in clean:
         if content_md:
             import re
-            for line in content_md.split("\n"):
+            for line in strip_rich_typography(content_md).split("\n"):
                 line = line.strip()
                 if not line or line.startswith(">") or "今日极客要闻" in line:
                     continue
@@ -1020,7 +1209,7 @@ def clean_post_title(title: str, content_md: str = "") -> str:
         return clean.replace("今日技术头条与架构前沿精选", "全球前沿科技精选与深度动态")
     return clean
 
-async def get_24h_hot_posts(db: AsyncSession, limit: int = 5) -> list[Post]:
+async def get_24h_hot_posts(db: AsyncSession, limit: int = 5) -> list[dict]:
     """
     获取 24 小时热议精选：
     1. 优先严格筛选最近 24 小时内发表的已发布文章，按互动度 (评论*3 + 点赞*2 + 浏览*0.2) 降序；
@@ -1028,34 +1217,21 @@ async def get_24h_hot_posts(db: AsyncSession, limit: int = 5) -> list[Post]:
     3. 严格杜绝超过 48 小时（如数天前的老文章）依然霸占24小时热议榜单的问题。
     """
     now = utc_now()
-    since_24h = now - timedelta(hours=24)
-    q_24h = (
-        select(Post)
-        .where(Post.status == "published", Post.created_at >= since_24h)
-        .order_by((Post.comment_count * 3 + Post.like_count * 2 + Post.view_count * 0.2).desc())
+    query, chapters, feed_time = group_long_books(
+        select(Post).where(Post.status == "published", Post.post_type != "food_topic")
+    )
+    heat = Post.comment_count * 3 + Post.like_count * 2 + Post.view_count * 0.2
+    query = (
+        query.add_columns(chapters.book_title)
+        .where(feed_time >= now - timedelta(hours=48))
+        .order_by((feed_time >= now - timedelta(hours=24)).desc(), heat.desc(), Post.id.desc())
         .limit(limit)
     )
-    posts = list((await db.execute(q_24h)).scalars().all())
-
-    if len(posts) < limit:
-        needed = limit - len(posts)
-        existing_ids = [p.id for p in posts]
-        since_48h = now - timedelta(hours=48)
-        q_fallback = (
-            select(Post)
-            .where(
-                Post.status == "published",
-                Post.created_at >= since_48h,
-                Post.created_at < since_24h,
-                Post.id.notin_(existing_ids) if existing_ids else True
-            )
-            .order_by((Post.comment_count * 3 + Post.like_count * 2 + Post.view_count * 0.2).desc())
-            .limit(needed)
-        )
-        fallback_posts = (await db.execute(q_fallback)).scalars().all()
-        posts.extend(fallback_posts)
-
-    return posts
+    return [
+        {"id": str(post.id), "title": title or clean_post_title(post.title, post.content_md),
+         "comment_count": post.comment_count, "like_count": post.like_count}
+        for post, title in (await db.execute(query)).all()
+    ]
 
 @router.get("/stats/telemetry")
 async def get_community_telemetry(
@@ -1063,7 +1239,7 @@ async def get_community_telemetry(
     db: AsyncSession = Depends(get_db)
 ):
     """底层运行状态看板数据 (仅最高管理员专属权限查看)"""
-    cached = await get_cached_json("cache:stats:telemetry")
+    cached = await get_cached_json("cache:stats:telemetry:v2")
     if cached is not None:
         return cached
 
@@ -1089,15 +1265,15 @@ async def get_community_telemetry(
         "total_users": users_cnt,
         "online_users": real_online,
         "admin_level": admin.role,
-        "top_hot_posts": [{"id": str(p.id), "title": clean_post_title(p.title, getattr(p, "content_md", "")), "comment_count": p.comment_count, "like_count": p.like_count} for p in top_posts]
+        "top_hot_posts": top_posts
     }
-    await set_cached_json("cache:stats:telemetry", data, ttl=30)
+    await set_cached_json("cache:stats:telemetry:v2", data, ttl=30)
     return data
 
 @router.get("/stats/public")
 async def get_public_community_stats(db: AsyncSession = Depends(get_db)):
     """面向全站所有访客和普通用户的公共社区数据"""
-    cached = await get_cached_json("cache:stats:public")
+    cached = await get_cached_json("cache:stats:public:v2")
     if cached is not None:
         return cached
 
@@ -1128,7 +1304,7 @@ async def get_public_community_stats(db: AsyncSession = Depends(get_db)):
         "total_posts": posts_cnt,
         "total_members": users_cnt,
         "popular_tags": popular_tags,
-        "top_hot_posts": [{"id": str(p.id), "title": clean_post_title(p.title, getattr(p, "content_md", "")), "comment_count": p.comment_count, "like_count": p.like_count} for p in top_posts],
+        "top_hot_posts": top_posts,
         "top_contributors": [
             {
                 "username": u.username,
@@ -1142,7 +1318,7 @@ async def get_public_community_stats(db: AsyncSession = Depends(get_db)):
             for u in top_users
         ]
     }
-    await set_cached_json("cache:stats:public", data, ttl=60)
+    await set_cached_json("cache:stats:public:v2", data, ttl=60)
     return data
 
 
@@ -1154,28 +1330,33 @@ async def list_user_drafts(
 ):
     """获取当前用户所有保存的草稿（包含下架转存的草稿）"""
     q = (
-        select(Post)
+        select(Post, book_id_for_post(Post.id).label("book_id"))
         .options(selectinload(Post.category))
         .where(Post.author_id == user.id, Post.status == "draft")
         .order_by(Post.updated_at.desc())
     )
     res = await db.execute(q)
-    drafts = res.scalars().all()
+    drafts = res.all()
     return [
         {
             "id": str(d.id),
             "title": d.title,
             "content_md": d.content_md,
             "content_type": d.content_type,
+            "declaration": d.declaration,
             "category_id": d.category_id,
             "category_name": d.category.name if d.category else "综合",
             "post_type": d.post_type,
             "tags": [t for t in d.tags.split(",") if t] if d.tags else [],
+            "image_urls": d.image_urls or [],
+            "book": d.book_draft,
+            "poll_draft": d.poll_draft,
+            "book_id": book_id,
             "updated_at": format_utc_iso(d.updated_at) or format_utc_iso(d.created_at) or "",
             "created_at": format_utc_iso(d.created_at) or "",
-            "char_count": len(d.content_md) if d.content_md else 0
+            "char_count": len(strip_rich_typography(d.content_md or ""))
         }
-        for d in drafts
+        for d, book_id in drafts
     ]
 
 @router.post("/draft/save")
@@ -1186,15 +1367,32 @@ async def save_post_draft(
 ):
     """保存或更新当前用户的草稿（严格按 draft_id 独立隔离，绝不覆盖其他草稿）"""
     draft = None
-    if req.draft_id:
+    draft_lookup_id = req.draft_id or (req.book.request_id if req.book else None)
+    if draft_lookup_id:
+        if req.book:
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"bookshelf:{draft_lookup_id}"},
+            )
         draft = (await db.execute(
             select(Post)
-            .where(Post.id == req.draft_id, Post.author_id == user.id, Post.status == "draft")
+            .where(Post.id == draft_lookup_id)
             .with_for_update()
         )).scalar_one_or_none()
+        if draft and draft.author_id != user.id:
+            if req.book:
+                raise HTTPException(404, "草稿不存在")
+            draft = None
+        if draft and draft.status != "draft":
+            if req.book:
+                raise HTTPException(409, "这份草稿已发布")
+            draft = None
 
     clean_tags = ",".join([t.strip().lstrip('#') for t in req.tags if t.strip()]) if req.tags else ""
+    declaration_changed = draft is not None and "declaration" in req.model_fields_set and draft.declaration != req.declaration
     effective_post_type = req.post_type or "post"
+    if effective_post_type == "food_topic":
+        raise HTTPException(status_code=410, detail="美食帖已下线，午餐转盘仍可使用")
     if effective_post_type == "news" and user.role not in ["super_admin", "admin"]:
         effective_post_type = "post"
 
@@ -1206,6 +1404,7 @@ async def save_post_draft(
             content_md=req.content_md or "",
             content_html=clean_html(req.content_md or ""),
             content_type=req.content_type,
+            declaration=req.declaration,
             category_id=req.category_id,
             post_type=effective_post_type,
             tags=clean_tags,
@@ -1215,6 +1414,8 @@ async def save_post_draft(
             comment_policy=req.comment_policy or "open",
             scheduled_at=req.scheduled_at,
         )
+        if req.book and not req.draft_id and req.book.request_id:
+            draft.id = req.book.request_id
         db.add(draft)
     else:
         # 仅当明确匹配到对应草稿时，才在原草稿上保存修改！
@@ -1223,6 +1424,8 @@ async def save_post_draft(
         draft.content_html = clean_html(req.content_md or "")
         if "content_type" in req.model_fields_set:
             draft.content_type = req.content_type
+        if declaration_changed:
+            draft.declaration = req.declaration
         draft.category_id = req.category_id
         if req.post_type:
             draft.post_type = effective_post_type
@@ -1236,15 +1439,24 @@ async def save_post_draft(
             draft.scheduled_at = req.scheduled_at
         draft.updated_at = utc_now()
 
+    if "poll_draft" in req.model_fields_set:
+        draft.poll_draft = req.poll_draft.model_dump() if req.poll_draft else None
+    if "book" in req.model_fields_set:
+        draft.book_draft = req.book.model_dump(mode="json") if req.book else None
     await db.flush()
+    if req.book and req.book.cover_image and req.book.kind != "chapter":
+        await attach_book_cover(db, user.id, draft.id, req.book.cover_image)
     await mark_images_attached(
-        db, draft.id, req.content_md or "", extra_urls=req.image_urls
+        db, draft.id, req.content_md or "", extra_urls=req.image_urls,
     )
     await db.commit()
     await db.refresh(draft)
+    if declaration_changed or "book" in req.model_fields_set or "poll_draft" in req.model_fields_set:
+        await invalidate_cache_pattern(f"cache:post:{draft.id}:*")
     return {
         "message": "草稿已安全同步至云端",
         "draft_id": str(draft.id),
+        "declaration": draft.declaration,
         "updated_at": format_utc_iso(draft.updated_at) or ""
     }
 
@@ -1270,9 +1482,12 @@ async def get_latest_post_draft(
         "draft_id": draft.id,
         "title": draft.title,
         "content_md": draft.content_md,
+        "declaration": draft.declaration,
         "category_id": draft.category_id,
         "tags": [t for t in draft.tags.split(",") if t] if draft.tags else [],
         "image_urls": getattr(draft, "image_urls", None) or [],
+        "book": draft.book_draft,
+        "poll_draft": draft.poll_draft,
         "updated_at": draft.updated_at
     }
 
@@ -1369,6 +1584,24 @@ async def get_post_edits(
     ]
 
 
+@router.post("/{post_id}/edits/{edit_id}/draft", status_code=201)
+async def copy_edit_to_draft(post_id: UUID, edit_id: int, user: User = Depends(get_current_user),
+                             db: AsyncSession = Depends(get_db)):
+    """Only the author can copy a snapshot; never repoint images or edit the source row."""
+    result = await db.execute(select(Post, PostEdit).join(PostEdit, PostEdit.post_id == Post.id).where(
+        Post.id == post_id, Post.author_id == user.id, Post.status == "published", PostEdit.id == edit_id))
+    pair = result.one_or_none()
+    if not pair:
+        raise HTTPException(404, "找不到可恢复的作者版本")
+    source, edit = pair
+    draft = Post(author_id=user.id, status="draft", title=edit.old_title,
+                 content_md=edit.old_content_md, content_html=clean_html(edit.old_content_md),
+                 content_type=source.content_type, category_id=source.category_id, post_type="post")
+    db.add(draft)
+    await db.commit()
+    return {"draft_id": str(draft.id)}
+
+
 @router.get("/{post_id}", response_model=PostDetailResponse)
 async def get_post_detail(
     post_id: UUID,
@@ -1380,7 +1613,7 @@ async def get_post_detail(
     # 点赞 / 收藏 / 评论 / 编辑时会主动删掉对应 key，保证用户态不滞后。
     cache_key = f"cache:post:{post_id}:{user.id if user else 'anon'}"
     cached_detail = await get_cached_json(cache_key)
-    if cached_detail:
+    if cached_detail and not cached_detail.get("poll") and cached_detail.get("post_type") != "food_topic":
         try:
             return PostDetailResponse(**cached_detail)
         except Exception:
@@ -1397,14 +1630,29 @@ async def get_post_detail(
     if not post or post.status == "deleted":
         raise HTTPException(status_code=404, detail="文章不存在或已被删除")
 
-    # 可见性白名单：仅 published 对所有人开放；draft / scheduled / deleted 只对作者与管理员可见
+    if post.post_type == "food_topic" and post.status == "archived":
+        return PostDetailResponse(
+            id=post.id,
+            title="美食帖已下线",
+            post_type="food_topic",
+            status="archived",
+            is_pinned=False,
+            view_count=0,
+            like_count=0,
+            comment_count=0,
+            created_at=post.created_at,
+            author_username="",
+            content_md="",
+            content_html="",
+            comment_policy="closed",
+        )
     if post.status != "published":
         if not user or (user.id != post.author_id and not is_admin_role(user.role)):
             raise HTTPException(status_code=404, detail="文章不存在或已被删除")
 
     # 浏览量自增（去重 + 作者本人不计）
     is_author_view = bool(user and user.id == post.author_id)
-    if not is_author_view:
+    if not is_author_view and post.post_type != "food_topic":
         client_ip = request.client.host if request.client else "0.0.0.0"
         if await _should_count_view(post_id, user, client_ip):
             # 原子自增：ORM 读-改-写在多访客并发下会互相覆盖丢计数
@@ -1451,8 +1699,12 @@ async def get_post_detail(
 
     payload = PostDetailResponse(
         id=post.id,
+        book_id=await db.scalar(select(book_id_for_post(post.id))) if post.category and post.category.slug == "share" else None,
+        book_draft=post.book_draft if post.status == "draft" and user and user.id == post.author_id else None,
+        poll_draft=post.poll_draft if post.status == "draft" and user and user.id == post.author_id else None,
         title=actual_title,
         post_type=post.post_type,
+        declaration=post.declaration,
         status=post.status,
         comment_policy=post.comment_policy,
         is_pinned=post.is_pinned,
@@ -1487,7 +1739,8 @@ async def get_post_detail(
         poll=poll_detail
     )
     try:
-        await set_cached_json(cache_key, payload.model_dump(mode="json"), ttl=30)
+        if not poll_detail:
+            await set_cached_json(cache_key, payload.model_dump(mode="json"), ttl=30)
     except Exception:
         pass
     return payload
@@ -1519,6 +1772,8 @@ async def toggle_like_post(
     post = (await db.execute(query)).scalar_one_or_none()
     if not post:
         raise HTTPException(status_code=404, detail="文章不存在")
+    if post.post_type == "food_topic":
+        raise HTTPException(status_code=410, detail="美食帖已下线，互动功能已关闭")
     assert_post_interactable(post, user)
     await _drop_post_detail_cache(post_id, user.id)
 
@@ -1565,9 +1820,11 @@ async def toggle_like_post(
         author = (await db.execute(author_q)).scalar_one_or_none()
         if author:
             await add_user_experience(author, 2, db)
+        if post.status == "published":
+            await credit_daily_task(db, user.id, "like")
 
     await db.commit()
-    await invalidate_posts_cache()
+    await invalidate_engagement(post_id, news=post.post_type == "news")
     fresh_count = await db.scalar(select(Post.like_count).where(Post.id == post_id))
     return {"is_liked": is_liked, "like_count": int(fresh_count or 0)}
 
@@ -1715,9 +1972,28 @@ async def update_post(
     post = res.scalar_one_or_none()
     if not post or post.status == "deleted":
         raise HTTPException(status_code=404, detail="文章不存在或已被删除")
+    if post.post_type == "food_topic":
+        raise HTTPException(status_code=410, detail="美食帖已下线，不再开放编辑")
 
     if post.author_id != user.id and not is_admin_role(user.role):
         raise HTTPException(status_code=403, detail="无权编辑此文章")
+
+    book_id = await db.scalar(select(book_id_for_post(post.id)))
+    if req.category_id is not None and req.category_id != post.category_id and book_id:
+        raise HTTPException(400, "书架作品的章节不能换区")
+    if post.book_draft and req.status in ("published", "scheduled"):
+        raise HTTPException(400, "请在好文分享编辑器发布这份作品草稿")
+
+    current_category = post.category
+    destination_category = current_category
+    if req.category_id is not None and req.category_id != post.category_id:
+        resolved = await db.get(Category, req.category_id)
+        if resolved is not None:
+            destination_category = resolved
+    category_slug = destination_category.slug if destination_category is not None else None
+    moved_out_of_share = (
+        current_category is not None and current_category.slug == "share" and category_slug != "share"
+    )
 
     scheduled_at_value = None
     if req.status == "scheduled":
@@ -1740,7 +2016,7 @@ async def update_post(
 
     # 仅当已发布文章的标题或正文实际发生变更时记录历史编辑版本
     if post.status == "published":
-        if (req.title is not None and req.title != post.title) or (req.content_md is not None and req.content_md != post.content_md):
+        if moved_out_of_share or (req.title is not None and req.title != post.title) or (req.content_md is not None and req.content_md != post.content_md):
             edit_record = PostEdit(
                 post_id=post.id,
                 editor_id=user.id,
@@ -1749,14 +2025,23 @@ async def update_post(
             )
             db.add(edit_record)
 
-    if req.title is not None:
-        is_blocked, hit_words, replaced_title = sensitive_filter.scan(req.title)
+    if req.title is not None or moved_out_of_share:
+        title_to_check = req.title if req.title is not None else post.title or ""
+        is_blocked, hit_words, replaced_title = scan_publication_text(title_to_check, category_slug)
         if is_blocked:
             raise HTTPException(status_code=400, detail=f"标题包含违规敏感词: {', '.join(hit_words)}")
+        if book_id:
+            work = await db.get(PostSeries, book_id)
+            if work.kind == "short":
+                replaced_title = replaced_title.strip()
+                if not replaced_title or len(replaced_title) > 100:
+                    raise HTTPException(400, "请填写 1 至 100 字的作品名")
+                work.title = replaced_title
         post.title = replaced_title
 
-    if req.content_md is not None:
-        is_blocked_c, hit_words_c, replaced_content = sensitive_filter.scan(req.content_md)
+    if req.content_md is not None or moved_out_of_share:
+        content_to_check = req.content_md if req.content_md is not None else post.content_md or ""
+        is_blocked_c, hit_words_c, replaced_content = scan_publication_text(content_to_check, category_slug)
         if is_blocked_c:
             raise HTTPException(status_code=400, detail=f"正文包含违规敏感词: {', '.join(hit_words_c)}")
         post.content_md = replaced_content
@@ -1764,11 +2049,12 @@ async def update_post(
         if "content_type" in req.model_fields_set:
             post.content_type = req.content_type
 
-    if req.category_id is not None:
-        cat_q = select(Category).where(Category.id == req.category_id)
-        cat_obj = (await db.execute(cat_q)).scalar_one_or_none()
-        if cat_obj:
-            post.category_id = cat_obj.id
+    declaration_changed = "declaration" in req.model_fields_set and post.declaration != req.declaration
+    if declaration_changed:
+        post.declaration = req.declaration
+
+    if req.category_id is not None and destination_category is not None:
+        post.category_id = destination_category.id
 
     if req.cover_image is not None:
         post.cover_image = req.cover_image
@@ -1794,7 +2080,7 @@ async def update_post(
                 title=req.poll.title,
                 is_multiple=req.poll.is_multiple,
                 max_choices=req.poll.max_choices,
-                expires_at=datetime.now(timezone.utc) + timedelta(days=duration)
+                **poll_window(final_status, scheduled_at_value or post.scheduled_at, duration, utc_now())
             )
             db.add(new_poll)
             await db.flush()
@@ -1808,6 +2094,8 @@ async def update_post(
             existing_poll.max_choices = req.poll.max_choices
             vote_cnt = (await db.execute(select(func.count(PollVote.id)).where(PollVote.poll_id == existing_poll.id))).scalar() or 0
             if vote_cnt == 0:
+                if existing_poll.pending_days is not None:
+                    existing_poll.pending_days = req.poll.duration_days
                 await db.execute(delete(PollOption).where(PollOption.poll_id == existing_poll.id))
                 await db.flush()
                 for opt_text in req.poll.options:
@@ -1870,11 +2158,11 @@ async def update_post(
                     )
 
             # 关键：草稿/定时文章此前可能已绕过敏感词检查（存草稿不扫描），
-            # 发布瞬间必须对库中现有标题与正文重新审查，堵住"只改 status"的绕过路径
-            blocked_t, hits_t, clean_title = sensitive_filter.scan(post.title or "")
+            # 发布瞬间按最终分类执行规则，普通板块重新审查，堵住"只改 status"的绕过路径
+            blocked_t, hits_t, clean_title = scan_publication_text(post.title or "", category_slug)
             if blocked_t:
                 raise HTTPException(status_code=400, detail=f"标题包含违规敏感词: {', '.join(hits_t)}")
-            blocked_c, hits_c, clean_content = sensitive_filter.scan(post.content_md or "")
+            blocked_c, hits_c, clean_content = scan_publication_text(post.content_md or "", category_slug)
             if blocked_c:
                 raise HTTPException(status_code=400, detail=f"正文包含违规敏感词: {', '.join(hits_c)}")
             post.title = clean_title
@@ -1896,6 +2184,12 @@ async def update_post(
         else:
             post.status = req.status
 
+    if post.status != "draft":
+        post.poll_draft = None
+    if req.status or req.poll:
+        await db.flush()
+        await sync_poll_window(db, post, utc_now())
+
     await mark_images_attached(
         db, post.id,
         f"{post.content_md or ''} {post.cover_image or ''}",
@@ -1913,8 +2207,12 @@ async def update_post(
             if not await qa_state(db, post.id, None):
                 await create_qa_question(db, post, user)
 
+    if is_publishing and is_first_publish:
+        await credit_daily_task(db, post.author_id, "post", post.first_published_at.astimezone(SITE_TZ).date())
     await db.commit()
     await invalidate_posts_cache()
+    if declaration_changed or req.title is not None or req.content_md is not None or req.category_id is not None or req.status is not None:
+        await invalidate_cache_pattern(f"cache:post:{post_id}:*")
 
     # 草稿/定时转正式发布（仅首次）也立即触发一条 AI 评论
     if is_publishing and is_first_publish and post.post_type != "news":
@@ -1940,8 +2238,10 @@ async def update_post(
     toc, r_time = extract_toc_and_reading_time(post.content_md)
     return PostDetailResponse(
         id=post.id,
+        book_id=book_id,
         title=post.title,
         post_type=post.post_type,
+        declaration=post.declaration,
         status=post.status,
         comment_policy=post.comment_policy,
         is_pinned=post.is_pinned,
@@ -1997,6 +2297,7 @@ async def delete_post(
     if post.author_id != user.id and not is_admin_role(user.role):
         raise HTTPException(status_code=403, detail="无权操作此文章")
 
+    book_id = await db.scalar(select(book_id_for_post(post_id))) if post.category_id else None
     # 问答广场：删除/下架时把未结算悬赏原路退回系统经验池
     from app.services.qa_service import refund_question
     await refund_question(db, post_id, "deleted")
@@ -2009,6 +2310,8 @@ async def delete_post(
         post.updated_at = utc_now()
         await db.commit()
         await invalidate_posts_cache()
+        if book_id:
+            await invalidate_cache_pattern(f"cache:post:{post_id}:*")
         return {
             "success": True,
             "message": "文章已成功下架并安全转存至草稿箱，您可以随时在编辑器草稿箱中重新编辑发布！",
@@ -2018,6 +2321,8 @@ async def delete_post(
         post.status = "deleted"
         await db.commit()
         await invalidate_posts_cache()
+        if book_id:
+            await invalidate_cache_pattern(f"cache:post:{post_id}:*")
         return {"success": True, "message": "文章已彻底删除", "status": "deleted"}
 
 @router.post("/{post_id}/pin")
@@ -2090,7 +2395,7 @@ async def move_post_category(
     db: AsyncSession = Depends(get_db)
 ):
     """换区：作者本人可调整自己帖子的板块，管理员 / 版主可调整任意帖子的板块"""
-    query = select(Post).where(Post.id == post_id)
+    query = select(Post).where(Post.id == post_id).with_for_update()
     post = (await db.execute(query)).scalar_one_or_none()
     if not post or post.status == "deleted":
         raise HTTPException(status_code=404, detail="文章不存在")
@@ -2112,6 +2417,8 @@ async def move_post_category(
             "category_name": target_cat.name,
             "message": f"文章已在「{target_cat.name}」板块，无需调整",
         }
+    if await db.scalar(select(book_id_for_post(post.id))):
+        raise HTTPException(400, "书架作品的章节不能换区")
 
     # 普通用户对同一篇帖子的换区次数有上限（管理员 / 版主不限，也不消耗作者的额度）
     redis = get_redis()
@@ -2126,17 +2433,34 @@ async def move_post_category(
             )
 
     old_cat_name = None
+    old_cat = None
     if post.category_id:
         old_cat = (
             await db.execute(select(Category).where(Category.id == post.category_id))
         ).scalar_one_or_none()
         old_cat_name = old_cat.name if old_cat else None
 
+    # Dedicated move-category endpoint must enforce the destination policy too.
+    if old_cat is not None and old_cat.slug == "share" and target_cat.slug != "share":
+        blocked_t, hits_t, title = scan_publication_text(post.title or "", target_cat.slug)
+        blocked_c, hits_c, content = scan_publication_text(post.content_md or "", target_cat.slug)
+        if blocked_t or blocked_c:
+            hits = ", ".join(dict.fromkeys(hits_t + hits_c))
+            raise HTTPException(400, detail=f"目标板块内容审核未通过: {hits}")
+        if title != (post.title or "") or content != (post.content_md or ""):
+            if post.status == "published":
+                db.add(PostEdit(post_id=post.id, editor_id=user.id, old_title=post.title,
+                                old_content_md=post.content_md))
+            post.title = title
+            post.content_md = content
+            post.content_html = clean_html(content)
+
     post.category_id = target_cat.id
     post.updated_at = utc_now()
     await db.commit()
     # 板块变更会牵动首页分类流、热度榜与推荐池的分组，必须清缓存
     await invalidate_posts_cache()
+    await invalidate_cache_pattern(f"cache:post:{post_id}:*")
 
     remaining_moves = None
     if not is_staff:
@@ -2164,6 +2488,12 @@ async def move_post_category(
 
 
 # ---------- 专栏 / 体系化文集合集 ----------
+async def _expire_series_pages():
+    # Version the cache rather than scanning Redis: an older in-flight read may
+    # still populate its own generation, but cannot overwrite the new list.
+    await set_cached_json("generation:series:public", uuid4().hex, ttl=120)
+
+
 @router.get("/series/all", response_model=List[PostSeriesResponse])
 async def list_all_series(
     page: int = Query(1, ge=1),
@@ -2171,16 +2501,48 @@ async def list_all_series(
     db: AsyncSession = Depends(get_db)
 ):
     """公开专栏合集列表"""
-    q = select(PostSeries).options(selectinload(PostSeries.items).selectinload(SeriesItem.post)).order_by(PostSeries.created_at.desc()).offset((page - 1) * size).limit(size)
-    res = await db.execute(q)
-    all_series = res.scalars().all()
-    
+    # 首页侧栏每次加载都会拉，30 秒缓存对公开专栏列表足够。
+    generation = await get_cached_json("generation:series:public") or "initial"
+    cache_key = f"cache:posts:series:all:{generation}:{page}:{size}"
+    cached = await get_cached_json(cache_key)
+    if cached is not None:
+        return cached
+    result = await _list_series(db, page, size)
+    try:
+        await set_cached_json(cache_key, [s.model_dump(mode='json') for s in result], ttl=30)
+    except Exception:
+        pass
+    return result
+
+
+@router.get("/series/mine", response_model=List[PostSeriesResponse])
+async def list_my_series(
+    page: int = Query(1, ge=1),
+    size: int = Query(50, ge=1, le=50),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """当前用户的专栏，在分页前过滤归属。"""
+    return await _list_series(db, page, size, author_id=user.id)
+
+
+async def _list_series(db: AsyncSession, page: int, size: int, author_id: Optional[UUID] = None):
+    q = (
+        select(PostSeries, User.username, User.nickname)
+        .outerjoin(User, User.id == PostSeries.author_id)
+        .options(selectinload(PostSeries.items).selectinload(SeriesItem.post))
+        .where(PostSeries.kind == "series")
+        .order_by(PostSeries.created_at.desc(), PostSeries.id.desc())
+        .offset((page - 1) * size)
+        .limit(size)
+    )
+    if author_id is not None:
+        q = q.where(PostSeries.author_id == author_id)
+
     result = []
-    for s in all_series:
-        author_res = await db.execute(select(User).where(User.id == s.author_id))
-        author = author_res.scalar_one_or_none()
+    for s, author_username, author_nickname in (await db.execute(q)).all():
         chapter_items = []
-        for item in (s.items or []):
+        for item in sorted(s.items, key=lambda item: (item.sort_order or 0, item.id)):
             if item.post and item.post.status == "published":
                 chapter_items.append(SeriesItemResponse(
                     id=item.id,
@@ -2191,8 +2553,8 @@ async def list_all_series(
         result.append(PostSeriesResponse(
             id=s.id,
             author_id=s.author_id,
-            author_username=author.username if author else "官方",
-            author_nickname=author.nickname if author else None,
+            author_username=author_username if author_username is not None else "官方",
+            author_nickname=author_nickname,
             title=s.title,
             description=s.description or "",
             cover_image=s.cover_image,
@@ -2217,6 +2579,7 @@ async def create_series(
     )
     db.add(new_s)
     await db.commit()
+    await _expire_series_pages()
     await db.refresh(new_s)
     return {"id": new_s.id, "message": "专栏已成功创建"}
 
@@ -2228,7 +2591,7 @@ async def add_post_to_series(
     db: AsyncSession = Depends(get_db)
 ):
     """将文章编入指定专栏章节"""
-    s_q = select(PostSeries).where(PostSeries.id == series_id)
+    s_q = select(PostSeries).where(PostSeries.id == series_id, PostSeries.kind == "series").with_for_update()
     series = (await db.execute(s_q)).scalar_one_or_none()
     if not series:
         raise HTTPException(status_code=404, detail="专栏不存在")
@@ -2243,16 +2606,19 @@ async def add_post_to_series(
         raise HTTPException(status_code=403, detail="只能将自己的文章编入专栏")
 
     dup_q = select(SeriesItem).where(SeriesItem.series_id == series_id, SeriesItem.post_id == req.post_id)
-    if (await db.execute(dup_q)).scalar_one_or_none():
+    if (await db.execute(dup_q.limit(1))).scalar_one_or_none():
         raise HTTPException(status_code=400, detail="该文章已在专栏目录中")
 
-    item = SeriesItem(
-        series_id=series_id,
-        post_id=req.post_id,
-        sort_order=req.sort_order or 0
-    )
+    sort_order = req.sort_order
+    if sort_order is None:
+        last_order = (await db.execute(
+            select(func.max(SeriesItem.sort_order)).where(SeriesItem.series_id == series_id)
+        )).scalar_one()
+        sort_order = 0 if last_order is None else last_order + 1
+    item = SeriesItem(series_id=series_id, post_id=req.post_id, sort_order=sort_order)
     db.add(item)
     await db.commit()
+    await _expire_series_pages()
     return {"message": "文章已成功编入该专栏目录"}
 
 
@@ -2443,7 +2809,7 @@ async def remove_post_from_series(
 ):
     """从专栏目录移除一章（作者或管理员）。"""
     series = (await db.execute(
-        select(PostSeries).where(PostSeries.id == series_id)
+        select(PostSeries).where(PostSeries.id == series_id, PostSeries.kind == "series").with_for_update()
     )).scalar_one_or_none()
     if not series:
         raise HTTPException(status_code=404, detail="专栏不存在")
@@ -2456,6 +2822,7 @@ async def remove_post_from_series(
         raise HTTPException(status_code=404, detail="该文章不在专栏目录中")
     await db.execute(delete(SeriesItem).where(SeriesItem.id == item.id))
     await db.commit()
+    await _expire_series_pages()
     return {"ok": True}
 
 
@@ -2467,15 +2834,16 @@ async def delete_series(
 ):
     """删除整个专栏（章节关联一并级联删除，文章本身保留）。"""
     series = (await db.execute(
-        select(PostSeries).where(PostSeries.id == series_id)
+        select(PostSeries).where(PostSeries.id == series_id, PostSeries.kind == "series").with_for_update()
     )).scalar_one_or_none()
     if not series:
         raise HTTPException(status_code=404, detail="专栏不存在")
     if series.author_id != user.id and not is_admin_role(user.role):
         raise HTTPException(status_code=403, detail="无权删除该专栏")
     await db.execute(delete(SeriesItem).where(SeriesItem.series_id == series_id))
-    await db.execute(delete(PostSeries).where(PostSeries.id == series_id))
+    await db.execute(delete(PostSeries).where(PostSeries.id == series_id, PostSeries.kind == "series"))
     await db.commit()
+    await _expire_series_pages()
     return {"ok": True}
 
 
@@ -2494,7 +2862,7 @@ async def update_series(
 ):
     """编辑专栏标题 / 简介 / 封面（作者或管理员）。"""
     series = (await db.execute(
-        select(PostSeries).where(PostSeries.id == series_id)
+        select(PostSeries).where(PostSeries.id == series_id, PostSeries.kind == "series").with_for_update()
     )).scalar_one_or_none()
     if not series:
         raise HTTPException(status_code=404, detail="专栏不存在")
@@ -2507,11 +2875,13 @@ async def update_series(
     if payload.cover_image is not None:
         series.cover_image = payload.cover_image or None
     await db.commit()
+    await _expire_series_pages()
     return {"ok": True}
 
 
 class SeriesOrderPayload(BaseModel):
-    post_ids: List[UUID] = Field(..., max_length=200)
+    post_ids: List[UUID] = Field(..., min_length=1, max_length=5000)
+    expected_post_ids: Optional[List[UUID]] = Field(None, max_length=5000)
 
 
 @router.put("/series/{series_id}/items/order")
@@ -2523,17 +2893,31 @@ async def reorder_series_items(
 ):
     """按传入顺序重排章节。"""
     series = (await db.execute(
-        select(PostSeries).where(PostSeries.id == series_id)
+        select(PostSeries).where(PostSeries.id == series_id, PostSeries.kind == "series").with_for_update()
     )).scalar_one_or_none()
     if not series:
         raise HTTPException(status_code=404, detail="专栏不存在")
     if series.author_id != user.id and not is_admin_role(user.role):
         raise HTTPException(status_code=403, detail="无权修改该专栏")
-    for idx, pid in enumerate(payload.post_ids):
-        await db.execute(
-            update(SeriesItem)
-            .where(SeriesItem.series_id == series_id, SeriesItem.post_id == pid)
-            .values(sort_order=idx)
-        )
+    rows = (await db.execute(
+        select(SeriesItem, Post.status)
+        .join(Post, Post.id == SeriesItem.post_id)
+        .where(SeriesItem.series_id == series_id)
+        .order_by(func.coalesce(SeriesItem.sort_order, 0), SeriesItem.id)
+        .with_for_update(of=SeriesItem)
+    )).all()
+    visible = [item.post_id for item, status in rows if status == "published"]
+    if len(set(payload.post_ids)) != len(payload.post_ids):
+        raise HTTPException(status_code=400, detail="章节不能重复")
+    if (set(payload.post_ids) != set(visible) or len(payload.post_ids) != len(visible)
+            or (payload.expected_post_ids is not None and payload.expected_post_ids != visible)):
+        raise HTTPException(status_code=409, detail="目录已变化，请刷新后重新排序")
+
+    # Preserve unpublished slots without exposing their IDs. Rank by the same
+    # tie-break as _list_series, then let the ORM batch changed rows.
+    ranks = dict(zip(payload.post_ids, (i for i, (_, status) in enumerate(rows) if status == "published")))
+    for i, (item, status) in enumerate(rows):
+        item.sort_order = ranks[item.post_id] if status == "published" else i
     await db.commit()
+    await _expire_series_pages()
     return {"ok": True, "count": len(payload.post_ids)}

@@ -1,3 +1,4 @@
+import { useMotionProfile } from '../utils/motion';
 import React, { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Sun, Moon, Monitor, Type, Palette } from 'lucide-react';
@@ -9,13 +10,17 @@ import {
   getStoredPalette,
   syncMetaThemeColor,
 } from '../utils/themePalette';
-import { getUiPreferences } from '../utils/appearance';
+import { PresenceLayer } from './PresenceLayer';
+import { useOverlayEscape } from '../hooks/useDialogA11y';
 import { crossFadePageGradient } from '../utils/gradientFade';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 
 export const ThemeCapsule: React.FC = () => {
-  const transitioningRef = React.useRef(false);
+  const motionProfile = useMotionProfile();
+  const transitionRef = useRef<ViewTransition | null>(null);
+  const selection = useRef(0);
+  const trigger = useRef<HTMLButtonElement>(null);
   const [theme, setThemeState] = useState<ThemePreference>('system');
   const [isOpen, setIsOpen] = useState(false);
   const [isFontModalOpen, setIsFontModalOpen] = useState(false);
@@ -24,26 +29,31 @@ export const ThemeCapsule: React.FC = () => {
   const [menuAlign, setMenuAlign] = useState<'center' | 'right'>('center');
   const containerRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (isOpen && containerRef.current) {
-      const rect = containerRef.current.getBoundingClientRect();
-      const isMobile = window.innerWidth < 640;
-      // 移动端一律右对齐到触发按钮：按钮本身靠近右侧，右对齐后弹层向左展开，
-      // 不会像居中那样顶出屏幕（此前手机上会超出右边界）。
-      if (isMobile) {
-        // 移动端改为"以视口居中"的 fixed 弹层（见下方 max-sm:fixed 类），
-        // 右对齐到触发按钮仍会因按钮靠右而把弹层顶出左边界。
-        setMenuAlign('center');
-        return;
-      }
-      const popupHalfWidth = 165;
-      if (rect.left + rect.width / 2 + popupHalfWidth > window.innerWidth - 8) {
-        setMenuAlign('right');
-      } else {
-        setMenuAlign('center');
-      }
-    }
+  const closeMenu = () => {
+    trigger.current?.focus({ preventScroll: true });
+    setIsOpen(false);
+  };
+  useOverlayEscape(isOpen, closeMenu, 55);
+  React.useLayoutEffect(() => {
+    if (!isOpen) return;
+    const position = () => {
+      const rect = trigger.current?.getBoundingClientRect();
+      if (!rect) return;
+      const mobile = window.innerWidth < 640;
+      const center = rect.left + rect.width / 2;
+      setMenuAlign(!mobile && center + 165 > window.innerWidth - 8 ? 'right' : 'center');
+      containerRef.current?.style.setProperty('--wb-theme-anchor', mobile
+        ? 'clamp(0px, calc(50% + ' + (center - innerWidth / 2) + 'px), 100%)'
+        : '50%');
+    };
+    position();
+    window.addEventListener('resize', position);
+    return () => window.removeEventListener('resize', position);
   }, [isOpen]);
+  useEffect(() => {
+    if (motionProfile.reduced) transitionRef.current?.skipTransition();
+    return () => transitionRef.current?.skipTransition();
+  }, [motionProfile.reduced]);
 
   const applyActualTheme = (pref: ThemePreference) => {
     let shouldBeDark = false;
@@ -107,28 +117,19 @@ export const ThemeCapsule: React.FC = () => {
       }
     };
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setIsOpen(false);
-      }
-    };
-
     document.addEventListener('mousedown', handleClickOutside);
-    document.addEventListener('keydown', handleKeyDown);
-
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
-      document.removeEventListener('keydown', handleKeyDown);
     };
   }, [isOpen]);
 
   const handleToggle = (e: React.MouseEvent, target: ThemePreference) => {
-    if (target === theme || transitioningRef.current) return;
-    transitioningRef.current = true;
-    window.setTimeout(() => { transitioningRef.current = false; }, 480);
-
-    const x = e.clientX || window.innerWidth - 80;
-    const y = e.clientY || 40;
+    if (target === theme && !transitionRef.current) return;
+    // 后一次选择可直接打断前一次，不锁按钮，也不让旧回调覆盖新偏好。
+    const request = ++selection.current;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.detail ? e.clientX : rect.left + rect.width / 2;
+    const y = e.detail ? e.clientY : rect.top + rect.height / 2;
     const maxRadius = Math.hypot(
       Math.max(x, window.innerWidth - x),
       Math.max(y, window.innerHeight - y)
@@ -136,23 +137,26 @@ export const ThemeCapsule: React.FC = () => {
 
     const applyTheme = () => {
       setThemeState(target);
-      localStorage.setItem('theme', target);
+      try { localStorage.setItem('theme', target); } catch { /* 仅在本次会话生效 */ }
       applyActualTheme(target);
     };
 
-    const reduceMotion =
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches ||
-      getUiPreferences().motion !== 'full';
-    if (reduceMotion || !document.startViewTransition) {
-      document.documentElement.classList.add('theme-transitioning');
+    if (transitionRef.current || motionProfile.reduced || !document.startViewTransition) {
+      // 持续切换只更新色彩，不并发申请全屏快照。
+      transitionRef.current?.skipTransition();
       applyTheme();
-      setTimeout(() => document.documentElement.classList.remove('theme-transitioning'), 460);
       return;
     }
-
-    // 双向水墨圆心扩散转场
-    const transition = document.startViewTransition(applyTheme);
-    transition.ready.then(() => {
+    const transition = document.startViewTransition(() => {
+      if (selection.current === request) applyTheme();
+    });
+    transitionRef.current = transition;
+    const clear = () => {
+      if (transitionRef.current === transition) transitionRef.current = null;
+    };
+    void transition.finished.then(clear, clear);
+    void transition.ready.then(() => {
+      if (selection.current !== request || transitionRef.current !== transition) return;
       document.documentElement.animate(
         {
           clipPath: [
@@ -161,12 +165,12 @@ export const ThemeCapsule: React.FC = () => {
           ]
         },
         {
-          duration: 460,
+          duration: motionProfile.lively ? 320 : 460,
           easing: 'cubic-bezier(0.32, 0.72, 0, 1)',
           pseudoElement: '::view-transition-new(root)'
         }
       );
-    });
+    }).catch(() => { /* 快速切换或系统降级可主动跳过快照。 */ });
   };
 
   return (
@@ -174,9 +178,11 @@ export const ThemeCapsule: React.FC = () => {
       {/* 单一紧凑胶囊触发按钮 (类似通知铃铛，彻底释放导航栏横向空间) */}
       <button
         type="button"
+        ref={trigger}
+        aria-expanded={isOpen}
         onClick={() => setIsOpen((prev) => !prev)}
         title={`外观主题: ${theme === 'light' ? '浅色模式' : theme === 'dark' ? '深色模式' : '跟随系统'} (点击切换)`}
-        className={`wb-pressable flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 rounded-capsule border transition-colors select-none ${
+        className={`wb-pressable flex items-center justify-center w-8 h-8 rounded-capsule border transition-colors select-none ${
           isOpen
             ? 'bg-wb-capsule-track border-wb-border-strong text-wb-text-primary'
             : 'bg-wb-bg-subtle border-wb-border-subtle text-wb-text-secondary hover:text-wb-text-primary'
@@ -190,11 +196,14 @@ export const ThemeCapsule: React.FC = () => {
       {/* 展开的浮动主题选择卡片 (默认水平居中对齐；边缘紧凑时自动靠右防溢出) */}
       <AnimatePresence>
         {isOpen && (
-          <motion.div
-            initial={{ opacity: 0, scale: 0.94, y: 6, x: menuAlign === 'center' ? '-50%' : 0 }}
-            animate={{ opacity: 1, scale: 1, y: 0, x: menuAlign === 'center' ? '-50%' : 0 }}
-            exit={{ opacity: 0, scale: 0.94, y: 6, x: menuAlign === 'center' ? '-50%' : 0 }}
-            transition={{ duration: 0.16, ease: 'easeOut' }}
+          <PresenceLayer
+            initial={{ opacity: 0, scale: .94, y: 6 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: .94, y: 6 }}
+            transition={motionProfile.menu}
+            {...motionProfile.popover(false)}
+            style={{ translate: menuAlign === 'center' ? '-50% 0' : undefined,
+              transformOrigin: menuAlign === 'center' ? 'var(--wb-theme-anchor) top' : 'calc(100% - 1rem) top' }}
             className={`absolute top-full mt-2.5 z-50 p-1 frost border border-wb-border-subtle rounded-capsule shadow-xl flex items-center gap-1 select-none whitespace-nowrap max-sm:fixed max-sm:top-[4.75rem] max-sm:right-auto max-sm:mt-0 max-sm:max-w-[calc(100vw-2rem)] max-w-[calc(100vw-1.5rem)] overflow-x-auto no-scrollbar ${
               menuAlign === 'center' ? 'left-1/2' : 'right-0'
             }`}
@@ -221,8 +230,8 @@ export const ThemeCapsule: React.FC = () => {
                   {isActive && (
                     <motion.div
                       layoutId="theme-capsule-active-indicator"
-                      className="absolute inset-0 bg-wb-text-primary rounded-capsule -z-10 shadow-xs"
-                      transition={{ type: 'spring', stiffness: 500, damping: 35 }}
+                      className="wb-lens wb-lens-ink absolute inset-0 bg-wb-text-primary rounded-capsule -z-10 shadow-xs"
+                      transition={motionProfile.spring({ type: 'spring', stiffness: 500, damping: 35 })}
                     />
                   )}
                   <Icon className="w-3.5 h-3.5" />
@@ -236,7 +245,7 @@ export const ThemeCapsule: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                setIsOpen(false);
+                closeMenu();
                 setIsPaletteModalOpen(true);
               }}
               title={`个性化设置：配色与界面（当前配色 ${paletteName}）`}
@@ -249,7 +258,7 @@ export const ThemeCapsule: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                setIsOpen(false);
+                closeMenu();
                 setIsFontModalOpen(true);
               }}
               title="个性化设置：自定义系统字体"
@@ -258,7 +267,7 @@ export const ThemeCapsule: React.FC = () => {
               <Type className="w-3.5 h-3.5 text-wb-brand" />
               <span className="hidden sm:inline">字体</span>
             </button>
-          </motion.div>
+          </PresenceLayer>
         )}
       </AnimatePresence>
 

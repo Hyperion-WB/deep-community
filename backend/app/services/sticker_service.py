@@ -23,6 +23,8 @@ from app.core.config import settings
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024      # 原始文件上限（压缩后再存，8MB 足够覆盖常见表情包）
 MAX_OUTPUT_BYTES = 512 * 1024           # 压缩后上限
 MAX_INPUT_SIDE = 1200                   # 原图边长上限
+MAX_USER_ANIMATED_FRAMES = 120          # 普通用户动图帧数上限（官方/机器人 160）
+MAX_MANAGED_ANIMATED_FRAMES = 160
 
 # 压缩阶梯：从大到小试，第一个满足体积要求的就采用
 ANIMATED_SIDE_STEPS = (480, 400, 320, 256, 200, 160)
@@ -106,8 +108,11 @@ def process_sticker(data: bytes) -> Tuple[str, str, int, int, int, bool]:
         raise StickerError(f"图片边长不能超过 {MAX_INPUT_SIDE}px，请先缩小一些")
 
     if _is_animated(img):
-        # 动图：按阶梯重编码，直到体积达标
-        for side in ANIMATED_SIDE_STEPS:
+        # 只尝试真正能缩小画面的档位：240px 的源图在 480/400/320/256 四档
+        # 都会输出同样大小，重复编码纯属浪费 CPU。
+        src_side = max(width, height)
+        steps = [s for s in ANIMATED_SIDE_STEPS if s <= src_side] or [ANIMATED_SIDE_STEPS[-1]]
+        for side in steps:
             payload = _render_animated_webp(img, side)
             if len(payload) <= MAX_OUTPUT_BYTES:
                 url = _save_bytes(payload, "webp")
@@ -119,7 +124,9 @@ def process_sticker(data: bytes) -> Tuple[str, str, int, int, int, bool]:
 
     # 静态图：逐档缩小直到体积达标
     base = img.convert("RGBA")
-    for side in STATIC_SIDE_STEPS:
+    src_side = max(width, height)
+    static_steps = [s for s in STATIC_SIDE_STEPS if s <= src_side] or [STATIC_SIDE_STEPS[0]]
+    for side in static_steps:
         frame = base.copy()
         frame.thumbnail((side, side))
         buf = io.BytesIO()

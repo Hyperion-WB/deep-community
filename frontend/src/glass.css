@@ -1,0 +1,220 @@
+/* 灵动是叠加在现有配色上的材质。背景质感、用户强调色和深浅模式仍各自独立。 */
+html[data-motion=lively] {
+  --glass-tint: color-mix(in srgb, var(--wb-brand) 48%, #849efa);
+  --glass-rim: rgb(255 255 255 / .93);
+  --glass-light: rgb(255 255 255 / .62);
+  --glass-shade: rgb(38 58 95 / .13);
+  --glass-line: color-mix(in srgb, var(--wb-text-primary) 10%, transparent);
+  --glass-skin: linear-gradient(155deg, var(--glass-light), transparent 46%),
+    linear-gradient(112deg, color-mix(in srgb, var(--glass-tint) 7%, transparent), transparent 55%, rgb(96 194 255 / .07));
+  --glass-edge: inset 0 1px 0 var(--glass-rim), inset 1px 0 0 var(--glass-light),
+    inset 0 -1px 0 var(--glass-line);
+  --glass-shadow: var(--glass-edge), 0 2px 5px -3px var(--glass-shade), 0 12px 32px -14px var(--glass-shade);
+  --glass-fill: color-mix(in srgb, var(--wb-bg-elevated) 78%, transparent);
+  --glass-blur: 18px;
+  --glass-spark: rgb(255 255 255 / .7);
+}
+html[data-motion=lively]:is(.dark,[data-texture=flashbang]) {
+  --glass-rim: rgb(255 255 255 / .15);
+  --glass-light: rgb(255 255 255 / .065);
+  --glass-shade: rgb(0 0 0 / .48);
+  --glass-line: rgb(177 206 255 / .115);
+  --glass-fill: color-mix(in srgb, var(--wb-bg-surface) 86%, transparent);
+  --glass-spark: rgb(182 225 255 / .27);
+}
+
+/* 纯色背景的两侧加少量环境色，避免覆盖已有的纹理与渐变。 */
+html[data-motion=lively][data-texture=plain] body {
+  background-image:
+    radial-gradient(ellipse 68% 620px at 5% 0%, rgb(82 174 255 / .17), transparent 83%),
+    radial-gradient(ellipse 50% 510px at 94% 6%, color-mix(in srgb, var(--glass-tint) 19%, transparent), transparent 88%),
+    radial-gradient(ellipse 52% 520px at 70% 0%, rgb(193 155 255 / .12), transparent 78%);
+  background-size: 100% 960px;
+  background-repeat: no-repeat;
+}
+
+/* 浮动控件才采样背后的像素。长列表、分段按钮、抽屉内层不重复模糊。 */
+html[data-motion=lively] .frost {
+  background: var(--glass-skin), var(--glass-fill);
+  border-color: var(--glass-line);
+  box-shadow: var(--glass-edge), 0 3px 9px -5px var(--glass-shade);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+html[data-motion=lively] :is(.wb-navigation, [data-navbar=pro], .wb-site-dock, .wb-reader-actions, .wb-toast, .frost:where(.absolute, .fixed, .sticky, [role=listbox])) {
+  background: var(--glass-skin), var(--glass-fill);
+  border-color: var(--glass-line);
+  box-shadow: var(--glass-shadow);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(145%);
+  backdrop-filter: blur(var(--glass-blur)) saturate(145%);
+}
+html[data-motion=lively] .wb-navigation { position: relative; }
+html[data-motion=lively] [data-navbar=pro] > div { position: relative; }
+html[data-motion=lively] [data-navbar][data-scrolled=true] .wb-navigation,
+html[data-motion=lively] [data-navbar=pro][data-scrolled=true] {
+  box-shadow: var(--glass-edge), 0 8px 26px -8px var(--glass-shade);
+}
+html[data-motion=lively] :is(.wb-site-dock, .wb-reader-actions) {
+  box-shadow: var(--glass-edge), 0 0 0 1px var(--glass-line), 0 10px 28px -7px var(--glass-shade);
+}
+html[data-motion=lively] .frost-panel {
+  background: var(--glass-skin), var(--wb-bg-elevated);
+  box-shadow: var(--glass-edge), 0 20px 60px -15px var(--glass-shade);
+  border-color: var(--glass-line);
+}
+html[data-motion=lively] .frost-panel::after { display: none; }
+html[data-motion=lively] .wb-layout-dialog-overlay {
+  background: rgb(9 16 34 / .41);
+  -webkit-backdrop-filter: blur(5px);
+  backdrop-filter: blur(5px);
+}
+html[data-motion=lively].dark .wb-layout-dialog-overlay { background: rgb(2 6 14 / .61); }
+html[data-motion=lively] .wb-settings-heading {
+  background-color: transparent;
+}
+
+/* 胶囊内侧的折光边缘和短暂扫光。深色选中项保留原有文字对比度。 */
+html[data-motion=lively] :is([data-segment-id], .wb-motion-picker, [data-navbar=classic] nav) {
+  background: color-mix(in srgb, var(--wb-capsule-track) 74%, transparent);
+  box-shadow: inset 0 1px 3px var(--glass-line), 0 1px 0 var(--glass-light);
+  border-color: var(--glass-line);
+}
+html[data-motion=lively] .wb-lens {
+  overflow: hidden;
+  pointer-events: none;
+  background: var(--glass-skin), color-mix(in srgb, var(--wb-capsule-thumb) 94%, transparent);
+  box-shadow: inset 0 0 0 1px var(--glass-rim), inset 0 -2px 4px var(--glass-line),
+    0 1px 3px var(--glass-shade), 0 4px 10px -5px var(--glass-shade);
+}
+html[data-motion=lively] .wb-lens-ink {
+  background: linear-gradient(164deg, rgb(255 255 255 / .2), transparent 46%),
+    linear-gradient(110deg, var(--wb-text-primary), color-mix(in srgb, var(--wb-text-primary) 84%, var(--glass-tint)));
+  box-shadow: inset 0 1px 1px rgb(255 255 255 / .38), inset 0 -1px 1px rgb(0 0 0 / .16), 0 3px 7px -3px var(--glass-shade);
+}
+html[data-motion=lively] .wb-lens::before {
+  content: "";
+  position: absolute;
+  inset: 1px 10% auto;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--glass-spark) 36%, transparent);
+}
+html[data-motion=lively] .wb-site-dock .wb-lens {
+  position: relative;
+  background-color: color-mix(in srgb, var(--wb-capsule-thumb) 88%, var(--glass-tint));
+}
+.wb-glass-light { display: none; }
+@media (hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference) {
+  html[data-motion=lively] .wb-glass-light {
+    display: block;
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    overflow: hidden;
+    z-index: 1;
+  }
+  .wb-glass-light > span {
+    position: absolute;
+    inset: 0 auto 0 -95px;
+    width: 190px;
+    background: radial-gradient(ellipse 50% 38% at 50% 0%, var(--glass-spark), transparent),
+      radial-gradient(ellipse 50% 18% at 50% 100%, color-mix(in srgb, var(--wb-brand) 26%, transparent), transparent);
+    opacity: 0;
+    transition: opacity .24s ease-out;
+  }
+}
+@keyframes wbGlassSweep {
+  0% { transform: translateX(-130%) skewX(-21deg); opacity: 0; }
+  32% { opacity: .78; }
+  100% { transform: translateX(360%) skewX(-21deg); opacity: 0; }
+}
+@media (prefers-reduced-motion:no-preference) {
+  html[data-motion=lively]:not([data-low-end=true]) .wb-lens:not(:has(.wb-glint))::after,
+  html[data-motion=lively]:not([data-low-end=true]) .wb-glint {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 38%;
+    background: linear-gradient(90deg, transparent, var(--glass-spark), transparent);
+    animation: wbGlassSweep .62s ease-out backwards;
+    opacity: 0;
+  }
+}
+
+/* 内容层只做静态透色。输入框焦点、指针悬浮都不改变布局尺寸。 */
+html[data-motion=lively] :is(.surface, :where(.wb-feed-rail) > .bg-wb-bg-surface, .wb-feed-filters, article[data-post-id], .wb-feed-search input) {
+  background-color: color-mix(in srgb, var(--wb-bg-elevated) 82%, transparent);
+  background-image: linear-gradient(155deg, var(--glass-light), transparent 56%);
+  border-color: var(--glass-line);
+  box-shadow: var(--glass-shadow);
+}
+html[data-motion=lively] .wb-feed-search input:focus {
+  background-color: var(--wb-bg-elevated);
+  border-color: color-mix(in srgb, var(--wb-brand) 54%, transparent);
+  box-shadow: var(--glass-edge), 0 0 0 3px color-mix(in srgb, var(--wb-brand) 13%, transparent);
+}
+html[data-motion=lively] .wb-feed-search:focus-within > svg { color: var(--wb-brand); }
+@media (hover:hover) and (pointer:fine) {
+  html[data-motion=lively] article[data-post-id]:hover {
+    border-color: color-mix(in srgb, var(--glass-tint) 36%, transparent);
+    background-color: color-mix(in srgb, var(--wb-bg-elevated) 96%, transparent);
+  }
+}
+@media (max-width:1023px) {
+  html[data-motion=lively] { --glass-blur: 10px; }
+  html[data-motion=lively] .wb-layout-dialog-overlay {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+/* 低配设备、降低透明度和不支持背景滤镜的环境用实体底色。 */
+html[data-motion=lively][data-low-end=true] :is(.frost, [data-navbar=pro], .wb-toast, .wb-layout-dialog-overlay) {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+html[data-motion=lively][data-low-end=true] :is(.frost, [data-navbar=pro], .wb-toast) {
+  background-color: var(--wb-bg-elevated);
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  html[data-motion=lively] :is(.frost, [data-navbar=pro], .wb-toast) { background-color: var(--wb-bg-elevated); }
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  html[data-motion=lively] :is(.frost, .frost-panel, .surface, .wb-feed-rail > .bg-wb-bg-surface, .wb-feed-filters, article[data-post-id], .wb-feed-search input,
+    [data-navbar=pro], .wb-toast, .wb-layout-dialog-overlay) {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  html[data-motion=lively] :is(.frost, .frost-panel, .surface, .wb-feed-rail > .bg-wb-bg-surface, .wb-feed-filters, article[data-post-id], .wb-feed-search input,
+    [data-navbar=pro], .wb-toast) { background: var(--wb-bg-elevated); }
+  html[data-motion=lively] .wb-glass-light,
+  html[data-motion=lively] .wb-lens::after,
+  html[data-motion=lively] .wb-glint { display: none; }
+}
+
+/* 选中项的折光随移动先铺开再收住，scale 不干扰 Framer 的位移。 */
+@keyframes wbLensSettle {
+  0% { scale: .95 1.02; }
+  35% { scale: 1.09 .96; }
+  72% { scale: .985 1.01; }
+  100% { scale: 1; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html[data-motion=lively]:not([data-low-end=true]) button:focus > .wb-lens,
+  html[data-motion=lively]:not([data-low-end=true]) .wb-motion-picker:focus-within .wb-lens {
+    animation: wbLensSettle .48s var(--wb-ease);
+  }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-category-track button[aria-pressed=true]:focus {
+    animation: wbLensSettle .4s ease-out;
+  }
+}
+html[data-motion=lively] .wb-category-track button[aria-pressed=true] {
+  background-image: linear-gradient(158deg, rgb(255 255 255 / .2), transparent 48%);
+  box-shadow: inset 0 1px 1px rgb(255 255 255 / .38), 0 3px 7px -3px var(--glass-shade);
+}
+@media (max-width:639px) {
+  html[data-motion=lively] .wb-category-track {
+    mask-image: linear-gradient(to left, transparent, #000 1.6rem);
+  }
+  html[data-motion=lively] .wb-category-track + div { display: none; }
+}

@@ -5,17 +5,7 @@ import { useToast } from './Toast';
 import { MedalIcon } from './MedalIcon';
 import { InlineErrorState } from './InlineErrorState';
 
-interface Medal {
-  code: string;
-  name: string;
-  tier: number;
-  icon?: string;
-  /** 成就分类：special 为特殊称号，custom 为自定义称号 */
-  category?: string;
-}
-
 interface Props {
-  userId: string;
   currentTitle?: string | null;
   canEdit: boolean;
   onUpdated?: (profile: any) => void;
@@ -66,32 +56,19 @@ const TITLE_RANK_MAP: Record<string, { board: 'total' | 'early' | 'active'; rank
   '间歇性冒泡选手': { board: 'active', rank: 5 },
 };
 
-type TitleCategory = 'normal' | 'egg' | 'special' | 'limited';
+type TitleCategory = 'normal' | 'limited';
 
 const CATEGORY_TABS: { key: TitleCategory; label: string; hint: string }[] = [
   { key: 'normal', label: '普通称号', hint: '达到条件即可佩戴' },
-  { key: 'special', label: '特殊称号', hint: '由超级管理员颁发' },
   { key: 'limited', label: '限时称号', hint: '榜单名次称号，仅当天有效' },
 ];
 
-export const TitleCard: React.FC<Props> = ({ userId, currentTitle, canEdit, onUpdated, profile }) => {
+export const TitleCard: React.FC<Props> = ({ currentTitle, canEdit, onUpdated, profile }) => {
   const toast = useToast();
-  const [medals, setMedals] = useState<Medal[]>([]);
   const [category, setCategory] = useState<TitleCategory>('normal');
   const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState(false);
-  // 当天节日勋章：动态并入「限时称号」分类，仅当天可佩戴
-  const [festivalTitle, setFestivalTitle] = useState<{ name: string; icon: string } | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
-
-  useEffect(() => {
-    if (!canEdit) return;
-    apiClient.get('/achievements/festival')
-      .then((res) => {
-        if (res.data?.active) setFestivalTitle({ name: res.data.name, icon: res.data.icon });
-      })
-      .catch(() => undefined);
-  }, [canEdit]);
 
   // 榜单称号联动：当前用户是否在三个榜单前 5，在的话对应限时称号点亮
   const [boardNames, setBoardNames] = useState<Record<string, Record<string, number>>>({});
@@ -116,50 +93,12 @@ export const TitleCard: React.FC<Props> = ({ userId, currentTitle, canEdit, onUp
     };
   }, [reloadKey]);
 
-  useEffect(() => {
-    let cancelled = false;
-    apiClient
-      .get<Medal[]>(`/achievements/user/${userId}`)
-      .then((res) => {
-        if (!cancelled) setMedals(Array.isArray(res.data) ? res.data : []);
-      })
-      .catch(() => { if (!cancelled) setLoadError(true); });
-    return () => {
-      cancelled = true;
-    };
-  }, [userId, reloadKey]);
-
   const options = useMemo(() => {
-    const specialOptions = medals
-      .filter((m) => String(m.code || '').startsWith('custom_'))
-      .map((m) => ({
-        name: m.name, icon: m.icon, unlocked: true,
-        need: '超级管理员颁发', fromMedal: true, category: 'special' as TitleCategory,
-      }));
-    const hiddenEggOptions = medals
-      .filter((m) => m.category === 'hidden')
-      .map((m) => ({
-        name: m.name, icon: m.icon, unlocked: true,
-        need: '已获得的隐藏成就', fromMedal: true, category: 'egg' as TitleCategory,
-      }));
-    const medalAsNormal = medals
-      .filter((m) => !String(m.code || '').startsWith('custom_') && m.category !== 'hidden')
-      .map((m) => ({
-        name: m.name, icon: m.icon, unlocked: true,
-        need: '已获得的勋章', fromMedal: true, category: 'normal' as TitleCategory,
-      }));
     const classicOptions = CLASSIC_TITLES.map((t) => ({
       name: t.name, icon: undefined as string | undefined,
-      unlocked: t.check(profile), need: t.need, fromMedal: false,
+      unlocked: t.check(profile), need: t.need,
       category: 'normal' as TitleCategory,
     }));
-    // 避免不同来源的同名称号在面板里出现多份
-    const seenEggNames = new Set<string>();
-    const eggOptions = hiddenEggOptions.filter((o) => {
-      if (seenEggNames.has(o.name)) return false;
-      seenEggNames.add(o.name);
-      return true;
-    });
     const limitedOptions = LIMITED_TITLES.map((name) => ({
       name, icon: '⚡' as string | undefined,
       unlocked: (() => {
@@ -168,26 +107,11 @@ export const TitleCard: React.FC<Props> = ({ userId, currentTitle, canEdit, onUp
         const my = boardNames[profile?.username || ''] || {};
         return my[hit.board] === hit.rank;
       })(),
-      need: '登上对应榜单名次（当天有效）', fromMedal: false,
+      need: '登上对应榜单名次（当天有效）',
       category: 'limited' as TitleCategory,
     }));
-    const festivalOptions = festivalTitle ? [{
-      name: festivalTitle.name,
-      icon: festivalTitle.icon,
-      unlocked: true,
-      need: '今日限定，明天归还',
-      fromMedal: false,
-      category: 'limited' as TitleCategory,
-    }] : [];
-    return [
-      ...specialOptions,
-      ...eggOptions,
-      ...medalAsNormal,
-      ...classicOptions,
-      ...festivalOptions,
-      ...limitedOptions,
-    ];
-  }, [medals, profile, currentTitle, boardNames, festivalTitle]);
+    return [...classicOptions, ...limitedOptions];
+  }, [profile, boardNames]);
 
   const equip = async (title: string | null) => {
     if (!canEdit || saving) return;
@@ -234,7 +158,6 @@ export const TitleCard: React.FC<Props> = ({ userId, currentTitle, canEdit, onUp
         />
       )}
 
-      {/* 称号四分类 */}
       <div className="flex items-center gap-1.5 flex-wrap">
         {CATEGORY_TABS.map((t) => (
           <button

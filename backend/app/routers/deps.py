@@ -32,7 +32,7 @@ async def get_current_user_optional(
     query = select(User).where(User.id == user_uuid)
     result = await db.execute(query)
     user = result.scalar_one_or_none()
-    if not user:
+    if not user or getattr(user, "is_bot", False):
         return None
 
     # 令牌版本校验：改密 / 封禁会自增 token_version，此处使旧令牌立即失效

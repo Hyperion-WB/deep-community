@@ -1,8 +1,8 @@
+from uuid import UUID
+from typing import Iterable
 """勋章定义种子与查询辅助"""
 
-from collections.abc import Iterable
 from typing import List, Tuple
-from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.desktop_pet import DesktopPet

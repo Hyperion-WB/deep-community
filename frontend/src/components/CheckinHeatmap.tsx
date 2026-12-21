@@ -1,3 +1,4 @@
+import { shanghaiDate, useCheckinClock, useCheckinStatus, type CheckinStatus } from '../hooks/useCheckinStatus';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, Flame, Ticket } from 'lucide-react';
 import { apiClient } from '../api/client';
@@ -9,6 +10,7 @@ interface Props {
   username: string;
   /** 是否展示补签交互（只有本人主页才显示） */
   canMakeup?: boolean;
+  status?: CheckinStatus | null;
 }
 
 const DEFAULT_MILESTONES = [5, 10, 15, 25];
@@ -28,7 +30,7 @@ const ymd = (d: Date) => {
  * - 补签日单独标记，便于区分「当天真签」和「事后补的」。
  * - 活动量（发帖 +2 / 评论 +1）只作为未签到日的辅助提示。
  */
-export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false }) => {
+export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false, status }) => {
   const toast = useToast();
   const confirm = useConfirm();
 
@@ -40,29 +42,36 @@ export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false })
   const [registeredAt, setRegisteredAt] = useState('');
   // 接口只返回最近一年数据：更早的月份不再允许翻页，否则整月空白会让人以为漏签
   const [windowSince, setWindowSince] = useState('');
-  const [makeupLeft, setMakeupLeft] = useState(0);
-  const [milestones, setMilestones] = useState<number[]>(DEFAULT_MILESTONES);
-  const [makeupSince, setMakeupSince] = useState('');
-  const [makeupUntil, setMakeupUntil] = useState('');
+  const standalone = useCheckinStatus(canMakeup && status === undefined ? username : undefined);
+  const verified = status === undefined ? standalone.data : status;
+  const makeupLeft = verified?.makeup_left ?? 0;
+  const milestones = verified?.milestones?.length ? verified.milestones : DEFAULT_MILESTONES;
+  const makeupSince = verified?.makeup_since;
+  const makeupEnd = verified?.makeup_until;
+  const request = React.useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
-  const [cursor, setCursor] = useState(() => {
-    const d = new Date();
-    return new Date(d.getFullYear(), d.getMonth(), 1);
-  });
+  useCheckinClock(true);
+  const [todayKey, setToday] = useState(shanghaiDate);
+  const [chosenMonth, setCursor] = useState<Date | null>(null);
+  const currentMonth = useMemo(() => new Date(todayKey.slice(0, 7) + '-01T12:00:00'), [todayKey]);
+  const cursor = chosenMonth ?? currentMonth;
   const [busyDate, setBusyDate] = useState<string | null>(null);
 
   const load = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     setLoading(true);
     setLoadError(false);
     try {
-      const requests: Promise<any>[] = [
-        apiClient.get('/stats/heatmap', { params: { username, days: 365 } }),
-      ];
-      if (canMakeup) requests.push(apiClient.get('/users/checkin/status'));
-      const [heatRes, statusRes] = await Promise.all(requests);
-      const data = heatRes?.data || {};
-
+      const { data } = await apiClient.get('/stats/heatmap', {
+        params: { username, days: 365 }, signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      const today = data.today || shanghaiDate();
+      setToday(today);
+      setCursor(previous => previous && ymd(previous).slice(0, 7) < today.slice(0, 7) ? previous : null);
       setCounts(data.counts || {});
       setCheckins(new Set<string>(Array.isArray(data.checkins) ? data.checkins : []));
       setMakeups(new Set<string>(Array.isArray(data.makeups) ? data.makeups : []));
@@ -71,43 +80,30 @@ export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false })
       setRegisteredAt(data.registered_at || '');
       setWindowSince(data.since || '');
 
-      if (canMakeup && statusRes) {
-        const s = statusRes.data || {};
-        setMakeupLeft(Number(s.makeup_left) || 0);
-        setMilestones(
-          Array.isArray(s.milestones) && s.milestones.length ? s.milestones : DEFAULT_MILESTONES
-        );
-        // 补签边界由后端给出：不早于注册日、不晚于昨天、且最多回溯半年
-        setMakeupSince(s.makeup_since || data.registered_at || '');
-        setMakeupUntil(s.makeup_until || '');
-        setStreak(Number(s.streak) || Number(data.streak) || 0);
-      }
     } catch {
-      setLoadError(true);
+      if (!controller.signal.aborted) setLoadError(true);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
-  }, [username, canMakeup]);
+  }, [username]);
 
   useEffect(() => {
     void load();
+    return () => request.current?.abort();
   }, [load]);
 
   // 签到页/其他入口完成签到或补签后，热力图跟着刷新
   useEffect(() => {
     const onDone = () => void load();
     window.addEventListener('geek:checkin-done', onDone);
-    return () => window.removeEventListener('geek:checkin-done', onDone);
+    window.addEventListener('geek:checkin-refresh', onDone);
+    return () => {
+      window.removeEventListener('geek:checkin-done', onDone);
+      window.removeEventListener('geek:checkin-refresh', onDone);
+    };
   }, [load]);
 
-  const todayKey = ymd(new Date());
-  const yesterdayKey = useMemo(() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 1);
-    return ymd(d);
-  }, []);
-
-  const makeupEnd = makeupUntil || yesterdayKey;
+  const makeupReady = canMakeup && (!verified?.today || verified.today === todayKey) && !loading && !loadError && !!makeupSince && !!makeupEnd;
 
   // 当月网格：只渲染这个月真正覆盖到的周，不再硬凑 6 行
   const { cells, monthSigned } = useMemo(() => {
@@ -147,14 +143,14 @@ export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false })
     return { cells: list, monthSigned: signedCount };
   }, [cursor, checkins, makeups, counts, todayKey]);
 
+  const confirmingMakeup = React.useRef(false);
   const handleDayClick = async (cell: {
     date: string;
     signed: boolean;
     future: boolean;
     inMonth: boolean;
   }) => {
-    if (busyDate) return;
-    if (!canMakeup || !cell.inMonth || cell.future || cell.signed) return;
+    if (confirmingMakeup.current || busyDate || !makeupReady || !cell.inMonth || cell.future || cell.signed) return;
     if (cell.date > makeupEnd) return;
     if (makeupSince && cell.date < makeupSince) {
       toast.info('只能补签注册之后的日期');
@@ -162,25 +158,23 @@ export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false })
     }
     if (makeupLeft <= 0) {
       toast.info(
-        `本月没有剩余补签卡（连续签到 ${milestones.join(' / ')} 天各 +1 张，每月 1 号重置，补签日不计入）`
+        '补签卡不足，可通过连续签到或每日任务获得'
       );
       return;
     }
 
+    confirmingMakeup.current = true;
     const ok = await confirm({
       title: '使用补签卡',
-      description: `补签 ${cell.date}（消耗 1 张补签卡，本月剩余 ${makeupLeft} 张）。\n补签会计入连续签到天数，但补签日不计入连签奖励；操作不可撤销。`,
+      description: `补签 ${cell.date}（消耗 1 张补签卡，当前可用 ${makeupLeft} 张）。\n补签会计入连续签到天数，但补签日不计入连签奖励；操作不可撤销。`,
       confirmText: '确认补签',
       cancelText: '再想想',
     });
-    if (!ok) return;
+    if (!ok) { confirmingMakeup.current = false; return; }
 
     setBusyDate(cell.date);
     try {
       const res = await apiClient.post('/users/checkin/makeup', { date: cell.date });
-      const left = Number(res.data?.makeup_left);
-      if (!Number.isNaN(left)) setMakeupLeft(left);
-      if (Number(res.data?.streak) >= 0) setStreak(Number(res.data.streak));
       toast.success(
         `已补签 ${cell.date}${Number(res.data?.streak) ? ` · 连续 ${res.data.streak} 天` : ''}`
       );
@@ -188,12 +182,13 @@ export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false })
     } catch (err: any) {
       toast.error(err?.response?.data?.detail || '补签失败');
     } finally {
+      confirmingMakeup.current = false;
       setBusyDate(null);
     }
   };
 
   const monthLabel = `${cursor.getFullYear()} 年 ${cursor.getMonth() + 1} 月`;
-  const canGoNext = cursor < new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+  const canGoNext = ymd(cursor).slice(0, 7) < todayKey.slice(0, 7);
   // 可回看的最早月份：取「数据窗口起点」与「注册月份」中较晚者
   const earliestKey = [windowSince, registeredAt].filter(Boolean).sort().pop() || '';
   const earliestMonth = earliestKey ? new Date(`${earliestKey}T00:00:00`) : null;
@@ -204,6 +199,7 @@ export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false })
 
   return (
     <div className="space-y-3 pt-3 border-t border-wb-border-subtle">
+      {standalone.failed && <InlineErrorState compact label="补签状态加载失败" onRetry={standalone.retry} />}
       {loadError && (
         <InlineErrorState compact label="打卡数据加载失败" onRetry={() => void load()} />
       )}
@@ -214,7 +210,7 @@ export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false })
             <Flame className="w-3.5 h-3.5 text-wb-brand" />
             <span className="text-xs font-semibold text-wb-text-primary">打卡日历</span>
             <span className="text-3xs text-wb-text-muted font-mono">
-              连续 {streak} 天 · 累计 {total} 天
+              连续 {verified?.streak ?? streak} 天 · 累计 {total} 天
             </span>
           </div>
           <p className="text-3xs text-wb-text-muted">
@@ -222,25 +218,25 @@ export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false })
           </p>
         </div>
 
-        <div className="flex items-center gap-1">
-          {canMakeup && (
+        <div className="flex flex-wrap items-center gap-1">
+          {makeupReady && (
             <span
               className={`inline-flex items-center gap-1 text-3xs px-1.5 py-0.5 rounded-capsule font-semibold mr-1 ${
                 makeupLeft > 0
                   ? 'bg-wb-brand/10 text-wb-brand'
                   : 'bg-wb-bg-subtle text-wb-text-muted'
               }`}
-              title={`每月按真实连签发放：连续签到 ${milestones.join(' / ')} 天各 +1 张，每月 1 号重置`}
+              title={`连续签到 ${milestones.join(' / ')} 天各 +1 张；任务兑换卡可跨月使用`}
             >
               <Ticket className="w-3 h-3" />
-              本月补签卡 {makeupLeft}
+              可用补签卡 {makeupLeft}
             </span>
           )}
           <button
             type="button"
             onClick={() => canGoPrev && setCursor(new Date(cursor.getFullYear(), cursor.getMonth() - 1, 1))}
             disabled={!canGoPrev}
-            className="p-1 rounded-lg text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors disabled:opacity-30 disabled:hover:bg-transparent"
+            className="wb-pressable grid size-9 place-items-center rounded-lg text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors disabled:opacity-30 disabled:hover:bg-transparent"
             title="上个月"
           >
             <ChevronLeft className="w-3.5 h-3.5" />
@@ -250,9 +246,9 @@ export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false })
           </span>
           <button
             type="button"
-            onClick={() => canGoNext && setCursor(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1))}
+            onClick={() => canGoNext && setCursor(ymd(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1)).slice(0, 7) === todayKey.slice(0, 7) ? null : new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1))}
             disabled={!canGoNext}
-            className="p-1 rounded-lg text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors disabled:opacity-30 disabled:hover:bg-transparent"
+            className="wb-pressable grid size-9 place-items-center rounded-lg text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors disabled:opacity-30 disabled:hover:bg-transparent"
             title="下个月"
           >
             <ChevronRight className="w-3.5 h-3.5" />
@@ -290,7 +286,7 @@ export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false })
         {cells.map((cell) => {
           const isToday = cell.date === todayKey;
           const inMakeupRange =
-            canMakeup && cell.inMonth && !cell.future && !cell.signed &&
+            makeupReady && !busyDate && cell.inMonth && !cell.future && !cell.signed &&
             (!makeupSince || cell.date >= makeupSince) && cell.date <= makeupEnd;
           const clickable = inMakeupRange;
           const missingButNotEnough = inMakeupRange && makeupLeft <= 0;
@@ -312,9 +308,11 @@ export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false })
           return (
             <button
               key={cell.date}
+              tabIndex={clickable ? 0 : -1}
               type="button"
               // 不用 disabled：禁用状态在多数浏览器里不触发 hover，签到/补签信息就看不到了
               aria-disabled={!clickable}
+              aria-busy={cell.date === busyDate}
               onClick={() => handleDayClick(cell)}
               aria-label={label}
               aria-pressed={cell.signed}
@@ -323,7 +321,7 @@ export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false })
                   ? `${label}（${missingButNotEnough ? '补签卡不足' : '点击使用补签卡'}）`
                   : label
               }
-              className={`relative before:absolute before:-inset-1 before:content-[''] w-full aspect-square max-h-[32px] rounded-[6px] flex items-center justify-center text-[10px] leading-none transition-all ${tone} ${
+              className={`relative w-full aspect-square max-h-10 rounded-[6px] flex items-center justify-center text-[10px] leading-none transition-all ${tone} ${
                 isToday ? 'ring-2 ring-wb-info ring-offset-1 ring-offset-wb-bg-surface' : ''
               } ${!cell.inMonth ? 'opacity-25' : ''} ${
                 clickable ? 'cursor-pointer hover:ring-1 hover:ring-wb-brand/70' : 'cursor-default'
@@ -343,11 +341,11 @@ export const CheckinHeatmap: React.FC<Props> = ({ username, canMakeup = false })
         })}
       </div>
 
-      {canMakeup && (
+      {makeupReady && (
         <p className="text-[10px] leading-relaxed text-wb-text-muted">
-          补签卡：每月按「真实连签」发放，连续签到 {milestones.join(' / ')} 天各 +1 张，1 号重置；补签日不计入连签奖励，
+          连签卡在连续签到 {milestones.join(' / ')} 天时各发 1 张，每月 1 号重置。任务兑换卡可跨月使用，补签日不计入连签奖励。
           {makeupSince ? `可补 ${makeupSince} 至 ${makeupEnd}` : `可补至 ${makeupEnd}`}，每次消耗 1 张且不可撤销。
-          {makeupLeft <= 0 && ' 当前没有补签卡，继续签到积攒连击即可获得。'}
+          {makeupLeft <= 0 && ' 当前补签卡不足，可签到或从每日任务兑换。'}
         </p>
       )}
 

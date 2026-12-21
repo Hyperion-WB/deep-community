@@ -1,8 +1,10 @@
-from typing import Optional, List
+from typing import Literal, Optional, List
 from uuid import UUID
 from datetime import datetime
 from pydantic import BaseModel, Field, field_validator
 from app.schemas.interaction import PollDetailResponse
+
+PostDeclaration = Literal["", "original", "repost", "ai_assisted"]
 
 class TOCItem(BaseModel):
     id: str
@@ -28,20 +30,51 @@ class PollCreateInPost(BaseModel):
                 raise ValueError("单个投票选项不能超过 100 个字符")
         return cleaned
 
+class PollDraft(BaseModel):
+    """Not yet a ballot: preserve incomplete options and the disabled switch."""
+    enabled: bool = False
+    title: str = Field("", max_length=200)
+    options: list[str] = Field(default_factory=lambda: ["", ""], min_length=2, max_length=8)
+    is_multiple: bool = False
+    max_choices: int = Field(2, ge=1, le=8)
+    duration_days: int = Field(7, ge=1, le=365)
+
+    @field_validator("options")
+    @classmethod
+    def validate_size(cls, options):
+        if any(len(option) > 100 for option in options):
+            raise ValueError("投票选项最多 100 字")
+        return options
+
+
+class BookDraft(BaseModel):
+    kind: Literal["short", "long", "chapter"]
+    book_id: Optional[UUID] = None
+    title: str = Field("", max_length=100)
+    description: str = Field("", max_length=500)
+    cover_image: Optional[str] = Field(None, max_length=500)
+    source_type: Literal["", "original", "repost"] = ""
+    source_note: str = Field("", max_length=500)
+    source_ack: bool = False
+    request_id: Optional[UUID] = None
+
 class PostCreateRequest(BaseModel):
     title: Optional[str] = Field(None, max_length=200)
     content_type: str = Field("markdown", pattern="^(markdown|plain)$")
+    declaration: PostDeclaration = ""
     # 好文分享板块专用
     source_type: Optional[str] = Field(None, pattern="^(original|repost)$")
     source_note: Optional[str] = Field(None, max_length=500)
     # 仅好文分享页：用户勾选「我已知晓」承诺书
     source_ack: Optional[bool] = None
+    book: Optional[BookDraft] = None
+    draft_id: Optional[UUID] = None
     content_md: str = Field(..., min_length=1, max_length=200000)
     category_id: Optional[int] = None
     cover_image: Optional[str] = None
     # 九宫格多图（最多 10 张，按顺序）
     image_urls: Optional[List[str]] = Field(default=None, max_length=10)
-    post_type: str = Field("post", pattern=r"^(post|news)$") # post / news
+    post_type: str = Field("post", pattern=r"^(post|news|food_topic)$") # food_topic 保留供兼容归档帖
     status: str = Field("published", pattern=r"^(draft|scheduled|published)$")
     comment_policy: str = Field("open", pattern=r"^(open|member_only|closed)$")
     tags: Optional[List[str]] = Field(default=[], max_length=10)
@@ -60,6 +93,7 @@ class PostCreateRequest(BaseModel):
 class PostUpdateRequest(BaseModel):
     title: Optional[str] = Field(None, min_length=1, max_length=200)
     content_type: str = Field("markdown", pattern="^(markdown|plain)$")
+    declaration: PostDeclaration = ""
     content_md: Optional[str] = Field(None, min_length=1, max_length=200000)
     category_id: Optional[int] = None
     cover_image: Optional[str] = None
@@ -86,11 +120,20 @@ class PostMoveCategoryRequest(BaseModel):
 class BatchStatusRequest(BaseModel):
     post_ids: List[str] = Field(default=[], max_length=100)
 
+class FeedBook(BaseModel):
+    id: UUID
+    chapter_count: int
+    latest_number: int
+    latest_title: str
+
+
 class PostSimpleResponse(BaseModel):
+    book: Optional[FeedBook] = None
     id: UUID
     group_name: Optional[str] = None
     title: str
     post_type: str
+    declaration: PostDeclaration = ""
     status: str
     is_pinned: bool
     is_essence: bool = False
@@ -119,6 +162,9 @@ class PostSimpleResponse(BaseModel):
     match_snippet: Optional[str] = None
 
 class PostDetailResponse(PostSimpleResponse):
+    book_id: Optional[UUID] = None
+    book_draft: Optional[BookDraft] = None
+    poll_draft: Optional[PollDraft] = None
     source_type: Optional[str] = None
     source_note: Optional[str] = None
     content_type: str = "markdown"
@@ -135,12 +181,15 @@ class PostDetailResponse(PostSimpleResponse):
     author_is_online: bool = False
 
 class PostDraftRequest(BaseModel):
+    poll_draft: Optional[PollDraft] = None
     draft_id: Optional[UUID] = None
+    book: Optional[BookDraft] = None
     content_type: str = Field("markdown", pattern="^(markdown|plain)$")
+    declaration: PostDeclaration = ""
     title: Optional[str] = Field("", max_length=200)
     content_md: Optional[str] = Field("", max_length=200000)
     category_id: Optional[int] = None
-    post_type: Optional[str] = Field("post", pattern=r"^(post|news)$")
+    post_type: Optional[str] = Field("post", pattern=r"^(post|news|food_topic)$")
     tags: Optional[List[str]] = Field(default=[], max_length=10)
     # 草稿也要保留九宫格相册，否则「上传图片 → 自动存草稿 → 发布」会把图丢掉
     image_urls: Optional[List[str]] = Field(default=None, max_length=10)
@@ -155,7 +204,7 @@ class PostSeriesCreateRequest(BaseModel):
 
 class PostSeriesItemAddRequest(BaseModel):
     post_id: UUID
-    sort_order: Optional[int] = 0
+    sort_order: Optional[int] = None
 
 class SeriesItemResponse(BaseModel):
     id: int

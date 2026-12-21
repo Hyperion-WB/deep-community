@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 120" preserveAspectRatio="none" fill="none">
+<defs>
+  <linearGradient id="sun" x2="0" y2="1"><stop stop-color="#fff6b9"/><stop offset="1" stop-color="#ffb443"/></linearGradient>
+  <pattern id="scale" width="48" height="24" patternUnits="userSpaceOnUse"><path d="M0 24a24 24 0 0 1 48 0m-42 0a18 18 0 0 1 36 0m-30 0a12 12 0 0 1 24 0m-18 0a6 6 0 0 1 12 0" stroke="#ffca75" opacity=".16"/></pattern>
+  <g id="crane">
+    <path fill="#fff7df" d="M0 0C20-2 26 2 37-5Q58-22 71-19L55-7L70-12L53 1L65-2Q51 10 29 6L13 4Z"/>
+    <path fill="#301d2a" d="M47 7Q61 0 72-19L56-6L59-14L42 1L54-2Z"/>
+    <path fill="#f5c9a5" d="M13 1Q28 12 57 19L47 10L64 15L34 3Z"/>
+    <path stroke="#fff6df" stroke-width="3" d="M18 2Q9 0 5-5T-4-7"/>
+    <path fill="#2d1825" d="M-2-8L-20-5L-2-5L5-3Z"/><circle cx="-1" cy="-8" r="2.5" fill="#dc3032"/>
+    <path stroke="#2d1825" d="M51 6L88 12M50 4L91 8"/>
+  </g>
+</defs>
+<path fill="url(#scale)" d="M0 0h360v120H0z"/>
+<circle cx="292" cy="54" r="49" stroke="#ffd78a"/><circle cx="292" cy="54" r="43" fill="url(#sun)"/>
+<path fill="#d84634" d="M158 120L240 70L282 88L315 59L360 82V120"/>
+<path fill="#9f2134" d="M126 120L216 96L238 100L284 81L301 93L360 67V120"/>
+<g stroke="#ffcd78" stroke-width="1.2" stroke-linecap="round"><path d="M204 82h43q12 0 12 6t-13 6h-20m28 0h36m-66-16h14M315 23h50m-23-5h20M291 105h45q9 0 9-5t-9-5h-17m-19 4h25"/><path d="M184 19v10m-5-5h10m39 18v6m-3-3h6"/></g>
+<use href="#crane" transform="translate(243 56) rotate(-13) scale(1.05)"/><use href="#crane" transform="translate(188 38) rotate(-7) scale(.49)"/>
+</svg>

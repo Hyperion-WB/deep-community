@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 
 # 进入缓冲期时的状态常量
 STATUS_DELETING = "deleting"
-# 缓冲期内帖子被隐藏的原状态（恢复时统一还原为 published）
+# 缓冲期内帖子被隐藏的原状态（无法确定原状态的历史记录只恢复为草稿）
 HIDDEN_POST_STATUSES = ("published", "scheduled")
 
 
@@ -70,7 +70,7 @@ async def request_user_deletion(db: AsyncSession, user: User) -> datetime:
     await db.execute(
         update(Post)
         .where(Post.author_id == user.id, Post.status.in_(HIDDEN_POST_STATUSES))
-        .values(status="hidden")
+        .values(status="hidden", status_before_deletion=Post.status)
     )
     # 先把这些评论对帖子的冗余计数扣回去，再隐藏；否则帖子评论数会虚高到次日对账
     await db.execute(text(
@@ -82,15 +82,52 @@ async def request_user_deletion(db: AsyncSession, user: User) -> datetime:
     await db.execute(
         update(Comment)
         .where(Comment.author_id == user.id, Comment.status == "visible")
-        .values(status="hidden")
+        .values(status="hidden", hidden_by_deletion=True)
     )
     await db.commit()
+    await invalidate_restored_content()
     logger.warning(f"[Deletion] 账号 @{user.username} 进入注销缓冲期，预计 {purge_after.isoformat()} 彻底清除")
     return purge_after
 
 
-async def restore_user(db: AsyncSession, user: User) -> None:
-    """超级管理员一键恢复：状态、内容可见性、缓冲期标记全部还原。"""
+async def invalidate_restored_content():
+    from app.core.cache import invalidate_posts_cache, invalidate_cache_pattern
+    await invalidate_posts_cache()
+    await invalidate_cache_pattern("cache:post:*")
+    await invalidate_cache_pattern("cache:comments:v2:*")
+
+
+def restore_destination(previous: str | None, scheduled_at: datetime | None, now: datetime) -> str:
+    if previous == "published":
+        return "published"
+    if previous == "scheduled" and scheduled_at is not None:
+        when = scheduled_at if scheduled_at.tzinfo else scheduled_at.replace(tzinfo=timezone.utc)
+        if when > now:
+            return "scheduled"
+    return "draft"
+
+
+async def plan_restore(db: AsyncSession, user_id, *, apply: bool = False) -> dict[str, int]:
+    query = select(Post.id, Post.status_before_deletion, Post.scheduled_at).where(
+        Post.author_id == user_id, Post.status == "hidden"
+    ).order_by(Post.id)
+    rows = (await db.execute(query.with_for_update() if apply else query)).all()
+    now = utc_now()
+    groups = {"published": [], "scheduled": [], "draft": []}
+    for post_id, previous, scheduled_at in rows:
+        groups[restore_destination(previous, scheduled_at, now)].append(post_id)
+    if apply:
+        for status, ids in groups.items():
+            if ids:
+                await db.execute(update(Post).where(Post.id.in_(ids), Post.status == "hidden")
+                                 .values(status=status, status_before_deletion=None,
+                                         scheduled_at=Post.scheduled_at if status == "scheduled" else None))
+    return {key: len(ids) for key, ids in groups.items()}
+
+
+async def restore_user(db: AsyncSession, user: User) -> dict[str, int]:
+    """调用方锁定用户行，与审计记录一起提交。"""
+    counts = await plan_restore(db, user.id, apply=True)
     restored_status = user.status_before_deletion or "active"
     user.status = restored_status
     user.status_before_deletion = None
@@ -99,18 +136,14 @@ async def restore_user(db: AsyncSession, user: User) -> None:
     # 强制重新登录，避免旧会话被"复活"
     user.token_version = (user.token_version or 0) + 1
 
-    await db.execute(
-        update(Post)
-        .where(Post.author_id == user.id, Post.status == "hidden")
-        .values(status="published")
-    )
-    await db.execute(
-        update(Comment)
-        .where(Comment.author_id == user.id, Comment.status == "hidden")
-        .values(status="visible")
-    )
-    await db.commit()
-    logger.warning(f"[Deletion] 账号 @{user.username} 已被恢复（status={restored_status}）")
+    # 仅恢复由本次注销隐藏的评论，保留其他审核状态。按实际更新行补回计数。
+    from collections import Counter
+    changed = await db.scalars(update(Comment).where(
+        Comment.author_id == user.id, Comment.status == "hidden", Comment.hidden_by_deletion.is_(True)
+    ).values(status="visible", hidden_by_deletion=False).returning(Comment.post_id))
+    for post_id, delta in Counter(changed).items():
+        await db.execute(update(Post).where(Post.id == post_id).values(comment_count=Post.comment_count + delta))
+    return counts
 
 
 async def purge_user_data(db: AsyncSession, target: User) -> str:
@@ -249,6 +282,10 @@ async def purge_expired_deletions(max_batch: int = 200) -> int:
                 logger.error(f"[Deletion] 检测到管理员账号 @{user.username} 处于待清除状态，已跳过")
                 continue
             try:
+                await db.refresh(user, with_for_update=True)
+                if user.status != STATUS_DELETING or not user.purge_after or user.purge_after > utc_now():
+                    await db.commit()
+                    continue
                 await purge_user_data(db, user)
                 removed += 1
             except Exception as exc:

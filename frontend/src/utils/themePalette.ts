@@ -194,7 +194,7 @@ export const applyColorPalette = (
   const root = document.documentElement;
 
   if (options.animate !== false) {
-    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const reduceMotion = document.documentElement.dataset.motion === 'off' || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (!reduceMotion) {
       root.classList.add('theme-transitioning');
       if (transitionTimer) window.clearTimeout(transitionTimer);

@@ -1,4 +1,5 @@
 import React, { useRef, useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import QRCode from 'qrcode';
 import {
@@ -15,6 +16,8 @@ import { UserAvatar } from './UserAvatar';
 import { LevelBadge } from './LevelBadge';
 import { getSmartDailyTitle } from '../utils/format';
 import type { PostDetail as PostDetailType } from '../types';
+import { apiClient } from '../api/client';
+import { CustomDropdown } from './CustomDropdown';
 
 interface Props {
   isOpen: boolean;
@@ -36,6 +39,10 @@ export const PostShareModal: React.FC<Props> = ({
   const [downloading, setDownloading] = useState(false);
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string>('');
   const cardRef = useRef<HTMLDivElement>(null);
+  const [groups, setGroups] = useState<{ id: string; name: string }[]>([]);
+  const [shareRoom, setShareRoom] = useState('');
+  const [sharing, setSharing] = useState(false);
+  const [shared, setShared] = useState(false);
 
   const shareUrl = post ? `${window.location.origin}/p/${post.id}` : '';
   const displayTitle = post ? getSmartDailyTitle(post.title, post.content_md) : '';
@@ -46,6 +53,18 @@ export const PostShareModal: React.FC<Props> = ({
     const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
     return value || fallback;
   };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setShared(false);
+    apiClient.get('/chat/groups')
+      .then((res) => {
+        const list = Array.isArray(res.data) ? res.data.filter((group: any) => group.is_member) : [];
+        setGroups(list);
+        setShareRoom((prev) => prev || list[0]?.id || '');
+      })
+      .catch(() => setGroups([]));
+  }, [isOpen]);
 
   useEffect(() => {
     if (shareUrl) {
@@ -99,6 +118,20 @@ export const PostShareModal: React.FC<Props> = ({
       setCopiedText(true);
       setTimeout(() => setCopiedText(false), 2000);
     } catch {}
+  };
+
+  const shareToGroup = async () => {
+    if (!post || !shareRoom || sharing) return;
+    setSharing(true);
+    try {
+      await apiClient.post(`/chat/groups/${shareRoom}/share-post`, { post_id: post.id });
+      setShared(true);
+      setTimeout(() => setShared(false), 3000);
+    } catch {
+      // 失败时保留弹窗，用户可重试
+    } finally {
+      setSharing(false);
+    }
   };
 
   // 生成 Canvas 导出图片
@@ -274,7 +307,7 @@ export const PostShareModal: React.FC<Props> = ({
     }
   };
 
-  return (
+  return createPortal(
     <AnimatePresence>
       <div
         className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in"
@@ -295,8 +328,9 @@ export const PostShareModal: React.FC<Props> = ({
               <h3 className="font-bold text-sm text-wb-text-primary">生成分享海报卡片</h3>
             </div>
             <button
+              aria-label="关闭分享" type="button"
               onClick={onClose}
-              className="p-1 rounded-full text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors"
+              className="wb-icon-action p-1 rounded-full text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors"
             >
               <X className="w-4 h-4" />
             </button>
@@ -406,8 +440,25 @@ export const PostShareModal: React.FC<Props> = ({
             </div>
           </div>
 
+          {/* 分享到群聊 */}
+          <div className="px-4 py-3 border-t border-wb-border-subtle bg-wb-bg-subtle/30 space-y-2">
+            <div className="text-2xs font-semibold text-wb-text-secondary">分享到群聊</div>
+            {groups.length > 0 ? (
+              <div className="flex items-center gap-2">
+                <CustomDropdown ariaLabel="选择分享群聊" value={shareRoom} onChange={(value) => setShareRoom(String(value))}
+                  options={groups.map((group) => ({ value: group.id, label: group.name }))} className="min-w-0 flex-1" />
+                <button type="button" onClick={() => void shareToGroup()} disabled={sharing || !shareRoom}
+                  className="wb-pressable h-9 shrink-0 rounded-capsule bg-wb-text-primary px-3 text-2xs font-semibold text-wb-bg-page disabled:opacity-50">
+                  {shared ? '已分享' : sharing ? '发送中…' : '发送卡片'}
+                </button>
+              </div>
+            ) : (
+              <p className="text-3xs text-wb-text-muted">暂无可分享的群聊，加入群聊后可分享卡片。</p>
+            )}
+          </div>
+
           {/* 底部行动按键栏 */}
-          <div className="p-4 border-t border-wb-border-subtle bg-wb-bg-surface flex flex-col sm:flex-row items-center gap-2.5">
+          <div className="wb-action-row wb-action-row--capsule p-4 border-t border-wb-border-subtle bg-wb-bg-surface flex-col sm:flex-row">
             <button
               type="button"
               onClick={handleCopyLink}
@@ -438,6 +489,7 @@ export const PostShareModal: React.FC<Props> = ({
           </div>
         </motion.div>
       </div>
-    </AnimatePresence>
+    </AnimatePresence>,
+    document.body,
   );
 };

@@ -65,7 +65,11 @@ async def test_list_posts_cached_response(mock_redis):
     fake_posts = [
         {
             "id": fake_post_id,
-            "title": "缓存加速文章",
+            "title": "缓存连载",
+            "book": {
+                "id": str(uuid.uuid4()), "chapter_count": 3,
+                "latest_number": 3, "latest_title": "归航",
+            },
             "post_type": "post",
             "status": "published",
             "is_pinned": False,
@@ -87,8 +91,11 @@ async def test_list_posts_cached_response(mock_redis):
         }
     ]
     # 缓存键必须包含 size（默认 50），与 list_posts 中的 cache_key 构造保持一致
-    cache_key = "cache:posts:cat_0_all_type_all_tag_none_sort_latest_size_50"
-    await set_cached_json(cache_key, fake_posts, ttl=60)
+    from app.routers.posts import _public_feed_key
+    from app.core.cache import feed_revision
+    revision = await feed_revision("latest")
+    cache_key = _public_feed_key(None, None, None, None, "latest", 50, revision, False)
+    await set_cached_json(cache_key, {"items": fake_posts, "total": len(fake_posts)}, ttl=60)
 
     # 模拟 DB (因为命中缓存，DB 不应被执行)
     mock_db = AsyncMock()
@@ -103,7 +110,9 @@ async def test_list_posts_cached_response(mock_redis):
     assert res.status_code == status.HTTP_200_OK
     data = res.json()
     assert len(data) == 1
-    assert data[0]["title"] == "缓存加速文章"
+    assert data[0]["title"] == "缓存连载"
+    assert data[0]["book"] == fake_posts[0]["book"]
+    assert res.headers["X-Total-Count"] == "1"
     assert data[0]["author_username"] == "cached_author"
     # DB execute 未被调用，证明 100% 旁路命中！
     assert mock_db.execute.call_count == 0
@@ -132,3 +141,28 @@ async def test_categories_cached_response(mock_redis):
     assert len(data) == 1
     assert data[0]["name"] == "科技前沿"
     assert mock_db.execute.call_count == 0
+
+
+@pytest.mark.anyio
+async def test_engagement_only_marks_changed_counts_and_dependent_sort(mock_redis, monkeypatch):
+    from app.core import cache
+    monkeypatch.setattr(cache, "get_redis", lambda: mock_redis)
+    monkeypatch.setattr(mock_redis, "scan_iter", lambda **kwargs: pytest.fail("unexpected SCAN"))
+    await mock_redis.set("cache:stats:leaderboards:v3", "stay")
+    await mock_redis.set("cache:posts:series:all:1:20", "stay")
+    await mock_redis.set("cache:posts:latest-news:v1", "stay")
+    comments_before = await cache.feed_revision("comments")
+    hot_before = await cache.feed_revision("hot")
+    await cache.invalidate_engagement("a")
+    assert await cache.feed_revision("hot") != hot_before
+    assert await cache.feed_revision("comments") == comments_before
+    assert await mock_redis.get("cache:stats:leaderboards:v3") == "stay"
+    assert await cache.changed_counts([{"id": "a"}, {"id": "b"}]) == ["a"]
+    await cache.invalidate_engagement("b", comment=True)
+    assert await cache.feed_revision("comments") != comments_before
+    assert await mock_redis.get("cache:stats:leaderboards:v3") is None
+    assert await mock_redis.get("cache:posts:series:all:1:20") == "stay"
+    assert await mock_redis.get("cache:posts:latest-news:v1") == "stay"
+    monkeypatch.setattr(mock_redis, "mget", AsyncMock(side_effect=ConnectionError()))
+    assert await cache.feed_revision("latest") is None
+    assert await cache.changed_counts([{"id": "a"}]) == ["a"]

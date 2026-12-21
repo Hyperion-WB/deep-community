@@ -54,7 +54,8 @@ export const BackgroundTextureLayer: React.FC = () => {
   );
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const { texture, motion } = preferences;
-  const fluidEnabled = texture === 'flashbang' && motion === 'full' && !systemReduced;
+  const fluidEnabled = texture === 'flashbang' && (motion === 'full' || motion === 'lively') &&
+    document.documentElement.dataset.lowEnd !== 'true' && !systemReduced;
 
   useEffect(() => {
     const media = window.matchMedia('(prefers-reduced-motion: reduce)');

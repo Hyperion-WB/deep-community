@@ -12,6 +12,8 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.timezone import SITE_TZ
+from app.core.cache import get_cached_json, set_cached_json
 from app.models.chat import GroupMessage
 from app.models.comment import Comment
 from app.models.post import Post
@@ -68,7 +70,7 @@ async def _streak_days(db: AsyncSession, user_id) -> int:
     )).scalars().all()
     if not rows:
         return 0
-    today = date.today()
+    today = datetime.now(SITE_TZ).date()
     # 今天还没签到时，从昨天开始算，避免中午就把连续天数清零
     cursor = today if rows[0] == today else today - timedelta(days=1)
     if rows[0] not in (today, today - timedelta(days=1)):
@@ -83,65 +85,91 @@ async def _streak_days(db: AsyncSession, user_id) -> int:
     return days
 
 
+# 同日签到和补签只计一次。日期降序排列后，连续日期 + 序号相同；
+# 只保留结束于今天/昨天的那段。数据库聚合，应用层不拉取全站签到明细。
+_STREAK_BOARD = text("""
+    WITH days AS (
+        SELECT user_id, checkin_date AS day FROM checkins
+        WHERE checkin_date BETWEEN :start AND :today
+        UNION
+        SELECT user_id, target_date AS day FROM checkin_makeups
+        WHERE target_date BETWEEN :start AND :today
+    ), runs AS (
+        SELECT user_id, day,
+               day + CAST(ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY day DESC) AS INTEGER) AS island
+        FROM days
+    ), current_runs AS (
+        SELECT user_id, COUNT(*) AS streak
+        FROM runs
+        GROUP BY user_id, island
+        HAVING MAX(day) >= :yesterday
+    )
+    SELECT u.id, u.username, u.nickname, u.avatar_url, u.level, r.streak
+    FROM current_runs r JOIN users u ON u.id = r.user_id
+    WHERE u.role <> 'super_admin'
+    ORDER BY r.streak DESC, u.id
+    LIMIT 5
+""")
+
+# 先对四种来源各做一次时间范围聚合，避免为每一位用户重复计数。
+_ACTIVE_BOARD = text("""
+    WITH contributions AS (
+        SELECT author_id AS user_id, COUNT(*) * 3 AS points FROM posts
+        WHERE created_at >= :since AND status <> 'deleted' GROUP BY author_id
+        UNION ALL
+        SELECT author_id, COUNT(*) * 2 FROM comments
+        WHERE created_at >= :since AND status = 'visible' GROUP BY author_id
+        UNION ALL
+        SELECT sender_id, COUNT(*) FROM group_messages
+        WHERE created_at >= :since GROUP BY sender_id
+        UNION ALL
+        SELECT user_id, COUNT(*) * 2 FROM checkins
+        WHERE checkin_date >= :since_date GROUP BY user_id
+    ), totals AS (
+        SELECT user_id, SUM(points) AS score FROM contributions GROUP BY user_id
+    )
+    SELECT u.id, u.username, u.nickname, u.avatar_url, u.level, t.score
+    FROM totals t JOIN users u ON u.id = t.user_id
+    WHERE u.status <> 'banned' AND u.role <> 'super_admin'
+    ORDER BY t.score DESC, u.active_days DESC, u.id
+    LIMIT 5
+""")
+
+
 @router.get("/leaderboards")
 async def get_leaderboards(db: AsyncSession = Depends(get_db)):
     """三个榜单：累计签到时长 / 今日抢早签 / 近 7 天活跃。"""
+    # 首页会同时有多处调用该接口，且计算量较大（全量签到 + 活跃度聚合）。
+    # 60 秒缓存对榜单展示足够，能挡掉首屏并发和重复请求。
+    cache_key = "cache:stats:leaderboards:v3"
+    cached = await get_cached_json(cache_key)
+    if cached:
+        return cached
     # ---------- 1) 连续签到榜（补签也计入连续天数） ----------
     # 口径：当前仍在延续的连续签到天数，谁最长谁排第一；不再按历史累计次数排
-    today = date.today()
-    window_start = today - timedelta(days=400)
-    checkin_rows = (await db.execute(
-        select(Checkin.user_id, Checkin.checkin_date).where(Checkin.checkin_date >= window_start)
-    )).all()
-    makeup_rows = (await db.execute(
-        text("SELECT user_id, target_date FROM checkin_makeups WHERE target_date >= :s"),
-        {"s": window_start},
-    )).all()
-
-    days_by_user: dict = {}
-    for uid, d in list(checkin_rows) + list(makeup_rows):
-        days_by_user.setdefault(uid, set()).add(d)
-
-    all_users = (await db.execute(select(User).where(User.role != "super_admin"))).scalars().all()
-    user_map = {u.id: u for u in all_users}
-
-    scored = []
-    for uid, days in days_by_user.items():
-        if uid not in user_map:
-            continue
-        # 今天还没签到则从昨天起算，避免中午就清零
-        cursor = today if today in days else today - timedelta(days=1)
-        if cursor not in days:
-            continue
-        length = 0
-        while cursor in days:
-            length += 1
-            cursor -= timedelta(days=1)
-        if length > 0:
-            scored.append((length, uid))
-    scored.sort(key=lambda x: (-x[0], str(x[1])))
-
+    today = datetime.now(SITE_TZ).date()
+    streak_rows = (await db.execute(_STREAK_BOARD, {
+        "start": today - timedelta(days=400), "today": today, "yesterday": today - timedelta(days=1),
+    })).all()
     total_board = []
-    for idx, (length, uid) in enumerate(scored[:5]):
-        user = user_map[uid]
+    for idx, user in enumerate(streak_rows):
+        length = int(user.streak)
         row = _rank_row(idx, user, length, TITLES_TOTAL, "天")
         row["streak"] = length
         row["metric_label"] = f"连续 {length} 天"
         total_board.append(row)
 
     # ---------- 2) 今日抢早签榜 ----------
-    today = date.today()
     early_rows = (await db.execute(
-        select(Checkin.user_id, Checkin.created_at)
+        select(Checkin.user_id, Checkin.created_at, User)
         .join(User, User.id == Checkin.user_id)
         .where(Checkin.checkin_date == today, User.role != "super_admin")
-        .order_by(Checkin.created_at.asc())
+        .order_by(Checkin.created_at.asc(), Checkin.user_id)
         .limit(5)
     )).all()
 
     early_board = []
-    for idx, (uid, created_at) in enumerate(early_rows):
-        user = (await db.execute(select(User).where(User.id == uid))).scalar_one_or_none()
+    for idx, (uid, created_at, user) in enumerate(early_rows):
         if not user:
             continue
         row = _rank_row(idx, user, 0, TITLES_EARLY, "")
@@ -153,31 +181,8 @@ async def get_leaderboards(db: AsyncSession = Depends(get_db)):
     # ---------- 3) 近 7 天活跃榜 ----------
     since = datetime.now(timezone.utc) - timedelta(days=7)
     # 综合活跃度：发帖 ×3 + 评论 ×2 + 群消息 ×1 + 签到 ×2
-    score_sql = text(
-        """
-        SELECT u.id,
-               u.username,
-               u.nickname,
-               u.avatar_url,
-               u.level,
-               (
-                 COALESCE((SELECT count(*) FROM posts p WHERE p.author_id = u.id
-                            AND p.created_at >= :since AND p.status <> 'deleted'), 0) * 3
-               + COALESCE((SELECT count(*) FROM comments c WHERE c.author_id = u.id
-                            AND c.created_at >= :since AND c.status = 'visible'), 0) * 2
-               + COALESCE((SELECT count(*) FROM group_messages m WHERE m.sender_id = u.id
-                            AND m.created_at >= :since), 0) * 1
-               + COALESCE((SELECT count(*) FROM checkins k WHERE k.user_id = u.id
-                            AND k.checkin_date >= :since_date), 0) * 2
-               ) AS score
-        FROM users u
-        WHERE u.status <> 'banned' AND u.role <> 'super_admin'
-        ORDER BY score DESC, u.active_days DESC
-        LIMIT 5
-        """
-    )
     active_rows = (await db.execute(
-        score_sql, {"since": since, "since_date": since.date()}
+        _ACTIVE_BOARD, {"since": since, "since_date": since.date()}
     )).all()
 
     active_board = []
@@ -197,18 +202,20 @@ async def get_leaderboards(db: AsyncSession = Depends(get_db)):
             "metric_label": f"活跃度 {score}",
         })
 
-    return {
+    result = {
         "total": total_board,
         "early": early_board,
         "active": active_board,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
+    await set_cached_json(cache_key, result, ttl=60)
+    return result
 
 
 def _local_date(dt) -> Optional[date]:
     """UTC 时间 → 服务器本地日期。
 
-    签到日期是用 Python 的 date.today()（容器时区 Asia/Shanghai）写库的，
+    签到日期明确使用站点时区，不能依赖容器或浏览器的本地日期。
     如果这里直接用 PG 的 date(created_at)（默认 UTC），凌晨 0-8 点的帖子/评论
     会被算到前一天，热力图就会出现「明明今天发了帖，今天格子还是空的」。
     """
@@ -216,7 +223,7 @@ def _local_date(dt) -> Optional[date]:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone().date()
+    return dt.astimezone(SITE_TZ).date()
 
 
 @router.get("/heatmap")
@@ -234,8 +241,9 @@ async def get_checkin_heatmap(
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
 
-    since = date.today() - timedelta(days=days - 1)
-    since_dt = datetime.combine(since, datetime.min.time()).replace(tzinfo=timezone.utc)
+    today = datetime.now(SITE_TZ).date()
+    since = today - timedelta(days=days - 1)
+    since_dt = datetime.combine(since, datetime.min.time(), SITE_TZ).astimezone(timezone.utc)
 
     checkin_rows = (await db.execute(
         select(Checkin.checkin_date).where(
@@ -279,7 +287,7 @@ async def get_checkin_heatmap(
         "username": user.username,
         "days": days,
         "since": since.isoformat(),
-        "today": date.today().isoformat(),
+        "today": today.isoformat(),
         # counts 仅表示「签到之外的活动量」，签到状态看 checkins
         "counts": counts,
         "checkins": [d.isoformat() for d in checkin_rows],

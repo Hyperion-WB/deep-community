@@ -1,3 +1,4 @@
+import type { WornMedal } from '../types';
 import React from 'react';
 import {
   Award,
@@ -71,9 +72,26 @@ export const MedalIcon: React.FC<{ name?: string; className?: string }> = ({
   name,
   className = 'w-4 h-4',
 }) => {
+
+  if (name && /[^\x00-\x7F]/u.test(name)) return <span className={className} aria-hidden="true">{name}</span>;
   const Component = (name && ICON_MAP[name]) || Trophy;
   return <Component className={className} />;
 };
+
+export function WornMedals({ medals, showNames = false }: { medals?: WornMedal[]; showNames?: boolean }) {
+  if (!medals?.length) return null;
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1">
+      {medals.slice(0, 2).map((medal) => (
+        <span key={medal.code} title={medal.name} aria-label={medal.name} role="img"
+          className="inline-flex items-center gap-1 rounded-capsule border border-wb-warn/25 bg-wb-warn/10 px-1.5 py-0.5 text-3xs font-semibold text-wb-text-primary">
+          <MedalIcon name={medal.icon} className="h-3 w-3 shrink-0 text-wb-warn leading-none" />
+          {showNames && <span>{medal.name}</span>}
+        </span>
+      ))}
+    </span>
+  );
+}
 
 export function DesktopPetBadge({ level }: { level?: number | null }) {
   if (level == null || !Number.isInteger(level) || level < 1 || level > 7) return null;

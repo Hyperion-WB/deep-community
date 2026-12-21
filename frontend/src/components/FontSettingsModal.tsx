@@ -10,9 +10,8 @@ interface Props {
 }
 
 const PRESET_FONTS = [
-  // 只保留「开源可自由分发」与「自带托管」两类，去掉苹方/雅黑等商业字体，避免侵权
+  // 只保留「开源可自由分发」与「本机已装」两类，去掉苹方/雅黑等商业字体，避免侵权
   { name: '', label: '系统默认', os: '跟随设备 · 最稳' },
-  { name: 'HarmonyOS Sans SC', label: '鸿蒙黑体', os: '站点自带 · 全平台一致' },
   { name: 'JetBrains Mono', label: 'JetBrains Mono', os: '等宽 · 本机已装才生效' },
   { name: 'Fira Code', label: 'Fira Code', os: '等宽连字 · 本机已装才生效' },
   { name: 'LXGW WenKai', label: '霞鹜文楷', os: '开源楷体 · 本机已装才生效' },
@@ -32,8 +31,6 @@ export const FontSettingsModal: React.FC<Props> = ({ isOpen, onClose }) => {
       setActiveFont(stored);
     }
   }, [isOpen]);
-
-  if (!isOpen) return null;
 
   const handleApply = (targetFont?: string) => {
     const val = typeof targetFont === 'string' ? targetFont : fontName;
@@ -75,9 +72,10 @@ export const FontSettingsModal: React.FC<Props> = ({ isOpen, onClose }) => {
               </div>
             </div>
             <button
+              aria-label="关闭字体设置"
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-full text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors"
+              className="wb-icon-action p-1.5 rounded-full text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors"
             >
               <X className="w-4 h-4" />
             </button>
@@ -89,6 +87,7 @@ export const FontSettingsModal: React.FC<Props> = ({ isOpen, onClose }) => {
               <button
                 type="button"
                 onClick={() => setShowAdvanced((v) => !v)}
+                aria-expanded={showAdvanced}
                 className="flex w-full items-center justify-between text-xs font-semibold text-wb-text-secondary hover:text-wb-text-primary transition-colors"
               >
                 <span className="flex items-center gap-1.5">
@@ -116,13 +115,14 @@ export const FontSettingsModal: React.FC<Props> = ({ isOpen, onClose }) => {
                   value={fontName}
                   onChange={(e) => setFontName(e.target.value)}
                   placeholder="例如: 霞鹜文楷、微软雅黑、Fira Code、苹方..."
-                  className="w-full px-4 py-2.5 text-xs md:text-sm rounded-xl border border-wb-border-strong bg-wb-bg-subtle/50 text-wb-text-primary placeholder:text-wb-text-muted focus:outline-none focus:ring-2 focus:ring-wb-brand/30 focus:border-wb-brand transition-all"
+                  className="w-full pl-4 pr-10 py-2.5 text-xs md:text-sm rounded-xl border border-wb-border-strong bg-wb-bg-subtle/50 text-wb-text-primary placeholder:text-wb-text-muted focus:outline-none focus:ring-2 focus:ring-wb-brand/30 focus:border-wb-brand transition-all"
                 />
                 {fontName && (
                   <button
+                    aria-label="清空字体名称"
                     type="button"
                     onClick={() => setFontName('')}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-wb-text-muted hover:text-wb-text-primary p-0.5"
+                    className="wb-icon-action absolute right-0.5 top-1/2 -translate-y-1/2 text-wb-text-muted hover:text-wb-text-primary p-0.5"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -185,7 +185,7 @@ export const FontSettingsModal: React.FC<Props> = ({ isOpen, onClose }) => {
                 style={{
                   // 与全局 --font-custom 保持同一套回退链，预览与真实生效一致
                   fontFamily: fontName.trim()
-                    ? `"${fontName.trim()}", "HarmonyOS Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif`
+                    ? `"${fontName.trim()}", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif`
                     : 'inherit',
                 }}
               >

@@ -140,3 +140,14 @@ class SensitiveFilter:
         return is_blocked, hit_words, replaced_text
 
 sensitive_filter = SensitiveFilter()
+
+
+def scan_publication_text(text: str, category_slug: str | None) -> Tuple[bool, List[str], str]:
+    """Only the server-resolved 好文分享 category bypasses word matching.
+
+    Other callers (comments, chat, profile, news) keep using the global
+    filter directly. This does not replace HTML sanitization or authorization.
+    """
+    if category_slug == "share":
+        return False, [], text
+    return sensitive_filter.scan(text)

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { BookOpen, ChevronDown, Plus, Layers, Trash2, X, GripVertical, ArrowDownUp } from 'lucide-react';
 import { apiClient } from '../api/client';
@@ -51,6 +51,7 @@ export const SeriesPanel: React.FC<{ onSelectPost: (id: string) => void; viewer?
   const [editDesc, setEditDesc] = useState('');
   // 排序：专栏列表倒序开关 + 拖拽后的自定义顺序；章节可按专栏单独倒序显示
   const [seriesDesc, setSeriesDesc] = useState(false);
+  const [seriesVisible, setSeriesVisible] = useState(7);
   const [seriesOrder, setSeriesOrder] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem(SERIES_ORDER_KEY) || '[]'); } catch { return []; }
   });
@@ -59,25 +60,30 @@ export const SeriesPanel: React.FC<{ onSelectPost: (id: string) => void; viewer?
   const [dragChapter, setDragChapter] = useState<{ seriesId: string; index: number } | null>(null);
   const [dropHint, setDropHint] = useState<string | null>(null);
 
+  const readEpoch = useRef(0);
+  const savingOrder = useRef(false);
   const isLogged = !!viewer;
   const isStaff = !!viewer && ['super_admin', 'admin', 'moderator', 'auditor'].includes(viewer.role);
   const load = useCallback(async (signal?: AbortSignal) => {
+    const epoch = ++readEpoch.current;
+    const active = () => !signal?.aborted && epoch === readEpoch.current;
     setError(false);
     try {
       const res = await apiClient.get(myOnly ? '/posts/series/mine' : '/posts/series/all', {
         params: { page: 1, size: 50 }, signal,
       });
-      if (!signal?.aborted) setList(Array.isArray(res.data) ? res.data : []);
+      if (active()) setList(Array.isArray(res.data) ? res.data : []);
     } catch {
-      if (!signal?.aborted) setError(true);
+      if (active()) setError(true);
     } finally {
-      if (!signal?.aborted) setLoading(false);
+      if (active()) setLoading(false);
     }
   }, [myOnly]);
 
   useEffect(() => {
     let controller: AbortController | undefined;
-    const refresh = () => {
+    const refresh = (event?: Event) => {
+      if (event instanceof CustomEvent && event.detail === readEpoch) return;
       controller?.abort();
       controller = new AbortController();
       void load(controller.signal);
@@ -99,6 +105,8 @@ export const SeriesPanel: React.FC<{ onSelectPost: (id: string) => void; viewer?
     }
     return seriesDesc ? base.reverse() : base;
   }, [list, seriesDesc, seriesOrder]);
+
+  const visibleSeries = orderedList.slice(0, seriesVisible);
 
   const persistOrder = (ids: string[]) => {
     setSeriesOrder(ids);
@@ -153,37 +161,44 @@ export const SeriesPanel: React.FC<{ onSelectPost: (id: string) => void; viewer?
     finally { setBusy(false); }
   };
 
-  const commitChapterOrder = async (s: Series, items: Chapter[]) => {
-    setBusy(true);
-    try {
-      await apiClient.put(`/posts/series/${s.id}/items/order`, { post_ids: items.map(i => i.post_id) });
-      window.dispatchEvent(new Event('wb:series-changed'));
-    } catch (e: any) { toast.error(e?.response?.data?.detail || '排序失败'); }
-    finally { setBusy(false); }
-  };
-
-  const moveChapter = (s: Series, index: number, delta: number) => {
-    const items = [...(s.items || [])];
-    const next = index + delta;
-    if (next < 0 || next >= items.length) return;
-    [items[index], items[next]] = [items[next], items[index]];
-    void commitChapterOrder(s, items);
-  };
-
-  /** 拖拽章节：显示层可能倒序，索引要映射回真实 sort_order 序列 */
-  const dropChapter = (s: Series, displayIndex: number) => {
-    if (!dragChapter || dragChapter.seriesId !== s.id) { setDragChapter(null); setDropHint(null); return; }
+  // Buttons and drag both operate on the displayed order. Reverse only once
+  // when converting the result back to the server's canonical sequence.
+  const moveChapter = async (s: Series, from: number, to: number) => {
     const len = s.items.length;
-    const toReal = (i: number) => (chapterDesc[s.id] ? len - 1 - i : i);
-    const from = toReal(dragChapter.index);
-    const to = toReal(displayIndex);
-    setDragChapter(null);
-    setDropHint(null);
-    if (from === to || from < 0 || to < 0 || from >= len || to >= len) return;
-    const items = [...s.items];
+    if (busy || savingOrder.current || from === to || from < 0 || to < 0 || from >= len || to >= len) return;
+    const items = chapterDesc[s.id] ? [...s.items].reverse() : [...s.items];
     const [moved] = items.splice(from, 1);
     items.splice(to, 0, moved);
-    void commitChapterOrder(s, items);
+    if (chapterDesc[s.id]) items.reverse();
+    const replace = (chapters: Chapter[]) => setList(prev => prev.map(entry =>
+      entry.id === s.id ? { ...entry, items: chapters } : entry));
+    savingOrder.current = true;
+    ++readEpoch.current;
+    setBusy(true);
+    replace(items);
+    try {
+      await apiClient.put(`/posts/series/${s.id}/items/order`, {
+        post_ids: items.map(i => i.post_id),
+        expected_post_ids: s.items.map(i => i.post_id),
+      });
+      ++readEpoch.current;
+      replace(items);
+      window.dispatchEvent(new CustomEvent('wb:series-changed', { detail: readEpoch }));
+    } catch (e: any) {
+      replace(s.items);
+      const detail = e?.response?.data?.detail;
+      toast.error(typeof detail === 'string' ? detail : '排序失败，请重试');
+      if (e?.response?.status === 409) window.dispatchEvent(new Event('wb:series-changed'));
+    } finally {
+      savingOrder.current = false;
+      setBusy(false);
+    }
+  };
+
+  const dropChapter = (s: Series, displayIndex: number) => {
+    setDragChapter(null);
+    setDropHint(null);
+    if (dragChapter?.seriesId === s.id) void moveChapter(s, dragChapter.index, displayIndex);
   };
 
   const dropSeries = (targetIdx: number) => {
@@ -191,7 +206,7 @@ export const SeriesPanel: React.FC<{ onSelectPost: (id: string) => void; viewer?
     const ids = orderedList.map(x => x.id);
     const [moved] = ids.splice(dragSeriesIdx, 1);
     ids.splice(targetIdx, 0, moved);
-    persistOrder(ids);
+    persistOrder(seriesDesc ? ids.reverse() : ids);
     setDragSeriesIdx(null);
     setDropHint(null);
   };
@@ -220,7 +235,7 @@ export const SeriesPanel: React.FC<{ onSelectPost: (id: string) => void; viewer?
               type="button"
               onClick={() => setCreating(v => !v)}
               aria-label="创建专栏"
-              className="p-2 min-w-[44px] min-h-[44px] rounded-capsule bg-wb-bg-subtle hover:bg-wb-bg-surface border border-wb-border-subtle text-wb-text-secondary hover:text-wb-text-primary transition-colors flex items-center justify-center"
+              className="h-8 w-8 rounded-capsule bg-wb-bg-subtle hover:bg-wb-bg-surface border border-wb-border-subtle text-wb-text-secondary hover:text-wb-text-primary transition-colors flex items-center justify-center shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
@@ -268,7 +283,7 @@ export const SeriesPanel: React.FC<{ onSelectPost: (id: string) => void; viewer?
         <p className="text-2xs text-wb-text-muted py-2">还没有专栏</p>
       ) : (
         <div className="space-y-2">
-          {orderedList.map((s, sIdx) => {
+          {visibleSeries.map((s, sIdx) => {
             const canManage = !!viewer && (viewer.id === s.author_id || isStaff);
             const isOpen = openIds.has(s.id);
             const shown = chapterDesc[s.id] ? [...(s.items || [])].reverse() : (s.items || []);
@@ -276,7 +291,7 @@ export const SeriesPanel: React.FC<{ onSelectPost: (id: string) => void; viewer?
               <div
                 key={s.id}
                 draggable={isLogged && dragChapter === null}
-                onDragStart={(e) => { e.dataTransfer.effectAllowed = 'move'; setDragSeriesIdx(sIdx); }}
+                onDragStart={(e) => { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', s.id); setDragSeriesIdx(sIdx); }}
                 onDragOver={(e) => {
                   if (dragSeriesIdx === null) return;
                   e.preventDefault();
@@ -349,13 +364,13 @@ export const SeriesPanel: React.FC<{ onSelectPost: (id: string) => void; viewer?
                         {shown.map((it, i) => (
                           <div key={it.id}
                             draggable={canManage && !busy}
-                            onDragStart={(e) => { e.stopPropagation(); e.dataTransfer.effectAllowed = 'move'; setDragChapter({ seriesId: s.id, index: i }); }}
+                            onDragStart={(e) => { e.stopPropagation(); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', it.post_id); setDragChapter({ seriesId: s.id, index: i }); }}
                             onDragOver={(e) => {
                               if (!dragChapter || dragChapter.seriesId !== s.id) return;
                               e.preventDefault(); e.stopPropagation();
                               setDropHint(`${s.id}-${i}`);
                             }}
-                            onDrop={(e) => { e.preventDefault(); e.stopPropagation(); dropChapter(s, i); }}
+                            onDrop={(e) => { if (!dragChapter) return; e.preventDefault(); e.stopPropagation(); dropChapter(s, i); }}
                             onDragEnd={() => { setDragChapter(null); setDropHint(null); }}
                             className={`flex items-center gap-1 group/chapter rounded-lg transition-colors ${
                               dropHint === `${s.id}-${i}` ? 'bg-wb-brand/10' : ''}`}
@@ -367,9 +382,9 @@ export const SeriesPanel: React.FC<{ onSelectPost: (id: string) => void; viewer?
                             </button>
                             {canManage && (
                               <>
-                                <button type="button" aria-label="上移章节" disabled={busy} onClick={() => moveChapter(s, chapterDesc[s.id] ? shown.length - 1 - i : i, -1)} className="p-1 rounded text-wb-text-muted hover:text-wb-text-primary disabled:opacity-40">↑</button>
-                                <button type="button" aria-label="下移章节" disabled={busy} onClick={() => moveChapter(s, chapterDesc[s.id] ? shown.length - 1 - i : i, 1)} className="p-1 rounded text-wb-text-muted hover:text-wb-text-primary disabled:opacity-40">↓</button>
-                                <button type="button" aria-label={`从专栏移除 ${it.post_title}`}
+                                <button type="button" aria-label="上移章节" disabled={busy || i === 0} onClick={() => void moveChapter(s, i, i - 1)} className="min-w-7 min-h-8 p-1 rounded text-wb-text-muted hover:text-wb-text-primary disabled:opacity-40">↑</button>
+                                <button type="button" aria-label="下移章节" disabled={busy || i === shown.length - 1} onClick={() => void moveChapter(s, i, i + 1)} className="min-w-7 min-h-8 p-1 rounded text-wb-text-muted hover:text-wb-text-primary disabled:opacity-40">↓</button>
+                                <button type="button" disabled={busy} aria-label={`从专栏移除 ${it.post_title}`}
                                   onClick={async () => {
                                     try {
                                       await apiClient.delete(`/posts/series/${s.id}/items/${it.post_id}`);
@@ -406,7 +421,7 @@ export const SeriesPanel: React.FC<{ onSelectPost: (id: string) => void; viewer?
                         )}
                         {canManage && (
                           addFor === s.id ? (
-                            <div className="flex gap-1.5 pt-1">
+                            <div className="wb-action-row wb-action-row--compact pt-1">
                               <input value={postId} onChange={e => setPostId(e.target.value)} placeholder="文章 ID" aria-label="要编入的文章 ID"
                                 className="min-w-0 flex-1 px-2 py-1.5 rounded-lg bg-wb-bg-surface border border-wb-border-subtle text-3xs outline-none" />
                               <button type="button" disabled={busy} onClick={() => void addChapter(s)} className="px-2 py-1.5 rounded-lg bg-wb-bg-surface border border-wb-border-subtle text-3xs font-semibold">加入</button>
@@ -422,6 +437,12 @@ export const SeriesPanel: React.FC<{ onSelectPost: (id: string) => void; viewer?
               </div>
             );
           })}
+          {orderedList.length > seriesVisible && (
+            <button type="button" onClick={() => setSeriesVisible((value) => value + 7)}
+              className="w-full h-8 rounded-capsule border border-wb-border-subtle bg-wb-bg-subtle text-2xs font-semibold text-wb-text-secondary hover:text-wb-text-primary">
+              加载更多（剩余 {orderedList.length - seriesVisible} 个）
+            </button>
+          )}
         </div>
       )}
     </div>

@@ -1,25 +1,34 @@
-import React, { useEffect, useState } from 'react';
+import React, { useLayoutEffect, useState } from 'react';
 import { MotionConfig } from 'framer-motion';
 import { UI_PREFS_CHANGE_EVENT, getUiPreferences, type MotionLevel } from '../utils/appearance';
+import { MotionLevelContext } from '../utils/motion';
 
-/**
- * 让「动效强度」设置同时作用于 framer-motion 动画。
- * - full：跟随系统 prefers-reduced-motion
- * - soft / off：始终降级（保留透明度渐变，去掉位移、缩放、布局动画）
- * CSS 侧的过渡与关键帧由 html[data-motion] 控制。
- */
+function effectiveLevel(): MotionLevel {
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return 'off';
+  // 页面属性是当前实际选择；隐私模式下 localStorage 可能无法保存。
+  const level = (document.documentElement.dataset.motion as MotionLevel | undefined) ?? getUiPreferences().motion;
+  return level !== 'off' && document.documentElement.dataset.lowEnd === 'true' ? 'soft' : level;
+}
+
 export const MotionPreferenceProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [motion, setMotion] = useState<MotionLevel>(() => getUiPreferences().motion);
-
-  useEffect(() => {
-    const handler = () => setMotion(getUiPreferences().motion);
-    window.addEventListener(UI_PREFS_CHANGE_EVENT, handler);
-    return () => window.removeEventListener(UI_PREFS_CHANGE_EVENT, handler);
+  const [level, setLevel] = useState(effectiveLevel);
+  useLayoutEffect(() => {
+    const media = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const sync = () => setLevel(effectiveLevel());
+    sync();
+    media.addEventListener('change', sync);
+    window.addEventListener(UI_PREFS_CHANGE_EVENT, sync);
+    return () => {
+      media.removeEventListener('change', sync);
+      window.removeEventListener(UI_PREFS_CHANGE_EVENT, sync);
+    };
   }, []);
 
   return (
-    <MotionConfig reducedMotion={motion === 'full' ? 'user' : 'always'}>
-      {children}
-    </MotionConfig>
+    <MotionLevelContext.Provider value={level}>
+      <MotionConfig reducedMotion={level === 'off' || level === 'soft' ? 'always' : 'user'} skipAnimations={level === 'off'}>
+        {children}
+      </MotionConfig>
+    </MotionLevelContext.Provider>
   );
 };

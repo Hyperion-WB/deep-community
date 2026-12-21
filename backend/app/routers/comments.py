@@ -18,14 +18,14 @@ from app.models.comment import Comment
 from app.models.post import Post, Like
 from app.models.user import User
 from app.models.system import Notification
-from app.schemas.comment import CommentCreateRequest, CommentResponse
+from app.schemas.comment import CommentCreateRequest, CommentLocationResponse, CommentResponse
 from app.core.cache import get_cached_json, set_cached_json
 from app.routers.deps import get_current_user, get_current_user_optional, is_admin_role
-from app.services.achievement_service import get_desktop_pet_badges
+from app.services.checkin_rewards import credit_daily_task
 from app.services.anon_service import check_and_consume_anon_quota, generate_anonymous_alias
 from app.services.sensitive_service import sensitive_filter
 from app.services.level_service import add_user_experience, record_user_activity
-from app.core.cache import invalidate_posts_cache
+from app.core.cache import invalidate_engagement
 
 router = APIRouter(prefix="/comments", tags=["评论互动"])
 
@@ -40,6 +40,8 @@ async def create_comment(
     post = (await db.execute(post_q)).scalar_one_or_none()
     if not post or post.status == "deleted":
         raise HTTPException(status_code=404, detail="关联帖子不存在")
+    if post.post_type == "food_topic":
+        raise HTTPException(status_code=410, detail="美食帖已下线，评论功能已关闭")
 
     # 草稿/定时/下架文章不允许被评论（作者与管理员除外）
     if post.status != "published" and user.id != post.author_id and not is_admin_role(user.role):
@@ -71,6 +73,7 @@ async def create_comment(
 
     # 回复目标校验先于配额扣除：避免"校验失败但匿名配额已被永久扣掉"
     depth = 0
+    reply_author_id = None
     if req.parent_id:
         parent_check = (await db.execute(select(Comment).where(Comment.id == req.parent_id))).scalar_one_or_none()
         if not parent_check:
@@ -100,17 +103,8 @@ async def create_comment(
         if depth > 10:
             raise HTTPException(status_code=400, detail="回复嵌套层数已达上限，请直接回复根评论")
 
-        # reply_to_user_id 必须确实参与过该帖讨论，避免借回复功能给任意用户推送通知
-        if req.reply_to_user_id and req.reply_to_user_id not in (parent_check.author_id, post.author_id):
-            involved = (await db.execute(
-                select(Comment.id).where(
-                    Comment.post_id == req.post_id,
-                    Comment.author_id == req.reply_to_user_id,
-                    Comment.status == "visible"
-                ).limit(1)
-            )).first()
-            if not involved:
-                raise HTTPException(status_code=400, detail="被回复的用户未参与该文章的讨论")
+        # 回复接收者仅取自已校验的评论，不采信客户端提交的用户 ID。
+        reply_author_id = parent_check.author_id
 
     alias = None
     if req.is_anonymous:
@@ -144,7 +138,7 @@ async def create_comment(
         post_id=req.post_id,
         author_id=user.id,
         parent_id=req.parent_id,
-        reply_to_user_id=req.reply_to_user_id,
+        reply_to_user_id=reply_author_id,
         content=cleaned_content,
         image_url=image_url,
         image_kind=image_kind,
@@ -165,7 +159,7 @@ async def create_comment(
         update(Post).where(Post.id == post.id).values(comment_count=Post.comment_count + 1)
     )
 
-    # 消息通知闭环: 评论文章通知作者，楼中楼回复通知父评者。
+    # 消息通知闭环：评论文章通知作者，楼中楼回复通知被回复者。
     # 通知 db.add 必须先于经验/活跃（它们内部会 commit），确保同事务一并落库
     sender_name = alias if req.is_anonymous else (user.nickname or user.username)
     # 本轮需要实时提醒的接收者（文章作者 / 被回复者 / 被 @ 者）
@@ -182,33 +176,16 @@ async def create_comment(
             )
             db.add(notif)
             notified_users.add(post.author_id)
-    else:
-        # 优先通知被 @ 的特定回复对象
-        if req.reply_to_user_id and req.reply_to_user_id != user.id:
-            notif = Notification(
-                receiver_id=req.reply_to_user_id,
-                sender_id=None if req.is_anonymous else user.id,
-                action_type="reply",
-                target_id=post.id,
-                comment_id=new_comment.id,
-                brief=f"{sender_name} 回复了你在《{post.title[:20]}》下的评论"
-            )
-            db.add(notif)
-            notified_users.add(req.reply_to_user_id)
-
-        # 若主楼评论作者不是自己且尚未通知，通知主楼作者
-        # comment_id 指向新回复本身（此前错指父评论，导致点击通知定位到旧评论）
-        if parent_check and parent_check.author_id != user.id and parent_check.author_id not in notified_users:
-            notif = Notification(
-                receiver_id=parent_check.author_id,
-                sender_id=None if req.is_anonymous else user.id,
-                action_type="reply",
-                target_id=post.id,
-                comment_id=new_comment.id,
-                brief=f"{sender_name} 回复了你在《{post.title[:20]}》下的评论"
-            )
-            db.add(notif)
-
+    elif reply_author_id is not None and reply_author_id != user.id:
+        db.add(Notification(
+            receiver_id=reply_author_id,
+            sender_id=None if req.is_anonymous else user.id,
+            action_type="reply",
+            target_id=post.id,
+            comment_id=new_comment.id,
+            brief=f"{sender_name} 回复了你在《{post.title[:20]}》下的评论"
+        ))
+        notified_users.add(reply_author_id)
     # ---------- @ 提及通知 ----------
     # 规则：匿名评论不产生提及（否则等于用匿名身份戳人，也容易反推身份）；
     #      同一评论重复 @ 只发一次；@ 到不存在的用户名按普通文本处理，不发通知。
@@ -219,14 +196,6 @@ async def create_comment(
             name for name in _re.findall(r"@([A-Za-z0-9_\u4e00-\u9fa5]{2,32})", cleaned_content or "")
         }
         if mentioned:
-            skip_ids = {post.author_id, user.id}
-            if req.reply_to_user_id:
-                skip_ids.add(req.reply_to_user_id)
-            # 回复评论时，前端会自动在正文里带上「@对方」。
-            # 如果被回复的人（主楼作者 / 指定回复对象）已经收到「回复」通知，
-            # 这里就不能再发一条「@提及」通知，否则同一次回复会弹两条。
-            if req.parent_id and parent_check is not None:
-                skip_ids.add(parent_check.author_id)
             # 前端的 @ 现在展示「可修改的昵称」，因此昵称也要能匹配到用户；
             # 先按唯一用户名匹配，剩下的再按昵称兜底，避免同名昵称误伤。
             rows_by_username = (
@@ -241,9 +210,10 @@ async def create_comment(
             rows = list(rows_by_username) + list(rows_by_nickname)
             seen_ids = set()
             for target_user in rows:
-                # notified_users 兜底：已经因「回复」收到通知的人不再收 @ 通知，
-                # 避免同一次回复弹两条（主动 @ 其他人不受影响）
-                if target_user.id in skip_ids or target_user.id in seen_ids or target_user.id in notified_users:
+                # 跳过自提醒；同一被提及用户只发送一条通知；
+                # 已经被「评论文章 / 回复评论」通知过的人不再重复发提及通知，
+                # 否则回复时自动带上的 @ 会和他收到的回复通知重复。
+                if target_user.id == user.id or target_user.id in seen_ids or target_user.id in notified_users:
                     continue
                 seen_ids.add(target_user.id)
                 db.add(
@@ -267,34 +237,21 @@ async def create_comment(
         from app.services.desktop_pet import award_community_drop
 
         await award_community_drop(db, user.id, "comment", f"{new_comment.id}:{user.id}")
+        if post.author_id != user.id:
+            await credit_daily_task(db, user.id, "comment")
+        if reply_author_id and not user.is_bot and parent_check.status == "visible" and depth < 10:
+            from app.services.ai_comment_replies import enqueue_reply
+
+            await enqueue_reply(db, post.id, user.id, new_comment.id, reply_author_id)
     await db.commit()
-    await invalidate_posts_cache()
+    await _invalidate_post_comments(post.id)
+    await invalidate_engagement(post.id, comment=True, news=post.post_type == "news")
 
     # 实时通知：在线用户立刻亮红点，不用等 20 秒轮询
     if notified_users:
         from app.services.notify_push import push_notification_hints
         await push_notification_hints(notified_users, "comment", "有新的评论或提及")
 
-    # ---------- 彩蛋：评论区「求好运」/ 与同一人互回超过二十层 ----------
-    if not req.is_anonymous:
-        try:
-            from app.services.achievement_engine import unlock_egg
-            if "求好运" in (cleaned_content or ""):
-                await unlock_egg(db, user, "egg_lucky_koi")
-            if new_comment.parent_id:
-                from sqlalchemy import text as _sql
-                pair_rows = (await db.execute(_sql(
-                    "SELECT c2.author_id, count(*) AS cnt FROM comments c1 "
-                    "JOIN comments c2 ON c1.parent_id = c2.id "
-                    "WHERE c1.post_id = :pid AND c1.author_id = :uid AND c2.author_id <> :uid "
-                    "GROUP BY c2.author_id ORDER BY cnt DESC LIMIT 1"
-                ), {"pid": str(new_comment.post_id), "uid": str(user.id)})).all()
-                if pair_rows and int(pair_rows[0][1]) >= 20:
-                    await unlock_egg(db, user, "egg_buddy")
-        except Exception:
-            pass
-
-    author_badges = await get_desktop_pet_badges(db, [] if req.is_anonymous else [user.id])
     return CommentResponse(
         id=new_comment.id,
         post_id=new_comment.post_id,
@@ -312,9 +269,69 @@ async def create_comment(
         author_nickname=None if req.is_anonymous else user.nickname,
         author_avatar=None if req.is_anonymous else user.avatar_url,
         author_level=None if req.is_anonymous else user.level,
-        author_desktop_pet_badge=author_badges.get(user.id),
         replies=[]
     )
+
+
+def _comment_response(c: Comment) -> CommentResponse:
+    is_del = c.status == "deleted"
+    return CommentResponse(
+        id=c.id,
+        post_id=c.post_id,
+        parent_id=c.parent_id,
+        content="该评论已被删除" if is_del else c.content,
+        image_url="" if is_del else (c.image_url or ""),
+        image_kind="" if is_del else (c.image_kind or ""),
+        is_anonymous=False if is_del else c.is_anonymous,
+        anonymous_alias=None if is_del else c.anonymous_alias,
+        is_featured=False if is_del else c.is_featured,
+        is_accepted=False if is_del else bool(getattr(c, 'is_accepted', False)),
+        like_count=0 if is_del else c.like_count,
+        is_liked=False,
+        is_deleted=is_del,
+        created_at=ensure_utc(c.created_at),
+        author_username=None if (is_del or c.is_anonymous) else (c.author.username if c.author else "注销用户"),
+        author_nickname="已删除" if is_del else (None if c.is_anonymous else (c.author.nickname if c.author else None)),
+        author_avatar=None if (is_del or c.is_anonymous) else (c.author.avatar_url if c.author else ""),
+        author_level=None if (is_del or c.is_anonymous) else (c.author.level if c.author else 0),
+        replies=[]
+    )
+
+
+async def _apply_comment_likes(db: AsyncSession, items: list[CommentResponse], user: Optional[User]) -> None:
+    """把当前用户的点赞状态叠加到共享缓存出来的评论树上。"""
+    if not user or not items:
+        return
+    ids: list = []
+
+    def collect(nodes: list[CommentResponse]) -> None:
+        for node in nodes:
+            ids.append(node.id)
+            collect(node.replies)
+
+    collect(items)
+    if not ids:
+        return
+    liked = set((await db.execute(
+        select(Like.target_id).where(
+            Like.user_id == user.id,
+            Like.target_type == "comment",
+            Like.target_id.in_(ids),
+        )
+    )).scalars().all())
+
+    def apply(nodes: list[CommentResponse]) -> None:
+        for node in nodes:
+            node.is_liked = node.id in liked
+            apply(node.replies)
+
+    apply(items)
+
+
+async def _invalidate_post_comments(post_id) -> None:
+    """评论写操作后清掉该帖的评论列表缓存，避免 60 秒共享缓存挡住新评论。"""
+    from uuid import uuid4
+    await set_cached_json(f"generation:comments:{post_id}", uuid4().hex, ttl=180)
 
 
 @router.get("/post/{post_id}", response_model=List[CommentResponse])
@@ -333,18 +350,6 @@ async def get_post_comments(
     通过响应头 X-Comments-Has-More / X-Comments-Total 告知前端是否还有下一页。
     """
 
-    # 首屏评论 10 秒短缓存：评论列表要递归拉取所有子回复，是热门帖最重的一次查询。
-    # 只缓存第一页，且按访问者区分（is_liked 是用户态）。
-    cache_key = f"cache:comments:{post_id}:{page}:{size}:{user.id if user else 'anon'}"
-    if page == 1:
-        cached_comments = await get_cached_json(cache_key)
-        if cached_comments:
-            try:
-                request.state.comments_has_more = "1" if cached_comments.get("has_more") else "0"
-                request.state.comments_total = int(cached_comments.get("total") or 0)
-                return [CommentResponse(**x) for x in cached_comments.get("items", [])]
-            except Exception:
-                pass
     # 先校验文章可见性：草稿/定时/已删除文章的评论不得对外暴露
     target_post = (await db.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
     if not target_post or target_post.status == "deleted":
@@ -355,6 +360,22 @@ async def get_post_comments(
         if not (is_author or is_admin):
             raise HTTPException(status_code=404, detail="帖子不存在")
 
+    # 首屏评论 60 秒缓存：评论列表要递归拉取所有子回复，是热门帖最重的一次查询。
+    # 缓存只存「内容」，is_liked 在命中后按当前用户单独叠加，因此可以跨用户共享。
+    shared = page == 1 and target_post.status == "published"
+    if shared:
+        revision = await get_cached_json(f"generation:comments:{post_id}")
+        cache_key = f"cache:comments:v2:{post_id}:{page}:{size}:{revision or 0}"
+        cached_comments = await get_cached_json(cache_key)
+        if cached_comments:
+            try:
+                request.state.comments_has_more = "1" if cached_comments.get("has_more") else "0"
+                request.state.comments_total = int(cached_comments.get("total") or 0)
+                items = [CommentResponse(**x) for x in cached_comments.get("items", [])]
+                await _apply_comment_likes(db, items, user)
+                return items
+            except Exception:
+                pass
     base_filter = [Comment.post_id == post_id, Comment.status.in_(["visible", "deleted"])]
 
     # 主楼可见性：未删除，或虽已删除但仍有可见子回复（墓碑要保留楼中楼）。
@@ -369,7 +390,7 @@ async def get_post_comments(
     )
     root_filter = [Comment.post_id == post_id, Comment.parent_id.is_(None), active_root]
 
-    # 主楼分页（精选优先 → 时间正序，offset/limit 稳定分页）
+    # 主楼分页固定按发表时间升序；热度与精选只由前端在当前分页内展示，避免楼层重排。
     total_roots = (await db.execute(
         select(func.count(Comment.id)).where(*root_filter)
     )).scalar() or 0
@@ -377,7 +398,7 @@ async def get_post_comments(
     roots_res = await db.execute(
         select(Comment).options(selectinload(Comment.author)).where(
             *root_filter
-        ).order_by(Comment.is_featured.desc(), Comment.created_at.asc())
+        ).order_by(Comment.created_at.asc(), Comment.id.asc())
         .offset((page - 1) * size).limit(size)
     )
     roots = roots_res.scalars().all()
@@ -407,16 +428,6 @@ async def get_post_comments(
         all_comments.extend(children)
         current_ids = [c.id for c in children]
 
-    liked_comment_ids = set()
-    if user and all_comments:
-        c_ids = [c.id for c in all_comments if c.status == "visible"]
-        if c_ids:
-            like_q = select(Like.target_id).where(Like.user_id == user.id, Like.target_type == "comment", Like.target_id.in_(c_ids))
-            liked_comment_ids = set((await db.execute(like_q)).scalars().all())
-
-    author_badges = await get_desktop_pet_badges(
-        db, (c.author_id for c in all_comments if c.status == "visible" and not c.is_anonymous and c.author)
-    )
 
     # 构建楼中楼树形 (支持多层回复平铺到所属主楼，确保绝不漏掉任何评论)
     comment_map = {}
@@ -424,30 +435,7 @@ async def get_post_comments(
     raw_top_level = []
 
     for c in all_comments:
-        is_del = (c.status == "deleted")
-        c_dict = CommentResponse(
-            id=c.id,
-            post_id=c.post_id,
-            parent_id=c.parent_id,
-            content="该评论已被删除" if is_del else c.content,
-            image_url="" if is_del else (c.image_url or ""),
-            image_kind="" if is_del else (c.image_kind or ""),
-            is_anonymous=False if is_del else c.is_anonymous,
-            anonymous_alias=None if is_del else c.anonymous_alias,
-            is_featured=False if is_del else c.is_featured,
-            is_accepted=False if is_del else bool(getattr(c, 'is_accepted', False)),
-            like_count=0 if is_del else c.like_count,
-            is_liked=(c.id in liked_comment_ids) if not is_del else False,
-            is_deleted=is_del,
-            created_at=ensure_utc(c.created_at),
-            author_username=None if (is_del or c.is_anonymous) else (c.author.username if c.author else "注销用户"),
-            author_nickname="已删除" if is_del else (None if c.is_anonymous else (c.author.nickname if c.author else None)),
-            author_avatar=None if (is_del or c.is_anonymous) else (c.author.avatar_url if c.author else ""),
-            author_level=None if (is_del or c.is_anonymous) else (c.author.level if c.author else 0),
-            author_desktop_pet_badge=None if (is_del or c.is_anonymous) else author_badges.get(c.author_id),
-            replies=[]
-        )
-        comment_map[c.id] = c_dict
+        comment_map[c.id] = _comment_response(c)
 
     # 递归/追溯主楼顶级评论 ID
     def get_root_parent_id(c_id):
@@ -491,7 +479,7 @@ async def get_post_comments(
     request.state.comments_has_more = "1" if has_more else "0"
     request.state.comments_total = total_roots
 
-    if page == 1:
+    if shared:
         try:
             await set_cached_json(
                 cache_key,
@@ -500,12 +488,62 @@ async def get_post_comments(
                     "total": total_roots,
                     "items": [c.model_dump(mode="json") for c in final_top_level],
                 },
-                ttl=10,
+                ttl=60,
             )
         except Exception:
             pass
 
+    await _apply_comment_likes(db, final_top_level, user)
     return final_top_level
+
+@router.get("/post/{post_id}/locate/{comment_id}", response_model=CommentLocationResponse)
+async def locate_comment(
+    post_id: UUID,
+    comment_id: UUID,
+    user: Optional[User] = Depends(get_current_user_optional),
+    db: AsyncSession = Depends(get_db),
+):
+    """返回目标评论及所属主楼，只沿父评论主键查找。"""
+    post = await db.get(Post, post_id)
+    if not post or post.status == "deleted" or (
+        post.status != "published" and not (user and (user.id == post.author_id or is_admin_role(user.role)))
+    ):
+        raise HTTPException(status_code=404, detail="帖子不存在")
+    if post.post_type == "food_topic":
+        raise HTTPException(status_code=410, detail="美食帖已下线，互动功能已关闭")
+
+    chain = select(Comment.id, Comment.parent_id).where(
+        Comment.id == comment_id, Comment.post_id == post_id, Comment.status == "visible"
+    ).cte("comment_ancestors", recursive=True)
+    chain = chain.union(
+        select(Comment.id, Comment.parent_id).join(chain, Comment.id == chain.c.parent_id)
+        .where(Comment.post_id == post_id, Comment.status.in_(("visible", "deleted")))
+    )
+    rows = (await db.scalars(
+        select(Comment).options(selectinload(Comment.author)).join(chain, Comment.id == chain.c.id)
+        .where(or_(Comment.id == comment_id, chain.c.parent_id.is_(None)))
+    )).all()
+    root = next((c for c in rows if c.parent_id is None), None)
+    target = next((c for c in rows if c.id == comment_id), None)
+    if not target:
+        status = await db.scalar(
+            select(Comment.status).where(Comment.id == comment_id, Comment.post_id == post_id)
+        )
+        if status in (None, "deleted"):
+            raise HTTPException(status_code=404, detail="该评论已被删除")
+        raise HTTPException(status_code=404, detail="该评论当前不可查看")
+    if not root:
+        raise HTTPException(status_code=404, detail="该评论当前不可查看")
+
+    item = _comment_response(root)
+    if root.id != target.id:
+        item.replies = [_comment_response(target)]
+    await _apply_comment_likes(db, [item], user)
+    has_replies = root.id != target.id or bool(await db.scalar(select(exists().where(
+        Comment.parent_id == root.id, Comment.post_id == post_id, Comment.status.in_(("visible", "deleted"))
+    ))))
+    return CommentLocationResponse(root=item, has_replies=has_replies)
+
 
 @router.get("/{comment_id}/replies", response_model=List[CommentResponse])
 async def get_comment_replies(
@@ -525,6 +563,8 @@ async def get_comment_replies(
     post = (await db.execute(select(Post).where(Post.id == root.post_id))).scalar_one_or_none()
     if not post or post.status == "deleted":
         raise HTTPException(status_code=404, detail="帖子不存在")
+    if post.post_type == "food_topic":
+        raise HTTPException(status_code=410, detail="美食帖已下线，互动功能已关闭")
     if post.status != "published":
         is_author = bool(user and user.id == post.author_id)
         is_admin = bool(user and is_admin_role(user.role))
@@ -541,7 +581,7 @@ async def get_comment_replies(
             .options(selectinload(Comment.author))
             .where(
                 Comment.post_id == root.post_id,
-                Comment.status == "visible",
+                Comment.status.in_(("visible", "deleted")),
                 Comment.parent_id.in_(current_ids),
             )
             .order_by(Comment.created_at.asc(), Comment.id.asc())
@@ -549,47 +589,12 @@ async def get_comment_replies(
         )).scalars().all()
         if not rows:
             break
-        all_children.extend(rows)
+        all_children.extend(c for c in rows if c.status == "visible")
         current_ids = [c.id for c in rows]
 
-    liked_ids = set()
-    if user and all_children:
-        like_q = select(Like.target_id).where(
-            Like.user_id == user.id,
-            Like.target_type == "comment",
-            Like.target_id.in_([c.id for c in all_children]),
-        )
-        liked_ids = set((await db.execute(like_q)).scalars().all())
-
-    author_badges = await get_desktop_pet_badges(
-        db, (c.author_id for c in all_children if not c.is_anonymous and c.author)
-    )
-
-    return [
-        CommentResponse(
-            id=c.id,
-            post_id=c.post_id,
-            parent_id=c.parent_id,
-            content=c.content,
-            image_url=c.image_url or "",
-            image_kind=c.image_kind or "",
-            is_anonymous=c.is_anonymous,
-            anonymous_alias=c.anonymous_alias,
-            is_featured=c.is_featured,
-            is_accepted=bool(getattr(c, "is_accepted", False)),
-            like_count=c.like_count,
-            is_liked=c.id in liked_ids,
-            is_deleted=False,
-            created_at=ensure_utc(c.created_at),
-            author_username=None if c.is_anonymous else (c.author.username if c.author else "注销用户"),
-            author_nickname=None if c.is_anonymous else (c.author.nickname if c.author else None),
-            author_avatar=None if c.is_anonymous else (c.author.avatar_url if c.author else ""),
-            author_level=None if c.is_anonymous else (c.author.level if c.author else 0),
-            author_desktop_pet_badge=None if c.is_anonymous else author_badges.get(c.author_id),
-            replies=[],
-        )
-        for c in all_children
-    ]
+    items = [_comment_response(c) for c in all_children]
+    await _apply_comment_likes(db, items, user)
+    return items
 
 
 @router.post("/{comment_id}/like")
@@ -608,6 +613,9 @@ async def toggle_like_comment(
     comment = (await db.execute(c_q)).scalar_one_or_none()
     if not comment or comment.status != "visible":
         raise HTTPException(status_code=404, detail="评论不存在")
+    archived_food = await db.scalar(select(Post.id).where(Post.id == comment.post_id, Post.post_type == "food_topic"))
+    if archived_food:
+        raise HTTPException(status_code=410, detail="美食帖已下线，互动功能已关闭")
 
     like_q = select(Like).where(
         Like.user_id == user.id,
@@ -710,7 +718,8 @@ async def delete_comment(
             post.accepted_comment_id = None
 
     await db.commit()
-    await invalidate_posts_cache()
+    await _invalidate_post_comments(comment.post_id)
+    await invalidate_engagement(comment.post_id, comment=True, news=bool(post and post.post_type == "news"))
     return {"success": True, "message": "评论已删除"}
 
 @router.put("/{comment_id}/featured")
@@ -733,6 +742,7 @@ async def toggle_feature_comment(
 
     comment.is_featured = not comment.is_featured
     await db.commit()
+    await _invalidate_post_comments(comment.post_id)
     return {"is_featured": comment.is_featured}
 
 @router.put("/{comment_id}/accept")
@@ -790,5 +800,6 @@ async def toggle_accept_solution(
             db.add(notif)
 
     await db.commit()
+    await _invalidate_post_comments(comment.post_id)
     return {"is_accepted": comment.is_accepted, "action": action, "comment_id": comment.id}
 

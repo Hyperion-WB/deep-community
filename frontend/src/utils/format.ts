@@ -1,3 +1,13 @@
+import { stripRichTypography } from './richMarkdown';
+
+const chatDateFormatter = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+const chatTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false,
+});
+const east8Day = (timestamp: number) => Math.floor((timestamp + 8 * 3600_000) / 86400_000);
+
 /**
  * 将 ISO 时间字符串或数据库 UTC 时间安全格式化为东八区 (UTC+8) 显示
  * 格式例如: 10-13 15:42
@@ -43,28 +53,12 @@ export function formatChatTime(isoStr: string | undefined | null): string {
     const d = new Date(cleanStr);
     if (isNaN(d.getTime())) return '';
 
-    const formatterDate = new Intl.DateTimeFormat('zh-CN', {
-      timeZone: 'Asia/Shanghai',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    });
-    const formatterTime = new Intl.DateTimeFormat('zh-CN', {
-      timeZone: 'Asia/Shanghai',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
-
-    const now = new Date();
-    const isToday = formatterDate.format(d) === formatterDate.format(now);
-    if (isToday) {
-      return formatterTime.format(d);
-    } else {
-      const parts = formatterDate.format(d).replace(/\//g, '-').split('-');
-      const datePart = parts.length === 3 ? `${parts[1]}-${parts[2]}` : formatterDate.format(d);
-      return `${datePart} ${formatterTime.format(d)}`;
-    }
+    const time = chatTimeFormatter.format(d);
+    if (east8Day(d.getTime()) === east8Day(Date.now())) return time;
+    const date = chatDateFormatter.format(d);
+    const parts = date.split('/');
+    const datePart = parts.length === 3 ? `${parts[1]}-${parts[2]}` : date;
+    return `${datePart} ${time}`;
   } catch {
     return '';
   }
@@ -129,7 +123,7 @@ export function extractTitleFromContent(
     return '';
   }
 
-  const lines = contentMd.split('\n');
+  const lines = stripRichTypography(contentMd).split('\n');
   let extractedTopic = '';
 
   for (const rawLine of lines) {

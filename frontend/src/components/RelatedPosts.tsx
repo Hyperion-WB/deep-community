@@ -61,7 +61,14 @@ export const RelatedPosts: React.FC<Props> = ({ postId, categoryName, onSelectPo
       {open && (
         <div className="px-3 pb-3 space-y-1 animate-fade-in">
           {loading ? (
-            <p className="text-2xs text-wb-text-muted px-1 py-2">加载中…</p>
+            <div className="space-y-1.5 py-1" aria-busy="true" aria-label="相似文章加载中">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className="flex items-center gap-2 px-1 py-1.5">
+                  <div className="wb-skel h-3 w-3 rounded-full" />
+                  <div className="wb-skel h-3 flex-1 rounded" />
+                </div>
+              ))}
+            </div>
           ) : items.length === 0 ? (
             <p className="text-2xs text-wb-text-muted px-1 py-2">
               {categoryName ? `「${categoryName}」下暂时没有其它文章` : '暂时没有可推荐的文章'}

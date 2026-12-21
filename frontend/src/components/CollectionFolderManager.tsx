@@ -31,6 +31,7 @@ export const CollectionFolderManager: React.FC<{ open: boolean; onClose: () => v
   useEffect(() => { if (open) void load(); }, [open, load]);
 
   const rename = async (from: string) => {
+    if (busy) return;
     const name = nameInput.trim();
     if (!name) return toast.error('名称不能为空');
     setBusy(true);
@@ -44,6 +45,7 @@ export const CollectionFolderManager: React.FC<{ open: boolean; onClose: () => v
   };
 
   const remove = async (name: string) => {
+    if (busy) return;
     setBusy(true);
     try {
       await apiClient.delete(`/users/me/collection-folders/${encodeURIComponent(name)}`);
@@ -55,7 +57,7 @@ export const CollectionFolderManager: React.FC<{ open: boolean; onClose: () => v
   };
 
   const merge = async () => {
-    if (!mergeFrom) return;
+    if (!mergeFrom || busy) return;
     setBusy(true);
     try {
       const res = await apiClient.post('/users/me/collection-folders/merge', {
@@ -84,9 +86,9 @@ export const CollectionFolderManager: React.FC<{ open: boolean; onClose: () => v
                 <span className="text-3xs text-wb-text-muted font-mono">{f.count}</span>
                 {f.name !== '默认收藏' && (
                   <>
-                    <button type="button" aria-label={`重命名 ${f.name}`} onClick={() => { setEditing(f.name); setNameInput(f.name); }} className="p-1.5 rounded-lg text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"><Pencil className="w-3 h-3" /></button>
-                    <button type="button" aria-label={`合并 ${f.name}`} onClick={() => { setMergeFrom(f.name); setMergeTo('默认收藏'); }} className="p-1.5 rounded-lg text-wb-text-muted hover:text-wb-info hover:bg-wb-info/10"><Merge className="w-3 h-3" /></button>
-                    <button type="button" aria-label={`删除 ${f.name}`} onClick={() => void remove(f.name)} className="p-1.5 rounded-lg text-wb-text-muted hover:text-wb-danger hover:bg-wb-danger/10"><Trash2 className="w-3 h-3" /></button>
+                    <button type="button" disabled={busy} aria-label={`重命名 ${f.name}`} onClick={() => { setEditing(f.name); setNameInput(f.name); }} className="wb-icon-action p-1.5 rounded-lg text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"><Pencil className="w-3 h-3" /></button>
+                    <button type="button" disabled={busy} aria-label={`合并 ${f.name}`} onClick={() => { setMergeFrom(f.name); setMergeTo('默认收藏'); }} className="wb-icon-action p-1.5 rounded-lg text-wb-text-muted hover:text-wb-info hover:bg-wb-info/10"><Merge className="w-3 h-3" /></button>
+                    <button type="button" disabled={busy} aria-label={`删除 ${f.name}`} onClick={() => void remove(f.name)} className="wb-icon-action p-1.5 rounded-lg text-wb-text-muted hover:text-wb-danger hover:bg-wb-danger/10"><Trash2 className="w-3 h-3" /></button>
                   </>
                 )}
               </div>
@@ -96,18 +98,18 @@ export const CollectionFolderManager: React.FC<{ open: boolean; onClose: () => v
                     value={nameInput}
                     onChange={e => setNameInput(e.target.value)}
                     onKeyDown={e => { if (e.key === 'Enter') void rename(f.name); }}
-                    aria-label="新名称"
+                    aria-label="新名称" disabled={busy}
                     className="min-w-0 flex-1 px-2 py-1.5 rounded-lg bg-wb-bg-subtle border border-wb-border-subtle text-2xs outline-none"
                   />
-                  <button type="button" onClick={() => void rename(f.name)} className="p-1.5 rounded-lg bg-wb-text-primary text-wb-bg-page"><Check className="w-3 h-3" /></button>
-                  <button type="button" onClick={() => setEditing(null)} className="p-1.5 rounded-lg bg-wb-bg-subtle border border-wb-border-subtle"><X className="w-3 h-3" /></button>
+                  <button aria-label="确认重命名" disabled={busy} type="button" onClick={() => void rename(f.name)} className="wb-icon-action p-1.5 rounded-lg bg-wb-text-primary text-wb-bg-page"><Check className="w-3 h-3" /></button>
+                  <button aria-label="取消重命名" disabled={busy} type="button" onClick={() => setEditing(null)} className="wb-icon-action p-1.5 rounded-lg bg-wb-bg-subtle border border-wb-border-subtle"><X className="w-3 h-3" /></button>
                 </div>
               )}
               {mergeFrom === f.name && (
                 <div className="flex items-center gap-1.5">
                   <span className="text-3xs text-wb-text-muted shrink-0">合并到</span>
                   <CustomDropdown
-                    ariaLabel="合并目标收藏夹"
+                    ariaLabel="合并目标收藏夹" disabled={busy}
                     size="xs"
                     value={mergeTo}
                     className="min-w-0 flex-1"
@@ -116,7 +118,7 @@ export const CollectionFolderManager: React.FC<{ open: boolean; onClose: () => v
                     onChange={(value) => setMergeTo(String(value))}
                   />
                   <button type="button" disabled={busy} onClick={() => void merge()} className="px-2 py-1.5 rounded-lg bg-wb-text-primary text-wb-bg-page text-2xs font-semibold">合并</button>
-                  <button type="button" onClick={() => setMergeFrom(null)} className="p-1.5 rounded-lg bg-wb-bg-subtle border border-wb-border-subtle"><X className="w-3 h-3" /></button>
+                  <button aria-label="取消合并" disabled={busy} type="button" onClick={() => setMergeFrom(null)} className="wb-icon-action p-1.5 rounded-lg bg-wb-bg-subtle border border-wb-border-subtle"><X className="w-3 h-3" /></button>
                 </div>
               )}
             </div>

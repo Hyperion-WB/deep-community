@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, ExternalLink, Heart, Link2, Loader2, Plus, Sparkles, X } from 'lucide-react';
 import { apiClient } from '../api/client';
 import { useToast } from '../components/Toast';
@@ -57,6 +57,8 @@ export const Links: React.FC<Props> = ({ user, onBack, onRequireAuth }) => {
   const isPro = portalMode === 'pro';
   const [links, setLinks] = useState<FriendLink[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
   const [applyOpen, setApplyOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
@@ -65,21 +67,20 @@ export const Links: React.FC<Props> = ({ user, onBack, onRequireAuth }) => {
   const [desc, setDesc] = useState('');
   const [contact, setContact] = useState('');
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await apiClient.get('/links');
-      setLinks(Array.isArray(res.data) ? res.data : []);
-    } catch {
-      /* 静默：列表为空时展示空状态即可 */
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
-    load();
-  }, [load]);
+    const controller = new AbortController();
+    setLoading(true);
+    setLoadFailed(false);
+    void apiClient.get('/links', { signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        if (!Array.isArray(res.data)) throw new Error('Invalid links response');
+        setLinks(res.data);
+      })
+      .catch(() => { if (!controller.signal.aborted) setLoadFailed(true); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [retry]);
 
   // 深情 / 特邀伙伴单独成区，专业版用更密的网格
   const { deepLoveLinks, regularLinks } = useMemo(() => {
@@ -126,14 +127,15 @@ export const Links: React.FC<Props> = ({ user, onBack, onRequireAuth }) => {
 
   return (
     <div className={isPro
-      ? 'max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6 animate-fade-in'
-      : 'max-w-4xl mx-auto px-4 py-6 space-y-5 animate-fade-in'}>
+      ? 'wb-layout-page max-w-7xl space-y-6 animate-fade-in'
+      : 'wb-layout-page max-w-4xl space-y-5 animate-fade-in'}>
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 min-w-0">
           <button
+            aria-label="返回"
             type="button"
             onClick={onBack}
-            className="wb-pressable inline-flex items-center justify-center p-2 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle text-wb-text-secondary hover:text-wb-text-primary"
+            className="wb-icon-action wb-pressable inline-flex items-center justify-center p-2 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle text-wb-text-secondary hover:text-wb-text-primary"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
           </button>
@@ -154,11 +156,17 @@ export const Links: React.FC<Props> = ({ user, onBack, onRequireAuth }) => {
         </button>
       </div>
 
-      {loading ? (
+      {loadFailed && (
+        <div role="alert" className="rounded-3xl border border-wb-border-subtle bg-wb-bg-surface p-6 text-center text-sm text-wb-text-muted space-y-2">
+          <p>友情链接加载失败，请重试。</p>
+          <button type="button" className="text-wb-brand underline" onClick={() => setRetry((n) => n + 1)}>重试</button>
+        </div>
+      )}
+      {loading && links.length === 0 ? (
         <div className="py-16 flex items-center justify-center gap-2 text-xs text-wb-text-muted">
           <Loader2 className="w-4 h-4 animate-spin" /> 加载中…
         </div>
-      ) : links.length === 0 ? (
+      ) : loadFailed && links.length === 0 ? null : links.length === 0 ? (
         <div className="p-12 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle text-center space-y-2">
           <Link2 className="w-8 h-8 text-wb-text-muted mx-auto stroke-1" />
           <p className="text-xs text-wb-text-muted">还没有友情链接，欢迎第一个申请</p>
@@ -248,9 +256,10 @@ export const Links: React.FC<Props> = ({ user, onBack, onRequireAuth }) => {
             <div className="flex items-center justify-between px-5 pt-4 pb-3 border-b border-wb-border-subtle">
               <h3 className="text-sm font-bold text-wb-text-primary">申请友情链接</h3>
               <button
+                aria-label="关闭友链申请"
                 type="button"
                 onClick={() => setApplyOpen(false)}
-                className="p-1.5 rounded-full text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
+                className="wb-icon-action p-1.5 rounded-full text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -290,7 +299,7 @@ export const Links: React.FC<Props> = ({ user, onBack, onRequireAuth }) => {
               </p>
             </div>
 
-            <div className="px-5 py-4 border-t border-wb-border-subtle flex justify-end gap-2">
+            <div className="wb-action-row wb-action-row--capsule px-5 py-4 border-t border-wb-border-subtle justify-end">
               <button
                 type="button"
                 onClick={() => setApplyOpen(false)}

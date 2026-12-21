@@ -1,3 +1,4 @@
+import { cheer } from './desktop-pet/events';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Plus, RefreshCw, Settings2, Sparkles, Trash2, X } from 'lucide-react';
@@ -243,6 +244,7 @@ export const LunchWheel: React.FC<Props> = ({ groupId, groupName, onClose, onTes
       window.setTimeout(() => {
         setSpinning(false);
         setResult(data);
+        cheer('今天就吃'+data.dish+'，开饭啦！','EAT_HAPPY');
         setBusy(false);
         if (groupId) void load();
       }, 4750);
@@ -387,7 +389,7 @@ export const LunchWheel: React.FC<Props> = ({ groupId, groupName, onClose, onTes
             <h3 className="text-sm font-black text-wb-text-primary truncate">今天吃什么</h3>
             <p className="text-[10px] text-wb-text-muted truncate">{groupName || '午饭选择困难症急救站'}</p>
           </div>
-          <button type="button" onClick={onClose} className="p-1.5 rounded-full text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle">
+          <button aria-label="关闭午餐转盘" type="button" onClick={onClose} className="wb-icon-action p-1.5 rounded-full text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle">
             <X className="w-4 h-4" />
           </button>
         </div>

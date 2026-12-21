@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ImageOff } from 'lucide-react';
 import { getCompatibleImageSource } from '../utils/cdn';
 
@@ -22,7 +22,7 @@ interface Props extends Omit<React.ImgHTMLAttributes<HTMLImageElement>, 'src'> {
 }
 
 export const SafeImage: React.FC<Props> = ({
-  src, fallbackSrc, compatiblePreview, fallback, className = '', wrapperClassName = '', alt = '', srcSet, ...rest
+  src, fallbackSrc, compatiblePreview, fallback, className = '', wrapperClassName = '', alt = '', srcSet, onLoad, ...rest
 }) => {
   const original = compatiblePreview ? getCompatibleImageSource(src) : undefined;
   const alternate = compatiblePreview ? getCompatibleImageSource(fallbackSrc) : undefined;
@@ -32,6 +32,13 @@ export const SafeImage: React.FC<Props> = ({
   if (srcSet && primary && (!backup || backup === primary)) sources.splice(1, 0, primary);
   const sourcesKey = JSON.stringify([sources, srcSet]);
   const [failure, setFailure] = useState({ sourcesKey, attempt: 0 });
+  const [loaded, setLoaded] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  useEffect(() => { setLoaded(false); }, [sourcesKey, failure.attempt]);
+  useEffect(() => {
+    const img = imgRef.current;
+    if (img?.complete && img.naturalWidth > 0) setLoaded(true);
+  }, [sourcesKey, failure.attempt]);
   if (failure.sourcesKey !== sourcesKey) setFailure({ sourcesKey, attempt: 0 });
   const attempt = failure.attempt;
   const current = sources[attempt];
@@ -46,20 +53,21 @@ export const SafeImage: React.FC<Props> = ({
     );
   }
 
-  // 动图不要 lazy：滚动时浏览器可能把离屏的 GIF 解码结果回收，
-  // 回到视口重新解码会让动画从第一帧重播，看上去就是「闪烁」。
-  const isGif = /\.gif(\?|#|$)/i.test(current || '');
-
+  // 长列表/聊天里动图默认也懒加载：离屏时不下载、不持续解码，显著降低内存占用；
+  // 回到视口时动画会从第一帧重播，属于可接受的代价。
   return (
     <img
       {...rest}
+      ref={imgRef}
       key={`${sourcesKey}-${attempt}`}
       srcSet={attempt === 0 ? srcSet : undefined}
       src={current}
       alt={alt}
-      className={className}
-      loading={rest.loading ?? (isGif ? 'eager' : 'lazy')}
-      decoding={rest.decoding ?? (isGif ? 'sync' : 'async')}
+      className={`${className} wb-img-fade`}
+      data-loaded={loaded}
+      loading={rest.loading ?? 'lazy'}
+      decoding={rest.decoding ?? 'async'}
+      onLoad={(event) => { setLoaded(true); onLoad?.(event); }}
       onError={() => setFailure({ sourcesKey, attempt: attempt + 1 })}
     />
   );

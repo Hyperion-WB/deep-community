@@ -1,7 +1,7 @@
 """404 游戏平台：注册中心 / 赛季积分 / 反作弊 / 对战。"""
 import uuid as _uuid
 
-from sqlalchemy import Text, BigInteger, text, Boolean, Column, Date, DateTime, Float, ForeignKey, Integer,     JSON, Numeric, String, UniqueConstraint
+from sqlalchemy import Index, Text, BigInteger, text, Boolean, Column, Date, DateTime, Float, ForeignKey, Integer,     JSON, Numeric, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.core.database import Base
@@ -94,8 +94,26 @@ class SeasonRegistry(Base):
     status = Column(String(16), nullable=False, default="active")
 
 
+class BattleSpectatorSession(Base):
+    __tablename__ = "battle_spectator_sessions"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    match_id = Column(UUID(as_uuid=True), ForeignKey("battle_matches.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    game_code = Column(String(16), nullable=False)
+    joined_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+    last_seen_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+    left_at = Column(DateTime(timezone=True), nullable=True)
+    spoke = Column(Boolean, nullable=False, default=False)
+    __table_args__ = (
+        UniqueConstraint("match_id", "user_id", name="uq_battle_spectator_match_user"),
+        Index("ix_battle_spectator_match_active", "match_id", "left_at"),
+        Index("ix_battle_spectator_user_last_seen", "user_id", "last_seen_at"),
+    )
+
+
 class BattleMatch(Base):
-    """回合制棋类对局：board_state 是服务端权威快照，客户端只提交走子意图。"""
+    """回合制棋类对战：board_state 是服务端权威快照，客户端只提交走子意图。"""
     __tablename__ = "battle_matches"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid.uuid4)

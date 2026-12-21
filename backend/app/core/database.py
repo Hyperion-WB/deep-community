@@ -56,6 +56,9 @@ class InMemoryMockRedis:
             return None
         return self._store.get(key)
 
+    async def mget(self, keys):
+        return [await self.get(key) for key in keys]
+
     async def set(self, key: str, value, ex: Optional[int] = None, nx: bool = False):
         # nx=True 时实现 SET NX，用于跨 worker 的轻量分布式锁
         if nx and await self.get(key) is not None:

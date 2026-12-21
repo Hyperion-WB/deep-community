@@ -10,7 +10,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -276,11 +276,23 @@ async def bulk_delete_sensitive_words(
 class _BulkActionPayload(BaseModel):
     ids: list[int] = []
     action: str
-    all: bool = False  # 对全量生效（7000+ 条时避免前端回传巨大 id 列表）
+    all: bool = False
+    expected_total: int | None = Field(default=None, gt=0)
 
 
 class _ClearAllPayload(BaseModel):
     confirm: str = ""
+    expected_total: int | None = Field(default=None, gt=0)
+
+
+async def _confirm_full_dictionary(db: AsyncSession, expected_total: int | None) -> None:
+    if expected_total is None:
+        raise HTTPException(status_code=400, detail="请刷新页面并确认全站词库条数")
+    # Serialize the count and mutation with concurrent imports, edits, or deletes.
+    await db.execute(text("LOCK TABLE sensitive_words IN SHARE ROW EXCLUSIVE MODE"))
+    actual = await db.scalar(select(func.count()).select_from(SensitiveWord))
+    if actual != expected_total:
+        raise HTTPException(status_code=409, detail="全站词库条数已变化，请刷新后再确认")
 
 
 @router.post("/sensitive-words/bulk-action")
@@ -293,6 +305,7 @@ async def bulk_update_action(
     if payload.action not in ("block", "replace", "warn"):
         raise HTTPException(status_code=400, detail="处理方式只能是 block / replace / warn")
     if payload.all:
+        await _confirm_full_dictionary(db, payload.expected_total)
         result = await db.execute(update(SensitiveWord).values(action=payload.action))
     else:
         ids = payload.ids[:1000]
@@ -315,6 +328,7 @@ async def clear_all_sensitive_words(
     """清空词库：必须输入确认词，防止误触毁掉 7000+ 条配置。"""
     if (payload.confirm or "").strip() != "清空敏感词库":
         raise HTTPException(status_code=400, detail="请输入「清空敏感词库」以确认")
+    await _confirm_full_dictionary(db, payload.expected_total)
     result = await db.execute(delete(SensitiveWord))
     await db.commit()
     await _reload_sensitive_now()

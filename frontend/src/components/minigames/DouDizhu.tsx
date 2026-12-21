@@ -1,3 +1,4 @@
+import { cheer } from '../desktop-pet/events';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { CSSProperties, FormEvent } from 'react';
 import { ArrowRight, Bell, Bot, Check, Coins, Copy, DoorOpen, Lightbulb, Search, Smile, UserPlus, Users } from 'lucide-react';
@@ -581,6 +582,10 @@ function RoomGame({ userId, onPointsChange }: { userId?: string; onPointsChange?
       roomStorage(storageKey, next.code);
       setSavedRoom(next.code);
       setCopied(false);
+    }
+    if (next.phase === 'finished' && next.winner && currentRoom.current?.phase !== 'finished' && currentRoom.current?.code === next.code) {
+      const won = next.winner === (next.landlord === next.me ? 'landlord' : 'farmers');
+      cheer(won ? '这局赢得漂亮！' : '哎呀，下一局再来。',won ? 'JUMP_CHEER' : 'COVER','cards',won?'win':'loss','cards:'+next.code+':'+next.revision);
     }
     currentRoom.current = next;
     setRoom(next);

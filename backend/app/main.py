@@ -10,7 +10,7 @@ from app.core.database import engine, Base, init_redis, close_redis, get_redis
 from app.core.migrations import ensure_schema, run_migrations
 from app.tasks.scheduler import start_scheduler, stop_scheduler
 
-from app.routers import ai_admin, site_contents, group_activities, qa, battles, media, minigames, stats, auth, users, posts, comments, polls, chat, admin, feedback, reactions, rules, ops, achievements, search, sensitive_words_admin, friend_links, stickers, meta, food, doudizhu, doudizhu_points, draw_guess, habits, desktop_pet
+from app.routers import books, bootstrap, help_center, undercover, ai_admin, site_contents, group_activities, qa, battles, media, minigames, stats, auth, users, posts, comments, polls, chat, admin, feedback, reactions, rules, ops, achievements, search, sensitive_words_admin, friend_links, stickers, meta, food, doudizhu, doudizhu_points, draw_guess, habits, desktop_pet
 
 import app.models # 确保所有 ORM 模型类被加载注册
 import secrets
@@ -145,6 +145,19 @@ async def lifespan(app: FastAPI):
                         comment_count=0
                     )
                     session.add(welcome_post)
+
+                # Fresh installations run schema migrations before the admin is seeded.
+                # Recover the single archived meal board here, with the real owner.
+                if admin_user and not await session.scalar(select(Post.id).where(Post.post_type == "food_topic").limit(1)):
+                    general = next((c for c in categories if c.slug == "general"), None)
+                    session.add(Post(
+                        author_id=admin_user.id, category_id=general.id if general else None,
+                        title="今天吃什么｜美食分享帖",
+                        content_md="这里是全站的美食分享帖：晒出你今天吃的饭。",
+                        content_html="<p>这里是全站的美食分享帖：晒出你今天吃的饭。</p>",
+                        content_type="markdown", post_type="food_topic", status="published",
+                        comment_policy="open", is_pinned=True,
+                    ))
 
                 # 自动注入默认社区规则与经验限制配置
                 from app.models.system import SystemSetting, CommunityRule
@@ -292,6 +305,10 @@ app.mount("/uploads", StaticFiles(directory=settings.UPLOAD_DIR), name="uploads"
 
 # 挂载业务路由
 app.include_router(auth.router, prefix=settings.API_V1_STR)
+app.include_router(books.router, prefix=settings.API_V1_STR)
+app.include_router(bootstrap.router, prefix=settings.API_V1_STR)
+app.include_router(help_center.router, prefix=settings.API_V1_STR)
+app.include_router(undercover.router, prefix=settings.API_V1_STR)
 app.include_router(users.router, prefix=settings.API_V1_STR)
 app.include_router(posts.router, prefix=settings.API_V1_STR)
 app.include_router(comments.router, prefix=settings.API_V1_STR)

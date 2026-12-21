@@ -1,3 +1,4 @@
+import { ActionMenu } from '../components/ActionMenu';
 const REPORT_PAGE_SIZE = 20;
 import React, { useState, useEffect, useRef } from 'react';
 import {
@@ -48,41 +49,23 @@ interface Props {
 
 /**
  * 用户管理页的「重置」下拉框。
- * 超级管理员：重置密码 / 重置头像 / 重置昵称；管理员：重置头像 / 重置昵称。
- * 放在行内用绝对定位展开，点击外部或 Esc 收起。
+ * 管理员仅可重置头像或昵称；密码由账号本人通过邮箱找回。
+ * 浮层挂到正文，避免行尾或小屏裁切；键盘可选、Esc 返回。
  */
 const UserResetMenu: React.FC<{
   username: string;
-  isSuperAdmin: boolean;
-  onResetPassword: () => void;
   onResetAvatar: () => void;
   onResetNickname: () => void;
-}> = ({ username, isSuperAdmin, onResetPassword, onResetAvatar, onResetNickname }) => {
+}> = ({ username, onResetAvatar, onResetNickname }) => {
   const [open, setOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (!wrapRef.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [open]);
+  const trigger = useRef<HTMLButtonElement>(null);
 
   const itemClass =
-    'w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-2xs font-semibold text-wb-text-secondary hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors text-left whitespace-nowrap';
+    'w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-2xs font-semibold text-wb-text-secondary hover:text-wb-text-primary hover:bg-[color-mix(in_srgb,var(--wb-bg-surface),var(--wb-brand)_9%)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-wb-brand transition-colors text-left whitespace-nowrap';
 
   return (
-    <div className="relative" ref={wrapRef}>
-      <button
+    <div className="relative">
+      <button ref={trigger}
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="menu"
@@ -90,8 +73,8 @@ const UserResetMenu: React.FC<{
         title={`重置 @${username} 的资料`}
         className={`wb-pressable h-7 px-2.5 text-2xs font-semibold rounded-capsule border flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
           open
-            ? 'bg-wb-text-primary text-wb-bg-page border-wb-text-primary'
-            : 'bg-wb-info/10 hover:bg-wb-info/20 text-wb-info border-wb-info/30'
+            ? 'bg-wb-brand/15 text-wb-text-primary border-wb-brand/45'
+            : 'bg-wb-bg-subtle hover:border-wb-brand text-wb-text-primary border-wb-border-subtle'
         }`}
       >
         <RefreshCw className="w-3 h-3 shrink-0" />
@@ -100,24 +83,7 @@ const UserResetMenu: React.FC<{
       </button>
 
       {open && (
-        <div
-          role="menu"
-          className="absolute right-0 top-full mt-1.5 z-[70] w-40 p-1 rounded-xl bg-wb-bg-surface border border-wb-border-strong shadow-2xl space-y-0.5"
-        >
-          {isSuperAdmin && (
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setOpen(false);
-                onResetPassword();
-              }}
-              className={itemClass}
-            >
-              <KeyRound className="w-3.5 h-3.5 text-wb-info shrink-0" />
-              重置密码
-            </button>
-          )}
+        <ActionMenu trigger={trigger} setOpen={setOpen} width={176} align="right" label="重置用户资料">
           <button
             type="button"
             role="menuitem"
@@ -143,15 +109,15 @@ const UserResetMenu: React.FC<{
             重置昵称
           </button>
           <p className="px-2.5 pt-1 pb-0.5 text-[10px] leading-tight text-wb-text-muted">
-            重置后对方可额外修改 1 次昵称
+            重置后对方可额外修改 1 次昵称。密码请由账号本人找回。
           </p>
-        </div>
+        </ActionMenu>
       )}
     </div>
   );
 };
 
-// 治理中枢的页签/筛选/页码写入 URL：刷新或从别处返回时不再回到默认视图
+// 治理中枢页签和非敏感筛选写入 URL；搜索词不写入 URL。
 const ADMIN_TABS = ['users', 'rules', 'reports', 'audit', 'system', 'ops', 'medals', 'sensitive', 'review', 'links', 'ai'];
 const ADMIN_QUERY_KEYS = [
   'adminTab',
@@ -175,6 +141,17 @@ const readAdminPage = (key: string): number => {
   const n = parseInt(readAdminQuery(key), 10);
   return Number.isFinite(n) && n > 0 ? n : 1;
 };
+
+const POLICY_KEYS = ['daily_post_limit', 'daily_exp_limit', 'post_exp_reward', 'checkin_times_per_day'] as const;
+
+function AdminLoadError({ label, onRetry }: { label: string; onRetry: () => void }) {
+  return (
+    <div role="alert" className="flex flex-wrap items-center gap-2 rounded-2xl border border-wb-warn/30 bg-wb-warn/10 p-3 text-xs text-wb-text-primary">
+      <span>{label}加载失败，不代表没有数据。</span>
+      <button type="button" onClick={onRetry} className="wb-pressable rounded-capsule border border-wb-border-subtle bg-wb-bg-surface px-3 py-1.5 font-semibold">重试</button>
+    </div>
+  );
+}
 
 export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
   const confirm = useConfirm();
@@ -223,7 +200,9 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
   const [userPage, setUserPage] = useState<number>(() => readAdminPage('adminPage'));
   const [hasMoreUsers, setHasMoreUsers] = useState<boolean>(false);
   const USER_PAGE_SIZE = 50;
-  const [loadingUsers, setLoadingUsers] = useState(false);
+  const [loadingUsers, setLoadingUsers] = useState(true);
+  const [usersFailed, setUsersFailed] = useState(false);
+  const usersRequest = useRef<AbortController | null>(null);
 
   // 待审举报
   const [reports, setReports] = useState<any[]>([]);
@@ -233,7 +212,10 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
   });
   const [reportPage, setReportPage] = useState(() => readAdminPage('reportPage'));
   const [reportHasMore, setReportHasMore] = useState(false);
-  const [loadingReports, setLoadingReports] = useState(false);
+  const [loadingReports, setLoadingReports] = useState(true);
+  const [reportsFailed, setReportsFailed] = useState(false);
+  const reportsRequest = useRef<AbortController | null>(null);
+  const pendingRequest = useRef<AbortController | null>(null);
   // 处置备注按行独立，避免把 A 的备注填到 B 身上
   const [reportNotes, setReportNotes] = useState<Record<number, string>>({});
   const [resolvingReportId, setResolvingReportId] = useState<number | null>(null);
@@ -247,6 +229,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
   const [announcementLevel, setAnnouncementLevel] = useState<'info' | 'update' | 'warning'>('update');
   const [announcementIsActive, setAnnouncementIsActive] = useState(true);
   const [announcementsList, setAnnouncementsList] = useState<any[]>([]);
+  const [announcementLoad, setAnnouncementLoad] = useState<'loading' | 'failed' | 'ready'>('loading');
 
   // 对象存储 (Cloudflare R2 / S3) 状态与连通性测试
   interface StorageStatus {
@@ -261,6 +244,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
     has_secret_key: boolean;
   }
   const [storageStatus, setStorageStatus] = useState<StorageStatus | null>(null);
+  const [storageLoad, setStorageLoad] = useState<'loading' | 'failed' | 'ready'>('loading');
   const [testingStorage, setTestingStorage] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string; latency_ms?: number } | null>(null);
 
@@ -271,6 +255,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
     post_exp_reward: '15',
   });
   const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsLoad, setSettingsLoad] = useState<'loading' | 'failed' | 'ready'>('loading');
 
   // 匿名穿透审计输入
   const [auditCommentId, setAuditCommentId] = useState('');
@@ -363,14 +348,28 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
     }
   };
 
-  // 恢复处于注销缓冲期的账号（仅超管）：还原状态与全部内容可见性
+  const restoreLock = useRef(false);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
   const handleRestoreUser = async (target: UserAdminItem) => {
+    if (restoreLock.current) return;
+    restoreLock.current = true;
+    setRestoringId(target.id);
     try {
-      const res = await apiClient.post(`/admin/users/${target.id}/restore`);
-      showToast(res.data?.message || `已恢复用户 @${target.username}`);
-      fetchUsers();
+      const path = `/admin/users/${target.id}/restore`;
+      const { data } = await apiClient.get<{published: number; scheduled: number; draft: number}>(path + '-preview');
+      if (!await confirm({
+        title: `恢复 @${target.username}？`,
+        description: `将重新公开 ${data.published} 篇，保留定时 ${data.scheduled} 篇。已过期或原状态不明的 ${data.draft} 篇会存为草稿，需作者重新安排。以确认时的复核结果为准。`,
+        confirmText: '确认恢复',
+      })) return;
+      const res = await apiClient.post(path);
+      showToast(res.data.message);
+      void fetchUsers();
     } catch (err: any) {
-      showToast(err.response?.data?.detail || '恢复失败，请重试');
+      showToast(err.response?.data?.detail || '无法恢复，请刷新列表后重试');
+    } finally {
+      restoreLock.current = false;
+      setRestoringId(null);
     }
   };
 
@@ -384,65 +383,89 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
   // 获取用户列表
   const fetchUsers = async () => {
     if (!isAdmin) return;
+    usersRequest.current?.abort();
+    const task = new AbortController();
+    usersRequest.current = task;
+    setUsersFailed(false);
     setLoadingUsers(true);
     try {
       const params = new URLSearchParams();
       if (userSearchTerm) params.append('search', userSearchTerm);
       if (roleFilter !== 'all') params.append('role', roleFilter);
       if (statusFilter !== 'all') params.append('status', statusFilter);
-      params.append('limit', String(USER_PAGE_SIZE));
+      params.append('limit', String(USER_PAGE_SIZE + 1));
       params.append('offset', String((userPage - 1) * USER_PAGE_SIZE));
-      const res = await apiClient.get(`/admin/users?${params.toString()}`);
-      if (Array.isArray(res.data)) {
-        setUserList(res.data);
-        setHasMoreUsers(res.data.length >= USER_PAGE_SIZE);
-      }
+      const res = await apiClient.get(`/admin/users?${params.toString()}`, { signal: task.signal });
+      if (task.signal.aborted) return;
+      if (!Array.isArray(res.data)) throw new Error('invalid member list');
+      setUserList(res.data.slice(0, USER_PAGE_SIZE));
+      setHasMoreUsers(res.data.length > USER_PAGE_SIZE);
     } catch {
-      // 容错保持
+      if (!task.signal.aborted) setUsersFailed(true);
     } finally {
-      setLoadingUsers(false);
+      if (!task.signal.aborted) setLoadingUsers(false);
     }
   };
 
-  // 获取举报列表（按状态筛选 + 分页）
+  const fetchPendingCount = async () => {
+    pendingRequest.current?.abort();
+    const task = new AbortController();
+    pendingRequest.current = task;
+    try {
+      const { data } = await apiClient.get('/admin/reports/pending-count', { signal: task.signal });
+      if (!task.signal.aborted && Number.isFinite(data?.count)) setPendingReportCount(data.count);
+    } catch { /* Keep the last known count; it is not the loaded list. */ }
+  };
+
+  // 仅举报页读取明细。旧页签或旧筛选的响应不能覆盖较新的视图。
   const fetchReports = async (status = reportStatus, page = reportPage) => {
     if (!isAdmin) return;
+    reportsRequest.current?.abort();
+    const task = new AbortController();
+    reportsRequest.current = task;
+    setReportsFailed(false);
     setLoadingReports(true);
     try {
       const res = await apiClient.get('/admin/reports', {
-        params: { status, limit: REPORT_PAGE_SIZE, offset: (page - 1) * REPORT_PAGE_SIZE },
+        params: { status, limit: REPORT_PAGE_SIZE + 1, offset: (page - 1) * REPORT_PAGE_SIZE },
+        signal: task.signal,
       });
-      const list = Array.isArray(res.data) ? res.data : [];
+      if (task.signal.aborted) return;
+      if (!Array.isArray(res.data)) throw new Error('invalid report list');
+      const list = res.data.slice(0, REPORT_PAGE_SIZE);
+      if (!list.length && page > 1) { setReportPage(page - 1); return; }
       setReports(list);
-      setReportHasMore(list.length >= REPORT_PAGE_SIZE);
-      apiClient.get('/admin/reports/pending-count')
-        .then((r) => setPendingReportCount(Number(r.data?.count || 0)))
-        .catch(() => undefined);
+      setReportHasMore(res.data.length > REPORT_PAGE_SIZE);
     } catch {
-      /* 容错 */
+      if (!task.signal.aborted) setReportsFailed(true);
     } finally {
-      setLoadingReports(false);
+      if (!task.signal.aborted) setLoadingReports(false);
     }
   };
 
-  // 获取公告列表
   const fetchAnnouncementsList = async () => {
     if (!isAdmin) return;
+    setAnnouncementLoad('loading');
     try {
       const res = await apiClient.get('/admin/announcements');
-      if (Array.isArray(res.data)) {
-        setAnnouncementsList(res.data);
-      }
-    } catch {}
+      if (!Array.isArray(res.data)) throw new Error('invalid announcements');
+      setAnnouncementsList(res.data);
+      setAnnouncementLoad('ready');
+    } catch { setAnnouncementLoad('failed'); }
   };
 
-  // 获取对象存储状态
   const fetchStorageStatus = async () => {
-    if (!isAdmin) return;
+    if (!isSuperAdmin) return;
+    setStorageLoad('loading');
     try {
       const res = await apiClient.get('/admin/storage/status');
+      if (typeof res.data?.is_s3 !== 'boolean') throw new Error('invalid storage status');
       setStorageStatus(res.data);
-    } catch {}
+      setStorageLoad('ready');
+    } catch {
+      setStorageStatus(null);
+      setStorageLoad('failed');
+    }
   };
 
   const handleTestStorage = async () => {
@@ -467,19 +490,21 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
     }
   };
 
-  // 获取社区规则与经验配置
+  // 仅保留本表单可管理的四个字段，其余系统配置不进表单。
   const fetchSettings = async () => {
     if (!isAdmin) return;
+    setSettingsLoad('loading');
     try {
       const res = await apiClient.get('/admin/settings');
-      if (Array.isArray(res.data)) {
-        const dict: Record<string, string> = {};
-        res.data.forEach((item: any) => {
-          dict[item.key] = item.value;
-        });
-        setSettingsList((prev) => ({ ...prev, ...dict }));
+      if (!Array.isArray(res.data)) throw new Error('invalid settings');
+      const dict: Record<string, string> = {};
+      for (const key of POLICY_KEYS) {
+        const row = res.data.find(item => item.key === key && typeof item.value === 'string');
+        if (row) dict[key] = row.value;
       }
-    } catch {}
+      setSettingsList((prev) => ({ ...prev, ...dict }));
+      setSettingsLoad('ready');
+    } catch { setSettingsLoad('failed'); }
   };
 
   // 输入防抖：停止输入 350ms 后才提交搜索词并回到第一页（首帧跳过，避免覆盖 URL 恢复的页码）
@@ -508,7 +533,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
       put('adminTab', activeTab, 'users');
       put('adminRole', roleFilter, 'all');
       put('adminStatus', statusFilter, 'all');
-      put('adminSearch', userSearchTerm, '');
+      url.searchParams.delete('adminSearch');
       put('adminPage', userPage, 1);
       put('reportStatus', reportStatus, 'pending');
       put('reportPage', reportPage, 1);
@@ -536,21 +561,28 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
     }
   }, [isSuperAdmin, activeTab]);
 
-  // 成员列表：只在成员页拉取，且随筛选/分页/搜索词变化
   useEffect(() => {
-    if (isAdmin && activeTab === 'users') fetchUsers();
+    if (isAdmin && activeTab === 'users') void fetchUsers();
+    return () => usersRequest.current?.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin, activeTab, roleFilter, statusFilter, userPage, userSearchTerm]);
 
-  // 举报/公告/配置：只在进入相关页签时拉一次，避免每次输入搜索词都全量重拉
   useEffect(() => {
-    if (isAdmin && activeTab !== 'ops' && activeTab !== 'medals') {
-      fetchReports();
-      fetchAnnouncementsList();
-      fetchSettings();
-    }
-    // 运维面板自带数据加载；存储状态接口仅超管可读，普通管理员不必发这次必然 403 的请求
-    if (isAdmin && isSuperAdmin) fetchStorageStatus();
+    if (isAdmin && activeTab === 'reports') void fetchReports();
+    return () => reportsRequest.current?.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdmin, activeTab, reportStatus, reportPage]);
+
+  useEffect(() => {
+    if (isAdmin) void fetchPendingCount();
+    return () => pendingRequest.current?.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (activeTab === 'system') void fetchAnnouncementsList();
+    if (activeTab === 'rules') void fetchSettings();
+    if (activeTab === 'ops' && isSuperAdmin) void fetchStorageStatus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin, isSuperAdmin, activeTab]);
 
@@ -582,9 +614,11 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
       showToast('只有最高管理员拥有修改全站规则与经验限制的权限');
       return;
     }
+    if (settingsLoad !== 'ready') return;
     setSavingSettings(true);
     try {
-      await apiClient.put('/admin/settings', settingsList);
+      const values = Object.fromEntries(POLICY_KEYS.filter(key => key in settingsList).map(key => [key, settingsList[key]]));
+      await apiClient.put('/admin/settings', values);
       showToast('全站规则与经验限制配置已成功更新并实时生效！');
     } catch (err: any) {
       showToast(err.response?.data?.detail || '配置保存失败');
@@ -649,7 +683,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
   const handleResolveReport = async (reportId: number, action: 'block_target' | 'reject') => {
     if (resolvingReportId !== null) return;
     if (action === 'block_target') {
-      const ok = window.confirm('确认对该举报执行「下架处罚」吗？\n将下架被举报内容并扣除作者 50 经验，该操作不可撤销。');
+      const ok = await confirm({ title: '下架处罚', description: '将下架被举报内容并扣除作者 50 经验，该操作不可撤销。', confirmText: '确认下架', danger: true });
       if (!ok) return;
     }
     setResolvingReportId(reportId);
@@ -664,7 +698,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
         showToast('举报处置完毕，已回执举报人与被处置者');
       }
       // 重新拉列表与角标，避免本地移除导致筛选/分页状态错乱
-      await fetchReports(reportStatus, reportPage);
+      await Promise.all([fetchReports(reportStatus, reportPage), fetchPendingCount()]);
     } catch (err: any) {
       showToast(err.response?.data?.detail || '处理失败');
     } finally {
@@ -719,25 +753,6 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
       showToast('公告状态已切换');
     } catch {
       showToast('操作失败');
-    }
-  };
-
-  // 仅超级管理员：重置某用户口令为初始口令，并强制其下次登录修改
-  const handleResetPassword = async (m: any) => {
-    const ok = await confirm({
-      title: '重置用户口令',
-      description: `将为 @${m.username} 生成一个随机临时口令，其当前登录会话会立即失效；下次登录会弹出强制修改密码窗口，必须改密后才能继续操作。\n重置完成后请把临时口令转告对方。`,
-      confirmText: '确认重置',
-      cancelText: '取消',
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      await apiClient.post(`/admin/users/${m.id}/reset-password`);
-      showToast(`已重置 @${m.username} 的口令`);
-      void fetchUsers();
-    } catch (e: any) {
-      showToast(e?.response?.data?.detail || '重置失败');
     }
   };
 
@@ -843,6 +858,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
     { key: 'rules', label: '社区规则' },
     { key: 'reports', label: '举报处置' },
     { key: 'audit', label: '审计' },
+
     { key: 'system', label: '公告管理' },
     ...(user?.role === 'super_admin' ? [{ key: 'ops', label: '运维管理' }] : []),
     ...(user?.role === 'super_admin' ? [{ key: 'medals', label: '成就勋章' }] : []),
@@ -853,27 +869,23 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
   ];
 
   return (
-    <div className="max-w-4xl mx-auto px-4 py-6 space-y-6">
-      {/* 头部权限标识栏 */}
-      <div className="p-6 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-card space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <Terminal className="w-5 h-5 text-wb-text-primary" />
-              <h2 className="text-lg font-bold text-wb-text-primary font-mono tracking-tight">
-                COMMUNITY GOVERNANCE HUB
-              </h2>
-            </div>
-            <p className="text-xs text-wb-text-muted">
-              极客社区多级自治中枢 · 当前操作员：
-              <span className="font-semibold text-wb-text-primary mx-1">{user?.username}</span>
+    <div className="wb-layout-page max-w-6xl space-y-4">
+      <header className="rounded-2xl border border-wb-border-subtle bg-wb-bg-surface shadow-card">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 py-3 sm:px-4">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+            <h1 className="flex items-center gap-2 text-base font-bold text-wb-text-primary">
+              <Terminal className="h-4 w-4 shrink-0 text-wb-brand" aria-hidden="true" />
+              社区治理中枢
+            </h1>
+            <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-wb-text-muted">
+              <span className="min-w-0 [overflow-wrap:anywhere]">当前操作员：<strong className="font-semibold text-wb-text-primary">{user?.username}</strong></span>
               <LevelBadge level={user?.level || 0} role={user?.role} size="sm" />
-            </p>
+            </div>
           </div>
 
-          <div className="text-right">
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle font-mono text-2xs text-wb-text-secondary">
-              <span className="w-1.5 h-1.5 rounded-full bg-wb-success animate-pulse" />
+          <div>
+            <span className="inline-flex items-center gap-1.5 rounded-capsule border border-wb-border-subtle bg-wb-bg-subtle px-2.5 py-1 text-2xs font-medium text-wb-text-secondary">
+              <span className="h-1.5 w-1.5 rounded-full bg-wb-success" aria-hidden="true" />
               {user?.role === 'super_admin'
                 ? '最高总控 (Super Admin)'
                 : user?.role === 'admin'
@@ -885,11 +897,10 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
           </div>
         </div>
 
-        {/* 顶部多标签页切换：窄屏用下拉，避免 8 个标签横向滚动找不到入口 */}
-        <div className="pt-2 border-t border-wb-border-subtle">
-          <div className="sm:hidden">
-            {/* 窄屏模块切换：使用全站统一的 CustomDropdown，替换原生 select 以保持视觉一致 */}
+        <nav aria-label="管理模块" className="border-t border-wb-border-subtle px-3 py-2 sm:px-4">
+          <div className="lg:hidden">
             <CustomDropdown
+              ariaLabel="管理模块"
               value={activeTab}
               onChange={(value) => setActiveTab(String(value))}
               placeholder="选择管理模块"
@@ -898,8 +909,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
           </div>
           <div
             ref={tabScrollRef}
-            className="hidden sm:flex justify-start overflow-x-auto overflow-y-hidden no-scrollbar -mx-2 px-2 pr-4 cursor-grab active:cursor-grabbing select-none"
-            style={{ overflowY: 'hidden', scrollbarWidth: 'none' }}
+            className="wb-scroll-table hidden min-w-0 justify-start py-0.5 lg:flex"
             onPointerDown={(e) => {
               const el = tabScrollRef.current;
               if (!el) return;
@@ -943,15 +953,15 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
               onChange={(k) => setActiveTab(k)}
             />
           </div>
-        </div>
-      </div>
+        </nav>
+      </header>
 
       {/* Tab 1: 极客成员与多级角色任免 */}
       {activeTab === 'users' && (
-        <div className="space-y-4 animate-fade-in">
+        <div className="min-w-0 space-y-3 animate-fade-in">
           {/* 筛选与搜索工具条 */}
-          <div className="p-4 rounded-2xl bg-wb-bg-surface border border-wb-border-subtle shadow-card flex flex-col sm:flex-row gap-3 items-center justify-between">
-            <div className="relative w-full sm:w-64">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface px-3 py-2.5 shadow-card sm:px-4">
+            <div className="relative w-full min-w-0 sm:w-auto sm:max-w-sm sm:flex-1 sm:basis-44">
               <input
                 type="text"
                 value={userSearch}
@@ -966,7 +976,8 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                     setUserPage(1);
                   }
                 }}
-                placeholder="搜索用户名或邮箱..."
+                placeholder={isSuperAdmin ? "搜索用户名、昵称或邮箱…" : "搜索用户名或昵称…"}
+                aria-label={isSuperAdmin ? "搜索用户名、昵称或邮箱" : "搜索用户名或昵称"}
                 className="w-full h-8 pl-8 pr-3 text-xs rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle text-wb-text-primary focus:outline-none focus:border-wb-text-primary"
               />
               <Search className="w-3.5 h-3.5 text-wb-text-muted absolute left-2.5 top-2.5" />
@@ -1024,23 +1035,25 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
             </div>
           </div>
 
-          {/* 成员卡片列表 */}
-          <div className="space-y-3">
-            {loadingUsers ? (
-              <div className="p-12 text-center text-xs text-wb-text-muted">加载成员数据中...</div>
+          {/* 成员列表 */}
+          <div className="min-w-0 space-y-2">
+            {usersFailed ? (
+              <AdminLoadError label="成员列表" onRetry={() => void fetchUsers()} />
+            ) : loadingUsers ? (
+              <div className="rounded-2xl border border-wb-border-subtle bg-wb-bg-surface px-3 py-8 text-center text-xs text-wb-text-muted">加载成员数据中...</div>
             ) : userList.length === 0 ? (
-              <div className="p-12 text-center text-xs text-wb-text-muted rounded-3xl bg-wb-bg-surface border border-wb-border-subtle">
+              <div className="rounded-2xl border border-wb-border-subtle bg-wb-bg-surface px-3 py-8 text-center text-xs text-wb-text-muted">
                 没有找到匹配的成员
               </div>
             ) : (
               userList.map((m) => (
                 <div
                   key={m.id}
-                  className="rounded-2xl bg-wb-bg-surface border border-wb-border-subtle hover:border-wb-border-strong/60 transition-all shadow-card text-xs flex flex-col relative focus-within:z-30 hover:z-20"
+                  className="relative min-w-0 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface text-xs transition-colors hover:z-20 hover:border-wb-border-strong focus-within:z-30"
                 >
-                  {/* 上半部分：成员基础档案信息与快捷操作 */}
-                  <div className="p-4 md:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 rounded-t-2xl">
-                    <div className="flex items-center gap-3.5 min-w-0">
+                  {/* 成员资料与快捷操作 */}
+                  <div className="grid min-w-0 gap-2 px-3 py-2.5 sm:px-4 md:grid-cols-[minmax(0,1fr)_minmax(0,20rem)] md:items-center">
+                    <div className="flex min-w-0 items-center gap-2.5">
                       <button
                         type="button"
                         onClick={() => onSelectUser?.(m.username)}
@@ -1054,10 +1067,10 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                           <button
                             type="button"
                             onClick={() => onSelectUser?.(m.username)}
-                            className="font-bold text-wb-text-primary text-sm hover:text-wb-brand transition-colors text-left flex items-center gap-1 group/name cursor-pointer focus:outline-none"
+                            className="group/name flex min-w-0 items-center gap-1 text-left text-sm font-bold text-wb-text-primary transition-colors hover:text-wb-brand"
                             title={`访问 @${m.username} 的极客主页`}
                           >
-                            <span className="group-hover/name:underline underline-offset-2">
+                            <span className="[overflow-wrap:anywhere] underline-offset-2 group-hover/name:underline">
                               {m.nickname || m.username}
                             </span>
                             <ExternalLink className="w-3 h-3 text-wb-text-muted opacity-0 group-hover/name:opacity-100 transition-opacity shrink-0" />
@@ -1066,7 +1079,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                             <button
                               type="button"
                               onClick={() => onSelectUser?.(m.username)}
-                              className="text-xs text-wb-text-muted font-mono hover:text-wb-text-primary transition-colors cursor-pointer focus:outline-none"
+                              className="min-w-0 text-left font-mono text-xs text-wb-text-muted transition-colors [overflow-wrap:anywhere] hover:text-wb-text-primary"
                               title={`访问 @${m.username} 的极客主页`}
                             >
                               @{m.username}
@@ -1094,18 +1107,16 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                               : '正式会员'}
                           </span>
                         </div>
-                        <div className="flex items-center gap-2.5 text-wb-text-muted font-mono text-2xs flex-wrap">
-                          <span>{m.email}</span>
-                          <span className="text-wb-border-strong">·</span>
+                        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-2xs text-wb-text-muted">
+                          <span className="min-w-0 [overflow-wrap:anywhere]">{m.email}</span>
                           <span>活跃 {m.active_days} 天</span>
-                          <span className="text-wb-border-strong">·</span>
                           <span className="text-wb-brand font-medium">{m.experience} EXP</span>
                         </div>
                       </div>
                     </div>
 
                     {/* 右侧快捷治理操作（访问主页 / 一键转正 / 封禁账号） */}
-                    <div className="flex items-center gap-2 self-start sm:self-center shrink-0 pt-1 sm:pt-0">
+                    <div className="wb-user-actions flex min-w-0 flex-wrap items-center gap-1.5 md:justify-end">
                       {onSelectUser && (
                         <button
                           type="button"
@@ -1136,8 +1147,6 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                         !(user?.role === 'admin' && ['super_admin', 'admin'].includes(m.role)) && (
                         <UserResetMenu
                           username={m.username}
-                          isSuperAdmin={isSuperAdmin}
-                          onResetPassword={() => handleResetPassword(m)}
                           onResetAvatar={() => handleResetAvatar(m)}
                           onResetNickname={() => handleResetNickname(m)}
                         />
@@ -1170,11 +1179,11 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                           <button
                             type="button"
                             onClick={() => handleRestoreUser(m)}
-                            title="恢复该账号：状态与全部内容重新可见"
+                            disabled={restoringId !== null} title="先预览恢复内容"
                             className="wb-pressable h-7 px-2.5 text-2xs font-semibold rounded-capsule bg-wb-success/15 hover:bg-wb-success/25 text-wb-success dark:text-wb-success border border-wb-success/30 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
                           >
                             <UserCheck className="w-3.5 h-3.5 shrink-0" />
-                            <span>恢复账号</span>
+                            <span>{restoringId === m.id ? '复核中…' : '恢复账号'}</span>
                           </button>
                         ) : (
                           <button
@@ -1192,7 +1201,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                   </div>
 
                   {/* 下半部分：治理配置工具栏 (状态 / 角色 / 等级经验调整) */}
-                  <div className="px-4 md:px-5 py-2.5 bg-wb-bg-subtle/50 border-t border-wb-border-subtle/70 flex items-center gap-3 md:gap-4 flex-wrap rounded-b-2xl">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-b-2xl border-t border-wb-border-subtle/70 bg-wb-bg-subtle/50 px-3 py-1.5 sm:px-4">
                     <div className="flex items-center gap-1.5 text-2xs font-semibold text-wb-text-secondary shrink-0">
                       <Shield className="w-3.5 h-3.5 text-wb-brand" />
                       <span>权限配置:</span>
@@ -1267,7 +1276,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
             )}
 
             {/* 成员列表分页：超过 50 人后可翻页，避免第 51 位之后的用户无法管理 */}
-            {!loadingUsers && userList.length > 0 && (
+            {!loadingUsers && !usersFailed && (userList.length > 0 || userPage > 1) && (
               <div className="flex items-center justify-between gap-3 pt-1 text-2xs text-wb-text-muted">
                 <span className="font-mono">
                   第 {userPage} 页 · 本页 {userList.length} 人
@@ -1294,114 +1303,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
             )}
           </div>
 
-          {/* 对象存储与图床中枢 (Cloudflare R2 / S3) —— 仅最高管理员可见 */}
-          {user?.role === 'super_admin' && (
-          <div className="md:col-span-2 p-6 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-card space-y-4 text-xs">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-wb-border-subtle">
-              <div className="space-y-1">
-                <h4 className="font-bold text-sm text-wb-text-primary flex items-center gap-2">
-                  <Cloud className="w-4 h-4 text-wb-info" />
-                  对象存储中枢 (Cloudflare R2 / S3 双模引擎)
-                </h4>
-                <p className="text-wb-text-muted">
-                  统一纳管社区图片与头像资产。支持无缝热切换本地磁盘目录与 Cloudflare R2 / AWS S3 云端存储。
-                </p>
-              </div>
-              <div className="flex items-center gap-2 flex-shrink-0">
-                <span className={`px-2.5 py-1 rounded-capsule text-xs font-semibold flex items-center gap-1.5 ${
-                  storageStatus?.is_s3
-                    ? 'bg-wb-info/10 text-wb-info border border-wb-info/20'
-                    : 'bg-wb-success/10 text-wb-success dark:text-wb-success border border-wb-success/20'
-                }`}>
-                  {storageStatus?.is_s3 ? <Cloud className="w-3.5 h-3.5" /> : <HardDrive className="w-3.5 h-3.5" />}
-                  当前存储引擎: {storageStatus?.is_s3 ? 'Cloudflare R2 / S3' : '本地持久化存储 (local)'}
-                </span>
-                <button
-                  type="button"
-                  disabled={testingStorage}
-                  onClick={handleTestStorage}
-                  className="wb-pressable h-8 px-3 rounded-capsule bg-wb-bg-subtle hover:bg-wb-bg-surface border border-wb-border-subtle text-wb-text-primary font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${testingStorage ? 'animate-spin' : ''}`} />
-                  <span>{testingStorage ? '正在测试连通性...' : '一键连通性自检'}</span>
-                </button>
-              </div>
-            </div>
 
-            {/* 状态详情指标格 */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div className="p-3 rounded-2xl bg-wb-bg-subtle/60 border border-wb-border-subtle space-y-1">
-                <div className="text-2xs text-wb-text-muted">存储模式 (STORAGE_TYPE)</div>
-                <div className="font-mono font-semibold text-wb-text-primary text-xs">
-                  {storageStatus?.storage_type || 'local'}
-                  {storageStatus && storageStatus.s3_enabled === false && (
-                    <span className="ml-1 text-wb-text-muted font-normal">（对象存储已停用）</span>
-                  )}
-                </div>
-              </div>
-              <div className="p-3 rounded-2xl bg-wb-bg-subtle/60 border border-wb-border-subtle space-y-1">
-                <div className="text-2xs text-wb-text-muted">存储桶名称 (S3_BUCKET)</div>
-                <div className="font-mono font-semibold text-wb-text-primary text-xs truncate" title={storageStatus?.s3_bucket || '未配置'}>
-                  {storageStatus?.s3_bucket || <span className="text-wb-text-muted font-normal">暂未配置</span>}
-                </div>
-              </div>
-              <div className="p-3 rounded-2xl bg-wb-bg-subtle/60 border border-wb-border-subtle space-y-1">
-                <div className="text-2xs text-wb-text-muted">公开访问域名 (PUBLIC_DOMAIN)</div>
-                <div className="font-mono font-semibold text-wb-text-primary text-xs truncate" title={storageStatus?.s3_public_domain || '默认使用 S3 端点'}>
-                  {storageStatus?.s3_public_domain || <span className="text-wb-text-muted font-normal">自动拼接</span>}
-                </div>
-              </div>
-              <div className="p-3 rounded-2xl bg-wb-bg-subtle/60 border border-wb-border-subtle space-y-1">
-                <div className="text-2xs text-wb-text-muted">凭证完备性 (AK / SK)</div>
-                <div className="flex items-center gap-2 text-xs font-semibold">
-                  <span className={storageStatus?.has_access_key ? 'text-wb-success' : 'text-wb-warn'}>
-                    AK: {storageStatus?.has_access_key ? '已配置' : '未配置'}
-                  </span>
-                  <span className="text-wb-border-subtle">|</span>
-                  <span className={storageStatus?.has_secret_key ? 'text-wb-success' : 'text-wb-warn'}>
-                    SK: {storageStatus?.has_secret_key ? '已配置' : '未配置'}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* 自检测试返回结果 */}
-            {testResult && (
-              <div className={`p-3.5 rounded-2xl border flex items-start gap-2.5 transition-all ${
-                testResult.success
-                  ? 'bg-wb-success/10 border-wb-success/20 text-wb-success dark:text-wb-success'
-                  : 'bg-wb-danger/10 border-wb-danger/20 text-wb-danger dark:text-wb-danger'
-              }`}>
-                {testResult.success ? (
-                  <CheckCircle2 className="w-4 h-4 mt-0.5 flex-shrink-0 text-wb-success" />
-                ) : (
-                  <XCircle className="w-4 h-4 mt-0.5 flex-shrink-0 text-wb-danger" />
-                )}
-                <div className="text-xs space-y-0.5 min-w-0 flex-1">
-                  <div className="font-semibold flex items-center justify-between">
-                    <span>{testResult.success ? '连通性测试通过' : '连通性自检异常'}</span>
-                    {testResult.latency_ms !== undefined && testResult.latency_ms > 0 && (
-                      <span className="font-mono text-2xs opacity-80">延时: {testResult.latency_ms} ms</span>
-                    )}
-                  </div>
-                  <div className="opacity-90 break-words">{testResult.message}</div>
-                </div>
-              </div>
-            )}
-
-            {/* 运维切换指南卡片 */}
-            <div className="p-3.5 rounded-2xl bg-wb-bg-subtle/40 border border-wb-border-subtle text-wb-text-secondary space-y-1.5 leading-relaxed">
-              <div className="font-semibold text-wb-text-primary flex items-center gap-1.5">
-                💡 站长平滑迁移与上线指南
-              </div>
-              <ul className="list-disc list-inside space-y-1 text-2xs text-wb-text-muted">
-                <li><strong>当前内测期：</strong>保持 <code className="px-1 py-0.5 rounded bg-wb-bg-subtle text-wb-text-primary">STORAGE_TYPE=local</code>，图片自动保存在服务器 <code className="px-1 py-0.5 rounded bg-wb-bg-subtle text-wb-text-primary">/uploads/</code> 目录并自动压缩为 WebP 格式。</li>
-                <li><strong>正式上线切换到 Cloudflare R2：</strong>在服务器 <code className="px-1 py-0.5 rounded bg-wb-bg-subtle text-wb-text-primary">.env</code> 中配置 <code className="px-1 py-0.5 rounded bg-wb-bg-subtle text-wb-text-primary">STORAGE_TYPE=s3</code> 以及 R2 的 Account ID、AccessKey、SecretKey 和 Bucket 名称，点击上方「一键连通性自检」校验成功即可。</li>
-                <li><strong>双模容灾保障：</strong>万一遇到云存储网络抖动或鉴权失效，后端内置智能熔断机制，会自动平滑降级至本地持久化目录，确保前台发帖、换头像体验 0 报错中断。</li>
-              </ul>
-            </div>
-          </div>
-          )}
         </div>
       )}
 
@@ -1426,7 +1328,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                 <button
                   type="button"
                   onClick={handleSaveSettings}
-                  disabled={savingSettings}
+                  disabled={savingSettings || settingsLoad !== 'ready'}
                   className="wb-pressable h-8 px-4 text-xs font-semibold rounded-capsule bg-wb-text-primary text-wb-bg-page hover:opacity-90 flex items-center gap-1.5 shadow-sm disabled:opacity-50 shrink-0"
                 >
                   <Check className="w-3.5 h-3.5" />
@@ -1435,7 +1337,9 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
               )}
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {settingsLoad === 'failed' && <AdminLoadError label="社区规则配置" onRetry={() => void fetchSettings()} />}
+            {settingsLoad === 'loading' && <p role="status" className="text-xs text-wb-text-muted">正在读取规则配置…</p>}
+            <fieldset disabled={settingsLoad !== 'ready'} className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {/* 每日发帖上限 */}
               <div className="p-4 rounded-2xl bg-wb-bg-subtle/60 border border-wb-border-subtle space-y-3">
                 <div className="flex items-center justify-between">
@@ -1506,8 +1410,8 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                   }
                   className="w-full h-9 px-3 text-xs font-mono font-bold rounded-xl bg-wb-bg-surface border border-wb-border-subtle text-wb-text-primary focus:outline-none focus:border-wb-text-primary disabled:opacity-50"
                 />
-              
-              <div className="space-y-1.5">
+              </div>
+              <div className="p-4 rounded-2xl bg-wb-bg-subtle/60 border border-wb-border-subtle space-y-1.5">
                 <label className="text-2xs font-semibold text-wb-text-secondary">每日打卡次数（全局，经验固定 10）</label>
                 <input type="number" min={1} max={3}
                   value={settingsList.checkin_times_per_day || '1'}
@@ -1517,7 +1421,6 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                 />
                 <p className="text-3xs text-wb-text-muted">每次签到经验固定为 10，不可单独设置；签到语默认「签到」，群主可在群内修改。</p>
               </div>
-</div>
 
               {/* 经验机制与反作弊说明 */}
               <div className="p-4 rounded-2xl bg-wb-bg-subtle/60 border border-wb-border-subtle space-y-3">
@@ -1531,15 +1434,15 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                   <div>• <strong>违规作弊巡查</strong>：巡查人员核查异常刷分行为，可在成员管理列表直接对可疑账号<strong>一键封禁</strong>。</div>
                 </div>
               </div>
-            </div>
+            </fieldset>
           </div>
         </div>
       )}
 
       {/* Tab 3: 待审举报队列 */}
       {activeTab === 'reports' && (
-        <div className="p-6 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-card space-y-4 animate-fade-in">
-          <div className="flex items-center justify-between">
+        <div className="min-w-0 space-y-3 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-3 shadow-card animate-fade-in sm:p-4">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
             <h3 className="text-sm font-bold text-wb-text-primary flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 text-wb-danger" />
               <span>
@@ -1570,7 +1473,6 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
               onChange={(key) => {
                 setReportStatus(key as 'pending' | 'resolved' | 'rejected');
                 setReportPage(1);
-                fetchReports(key as any, 1);
               }}
             />
             <div className="flex items-center gap-1.5 text-xs text-wb-text-muted">
@@ -1580,7 +1482,6 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                 onClick={() => {
                   const next = reportPage - 1;
                   setReportPage(next);
-                  fetchReports(reportStatus, next);
                 }}
                 className="px-2.5 py-1 rounded-capsule border border-wb-border-subtle disabled:opacity-40 hover:border-wb-border-strong"
               >
@@ -1589,11 +1490,10 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
               <span className="font-mono">第 {reportPage} 页</span>
               <button
                 type="button"
-                disabled={!reportHasMore || loadingReports}
+                disabled={!reportHasMore || loadingReports || reportsFailed}
                 onClick={() => {
                   const next = reportPage + 1;
                   setReportPage(next);
-                  fetchReports(reportStatus, next);
                 }}
                 className="px-2.5 py-1 rounded-capsule border border-wb-border-subtle disabled:opacity-40 hover:border-wb-border-strong"
               >
@@ -1606,7 +1506,11 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
             每条举报可单独填写处理理由（最多 100 字），会同步回执给举报人与被处置者。
           </p>
 
-          {reports.length === 0 ? (
+          {reportsFailed ? (
+            <AdminLoadError label="举报列表" onRetry={() => void fetchReports()} />
+          ) : loadingReports ? (
+            <p className="py-8 text-center text-xs text-wb-text-muted" role="status">正在读取举报列表…</p>
+          ) : reports.length === 0 ? (
             <div className="py-12 text-center text-xs text-wb-text-muted">
               {{ pending: '当前暂无待处理的违规举报', resolved: '暂无已处理的举报', rejected: '暂无已驳回的举报' }[reportStatus]}
             </div>
@@ -1778,10 +1682,120 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
       )}
 
       {/* Tab 6: 成就勋章（仅超级管理员） */}
+
       {activeTab === 'medals' && user?.role === 'super_admin' && <MedalAdminPanel />}
 
       {/* Tab 5: 站点运维管理（仅超级管理员） */}
-      {activeTab === 'ops' && user?.role === 'super_admin' && <OpsDashboard />}
+
+      {activeTab === 'ops' && isSuperAdmin && (
+        <div className="min-w-0 space-y-4">
+          <OpsDashboard />
+          {/* 对象存储与图床中枢 (Cloudflare R2 / S3) —— 仅最高管理员可见 */}
+                    <div className="md:col-span-2 p-6 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-card space-y-4 text-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-wb-border-subtle">
+              <div className="space-y-1">
+                <h4 className="font-bold text-sm text-wb-text-primary flex items-center gap-2">
+                  <Cloud className="w-4 h-4 text-wb-info" />
+                  对象存储中枢 (Cloudflare R2 / S3 双模引擎)
+                </h4>
+                <p className="text-wb-text-muted">
+                  统一纳管社区图片与头像资产。查看当前存储配置并手动自检；页面不会自动切换存储引擎。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={`px-2.5 py-1 rounded-capsule text-xs font-semibold flex items-center gap-1.5 ${
+                  storageStatus?.is_s3
+                    ? 'bg-wb-info/10 text-wb-info border border-wb-info/20'
+                    : 'bg-wb-bg-subtle text-wb-text-secondary border border-wb-border-subtle'
+                }`}>
+                  {storageStatus?.is_s3 ? <Cloud className="w-3.5 h-3.5" /> : <HardDrive className="w-3.5 h-3.5" />}
+                  当前存储：{storageStatus ? (storageStatus.is_s3 ? 'Cloudflare R2 / S3' : '本地磁盘') : '未确认'}
+                </span>
+                <button
+                  type="button"
+                  disabled={testingStorage || storageLoad !== 'ready'}
+                  onClick={handleTestStorage}
+                  className="wb-pressable h-8 px-3 rounded-capsule bg-wb-bg-subtle hover:bg-wb-bg-surface border border-wb-border-subtle text-wb-text-primary font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${testingStorage ? 'animate-spin' : ''}`} />
+                  <span>{testingStorage ? '正在测试连通性...' : '一键连通性自检'}</span>
+                </button>
+                <button type="button" disabled={storageLoad === 'loading'} onClick={() => void fetchStorageStatus()} className="wb-pressable h-8 rounded-capsule border border-wb-border-subtle px-3">刷新状态</button>
+              </div>
+            </div>
+
+            {storageLoad === 'failed' && <AdminLoadError label="存储状态" onRetry={() => void fetchStorageStatus()} />}
+            {storageLoad === 'loading' && <p role="status" className="text-wb-text-muted">正在读取存储状态…</p>}
+            {/* 状态详情指标格 */}
+            {storageStatus && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="p-3 rounded-2xl bg-wb-bg-subtle/60 border border-wb-border-subtle space-y-1">
+                <div className="text-2xs text-wb-text-muted">存储模式 (STORAGE_TYPE)</div>
+                <div className="font-mono font-semibold text-wb-text-primary text-xs">
+                  {storageStatus?.storage_type || 'local'}
+                  {storageStatus && storageStatus.s3_enabled === false && (
+                    <span className="ml-1 text-wb-text-muted font-normal">（对象存储已停用）</span>
+                  )}
+                </div>
+              </div>
+              <div className="p-3 rounded-2xl bg-wb-bg-subtle/60 border border-wb-border-subtle space-y-1">
+                <div className="text-2xs text-wb-text-muted">存储桶名称 (S3_BUCKET)</div>
+                <div className="font-mono font-semibold text-wb-text-primary text-xs truncate" title={storageStatus?.s3_bucket || '未配置'}>
+                  {storageStatus?.s3_bucket || <span className="text-wb-text-muted font-normal">暂未配置</span>}
+                </div>
+              </div>
+              <div className="p-3 rounded-2xl bg-wb-bg-subtle/60 border border-wb-border-subtle space-y-1">
+                <div className="text-2xs text-wb-text-muted">公开访问域名 (PUBLIC_DOMAIN)</div>
+                <div className="font-mono font-semibold text-wb-text-primary text-xs truncate" title={storageStatus?.s3_public_domain || '默认使用 S3 端点'}>
+                  {storageStatus?.s3_public_domain || <span className="text-wb-text-muted font-normal">自动拼接</span>}
+                </div>
+              </div>
+              <div className="p-3 rounded-2xl bg-wb-bg-subtle/60 border border-wb-border-subtle space-y-1">
+                <div className="text-2xs text-wb-text-muted">凭证完备性 (AK / SK)</div>
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  <span className={storageStatus?.has_access_key ? 'text-wb-success' : 'text-wb-warn'}>
+                    AK: {storageStatus?.has_access_key ? '已配置' : '未配置'}
+                  </span>
+                  <span className="text-wb-border-subtle">|</span>
+                  <span className={storageStatus?.has_secret_key ? 'text-wb-success' : 'text-wb-warn'}>
+                    SK: {storageStatus?.has_secret_key ? '已配置' : '未配置'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            )}
+            {/* 自检测试返回结果 */}
+            {testResult && (
+              <div className={`p-3.5 rounded-2xl border flex items-start gap-2.5 transition-all ${
+                testResult.success
+                  ? 'bg-wb-success/10 border-wb-success/20 text-wb-success dark:text-wb-success'
+                  : 'bg-wb-danger/10 border-wb-danger/20 text-wb-danger dark:text-wb-danger'
+              }`}>
+                {testResult.success ? (
+                  <CheckCircle2 className="w-4 h-4 mt-0.5 flex-shrink-0 text-wb-success" />
+                ) : (
+                  <XCircle className="w-4 h-4 mt-0.5 flex-shrink-0 text-wb-danger" />
+                )}
+                <div className="text-xs space-y-0.5 min-w-0 flex-1">
+                  <div className="font-semibold flex items-center justify-between">
+                    <span>{testResult.success ? '连通性测试通过' : '连通性自检异常'}</span>
+                    {testResult.latency_ms !== undefined && testResult.latency_ms > 0 && (
+                      <span className="font-mono text-2xs opacity-80">延时: {testResult.latency_ms} ms</span>
+                    )}
+                  </div>
+                  <div className="opacity-90 break-words">{testResult.message}</div>
+                </div>
+              </div>
+            )}
+
+            <details className="rounded-2xl border border-wb-border-subtle bg-wb-bg-subtle/40 p-3 text-wb-text-secondary">
+              <summary className="cursor-pointer font-semibold text-wb-text-primary">存储迁移注意事项</summary>
+              <p className="mt-2 leading-relaxed">切换存储前先备份附件并验证访问，保留原配置和回滚路径。连通性自检成功不能证明旧文件已迁移。</p>
+            </details>
+          </div>
+        </div>
+      )}
 
       {/* Tab 7: 敏感词库管理（仅超级管理员，支持一键导入） */}
       {activeTab === 'sensitive' && user?.role === 'super_admin' && <SensitiveWordsPanel />}
@@ -1837,6 +1851,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
             </div>
 
             {/* 编辑与发布表单 */}
+            {canModerateBackend && <>
             <div className="space-y-3 bg-wb-bg-subtle/50 p-4 rounded-2xl border border-wb-border-subtle">
               {/* 分类标签选择 */}
               <div className="flex items-center gap-2 flex-wrap">
@@ -1935,6 +1950,8 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
               </div>
             </div>
 
+            </>}
+
             {/* 历史与现有公告列表 */}
             <div className="pt-2 border-t border-wb-border-subtle space-y-2">
               <div className="flex items-center justify-between text-wb-text-secondary font-semibold">
@@ -1942,7 +1959,11 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                 <span className="text-2xs text-wb-text-muted font-normal">点击眼睛可即时暂停/恢复展示</span>
               </div>
 
-              {announcementsList.length === 0 ? (
+              {announcementLoad === 'failed' ? (
+                <AdminLoadError label="公告历史" onRetry={() => void fetchAnnouncementsList()} />
+              ) : announcementLoad === 'loading' ? (
+                <p role="status" className="py-6 text-center text-xs text-wb-text-muted">正在读取公告历史…</p>
+              ) : announcementsList.length === 0 ? (
                 <div className="py-6 text-center text-wb-text-muted text-2xs">
                   暂无已发布的公告记录
                 </div>
@@ -1984,6 +2005,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                         </div>
                       </div>
 
+                      {canModerateBackend && (
                       <div className="flex items-center gap-1 flex-shrink-0">
                         <button
                           type="button"
@@ -2002,6 +2024,7 @@ export const Admin: React.FC<Props> = ({ user, onSelectUser }) => {
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
+                      )}
                     </div>
                   ))}
                 </div>

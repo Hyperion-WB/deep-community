@@ -53,7 +53,7 @@ export const QrScannerModal: React.FC<Props> = ({ onClose }) => {
       window.location.assign(target.toString());
       return true;
     } catch {
-      setError(`没有识别到本站登录二维码。识别内容：${text.slice(0, 80)}`);
+      setError('没有识别到本站登录二维码，请扫描深度社区网页显示的登录码。');
       return false;
     }
   }, [stopCamera]);
@@ -224,7 +224,7 @@ export const QrScannerModal: React.FC<Props> = ({ onClose }) => {
           </div>
 
           <p className="mt-3 text-center text-xs leading-relaxed text-wb-text-secondary">
-            将电脑端登录窗口里的二维码放入框内
+            将电脑网页显示的登录二维码放入框内
           </p>
           {error && <p role="alert" className="mt-2 rounded-xl bg-wb-danger/10 px-3 py-2 text-xs text-wb-danger">{error}</p>}
 

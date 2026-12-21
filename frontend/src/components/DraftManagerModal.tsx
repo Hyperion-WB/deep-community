@@ -1,19 +1,27 @@
+import { useMotionProfile } from '../utils/motion';
 import React from 'react';
+import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { X, FileText, Trash2, RotateCcw, Clock, Plus, Tag } from 'lucide-react';
+import type { PostDeclaration } from '../types';
+import type { BookDraft } from '../types/books';
 
 export interface DraftItem {
+  poll?: { enabled: boolean; title: string; options: string[]; is_multiple: boolean; max_choices: number; duration_days: number } | null;
   id: string;
   title: string;
   contentMd: string;
   categoryId: number;
   postType: 'post' | 'news';
+  declaration?: PostDeclaration;
   tags: string[];
   updatedAt: string;
   charCount: number;
   source?: 'local' | 'cloud';
   /** 九宫格相册（云端草稿才带） */
   imageUrls?: string[];
+  book?: BookDraft | null;
+  linkedBookId?: string | null;
 }
 
 interface Props {
@@ -41,21 +49,23 @@ export const DraftManagerModal: React.FC<Props> = ({
   onSaveCurrentAsNewDraft,
   canSaveCurrent,
 }) => {
-  if (!isOpen) return null;
+  const motionProfile = useMotionProfile();
 
-  return (
+  return createPortal(
     <AnimatePresence>
-      <div
-        className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in"
+      {isOpen && <motion.div
+        initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+        transition={motionProfile.mask}
+        className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
         onClick={(e) => {
           if (e.target === e.currentTarget) onClose();
         }}
       >
         <motion.div
+          transition={motionProfile.panel}
           initial={{ opacity: 0, scale: 0.95, y: 16 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
-          exit={{ opacity: 0, scale: 0.95, y: 16 }}
-          transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+          exit={{ opacity: 0, scale: 0.95, y: 16, transition: motionProfile.dismiss }}
           className="w-full max-w-xl bg-wb-bg-surface border border-wb-border-strong rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]"
         >
           {/* 模态框头部 */}
@@ -70,9 +80,10 @@ export const DraftManagerModal: React.FC<Props> = ({
               </span>
             </div>
             <button
+              aria-label="关闭草稿管理"
               type="button"
               onClick={onClose}
-              className="p-1 rounded-full text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors"
+              className="wb-icon-action p-1 rounded-full text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors"
             >
               <X className="w-4 h-4" />
             </button>
@@ -86,7 +97,7 @@ export const DraftManagerModal: React.FC<Props> = ({
                   type="button"
                   disabled={!canSaveCurrent}
                   onClick={onUpdateCurrentDraft}
-                  className="wb-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-capsule bg-wb-text-primary text-wb-bg-page font-semibold disabled:opacity-40 transition-opacity whitespace-nowrap shrink-0 shadow-sm"
+                  className="wb-control wb-control-sm wb-control-capsule wb-pressable inline-flex items-center gap-1.5 px-3 rounded-capsule bg-wb-text-primary text-wb-bg-page font-semibold disabled:opacity-40 transition-opacity whitespace-nowrap shrink-0 shadow-sm"
                 >
                   <RotateCcw className="w-3.5 h-3.5 shrink-0" />
                   <span>更新覆盖当前草稿</span>
@@ -96,7 +107,7 @@ export const DraftManagerModal: React.FC<Props> = ({
                 type="button"
                 disabled={!canSaveCurrent}
                 onClick={onSaveCurrentAsNewDraft}
-                className={`wb-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-capsule font-semibold disabled:opacity-40 transition-opacity whitespace-nowrap shrink-0 ${
+                className={`wb-control wb-control-sm wb-control-capsule wb-pressable inline-flex items-center gap-1.5 px-3 rounded-capsule font-semibold disabled:opacity-40 transition-opacity whitespace-nowrap shrink-0 ${
                   currentDraftId
                     ? 'bg-wb-bg-surface border border-wb-border-subtle text-wb-text-primary hover:bg-wb-bg-subtle'
                     : 'bg-wb-text-primary text-wb-bg-page'
@@ -211,7 +222,8 @@ export const DraftManagerModal: React.FC<Props> = ({
             )}
           </div>
         </motion.div>
-      </div>
-    </AnimatePresence>
+      </motion.div>}
+    </AnimatePresence>,
+    document.body,
   );
 };

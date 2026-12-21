@@ -276,7 +276,7 @@ async def refund_question(db: AsyncSession, post_id: Any, reason: str) -> bool:
     return True
 
 
-async def clawback_answer(db: AsyncSession, comment_id: Any) -> int:
+async def clawback_answer(db: AsyncSession, comment_id: Any, *, commit: bool = True) -> int:
     """回答违规/删除：扣回该回答已发放的采纳奖励。"""
     grants = (await db.execute(
         select(ExpLedger).where(ExpLedger.comment_id == comment_id,
@@ -299,7 +299,8 @@ async def clawback_answer(db: AsyncSession, comment_id: Any) -> int:
                 key=f"clawback:{g.id}")
     if total:
         await _pool_move(db, total)
-        await db.commit()
+        if commit:
+            await db.commit()
     return total
 
 

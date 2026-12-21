@@ -25,8 +25,9 @@ export const SiteBanner: React.FC = () => {
         <span className="font-medium truncate">{announcement}</span>
       </div>
       <button
+        aria-label="关闭公告横幅" type="button"
         onClick={() => setAnnouncement(null)}
-        className="p-1 hover:opacity-70 rounded-capsule"
+        className="wb-icon-action p-1 hover:opacity-70 rounded-capsule"
       >
         <X className="w-3.5 h-3.5" />
       </button>

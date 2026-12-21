@@ -46,8 +46,8 @@ export const QrLoginPage: React.FC<{ token: string; authChecked: boolean }> = ({
     } finally { setBusy(false); }
   };
 
-  return <main className="min-h-[100dvh] bg-wb-bg-page px-5 py-10 text-wb-text-primary">
-    <section className="mx-auto flex min-h-[70dvh] max-w-md flex-col justify-center rounded-3xl border border-wb-border-subtle bg-wb-bg-elevated p-7 text-center shadow-xl sm:p-9">
+  return <main className="wb-layout-page grid min-h-dvh place-items-center bg-wb-bg-page text-wb-text-primary">
+    <section className="flex w-full min-w-0 max-w-md flex-col justify-center rounded-2xl border border-wb-border-subtle bg-wb-bg-elevated p-5 text-center shadow-xl sm:rounded-3xl sm:p-9">
       <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-2xl bg-wb-bg-subtle text-wb-text-primary"><ShieldCheck className="h-8 w-8" /></div>
       <h1 className="text-xl font-bold">确认电脑端登录</h1>
       {error ? <p className="mt-5 rounded-2xl bg-wb-danger/10 p-4 text-sm text-wb-danger">{error}</p> : done ? <div className="mt-6 rounded-2xl bg-wb-success/10 p-5 text-sm text-wb-text-secondary"><CheckCircle2 className="mx-auto mb-2 h-8 w-8 text-wb-success" />已确认登录，请返回电脑继续使用。</div> : info ? <>

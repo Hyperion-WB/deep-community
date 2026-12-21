@@ -1,14 +1,34 @@
+import { useTrafficView } from '../hooks/useTrafficView';
+import { compactCard, compactSnippet } from '../utils/compactChatText';
+import { quickMediaIsSticker, quickMediaUrl, splitQuickChatMedia } from '../utils/quickChatMedia';
+import { QuickMessage } from '../components/QuickMessage';
+import { QuickChatPanel, type QuickChatControls } from '../components/QuickChat';
+import { quietNow } from '../utils/notificationPrefs';
+import { AnimatedCount } from '../components/AnimatedCount';
+import { useEntryMotion, usePanelChange } from '../hooks/useInteractionMotion';
+import { motionScroll, useMotionProfile } from '../utils/motion';
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
-import { motion } from 'framer-motion';
+import { AnimatePresence, motion } from 'framer-motion';
+import { Virtuoso, type Components } from 'react-virtuoso';
+import { fetchGroupRange, GROUP_PAGE_SIZE, type GroupHistoryCursor } from '../utils/groupHistory';
+import { atGroupBottom, useGroupScroll } from '../hooks/useGroupScroll';
+import { useDirectMediaAnchor } from '../utils/useDirectMediaAnchor';
 import { AvatarPreview } from '../components/AvatarPreview';
-import { Send, Search, RotateCcw, MessageSquare, Smile, ImagePlus, Loader2, Maximize2, Minimize2, MoreVertical, Trash2, Ban, User, X, ShieldAlert, ArrowLeft, Pin, BellOff, Bell, Users, Plus, Sparkles, UserPlus, UserMinus, LogOut, Crown, Shield, Globe, Lock, ShieldCheck, Megaphone, Edit3, AtSign, Reply, Check, Clock, FileText, CheckCircle2, Layers, ArrowUp, ArrowDown, History, BellRing, Wrench, Dices, ListOrdered, Feather, CalendarCheck, Timer, Medal, BarChart3, Terminal, PanelLeftClose, PanelLeftOpen, Utensils, Pencil } from 'lucide-react';
+import { Send, Search, RotateCcw, MessageSquare, Smile, ImagePlus, Loader2, Maximize2, Minimize2, MoreVertical, Trash2, Ban, User, X, ShieldAlert, ArrowLeft, Pin, BellOff, Bell, Users, Plus, Sparkles, UserPlus, UserMinus, LogOut, Crown, Shield, Globe, Lock, ShieldCheck, Megaphone, Edit3, AtSign, Reply, Check, Clock, FileText, CheckCircle2, Layers, ArrowUp, ArrowDown, History, BellRing, Wrench, Dices, ListOrdered, Feather, CalendarCheck, Timer, Medal, BarChart3, Terminal, PanelLeftClose, PanelLeftOpen, Utensils } from 'lucide-react';
 import { apiClient, refreshAccessToken, UPLOAD_TIMEOUT } from '../api/client';
-import { GroupBadge, GROUP_BADGE_NAMES } from '../components/GroupBadge';
-import { DiceCube } from '../components/minigames/DiceCube';
+import { GroupBadge } from '../components/GroupBadge';
+import { GroupPostcard, isGroupPostcard } from '../components/GroupPostcard';
 import { SafeImage } from '../components/SafeImage';
-import { GroupActivitiesModal, FortuneOverlay, reportGroupExp, type FortuneResult } from '../components/GroupActivities';
+import { getCompatibleImageSource } from '../utils/cdn';
+import { GroupActivitiesModal, reportGroupExp } from '../components/GroupActivities';
+import { UndercoverReminders } from '../components/UndercoverReminders';
+import { UndercoverMatchCapsule, UndercoverMatchPrompt, UndercoverMatchSection } from '../components/UndercoverMatch';
+import { useUndercoverMatch, validUndercoverNotice, type UndercoverMatchNotice } from '../hooks/useUndercoverMatch';
+import { DailyFortune, readFortuneCard } from '../components/DailyFortune';
 import { LunchWheel } from '../components/LunchWheel';
 import { GameDock, type GameDockKind } from '../components/GameDock';
+import { Pencil } from 'lucide-react';
+import { Modal } from '../components/Modal';
 import { useDialogA11y } from '../hooks/useDialogA11y';
 import { useImageDrop, DROP_HINT_CLASS } from '../hooks/useImageDrop';
 import type {
@@ -26,6 +46,11 @@ import { UserAvatar } from '../components/UserAvatar';
 import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmModal';
 import { EmojiStickerPanel } from '../components/EmojiStickerPanel';
+import { isSingleHttpLink, renderPlainTextLinks } from '../components/ExternalLinkModal';
+import { CustomDropdown } from '../components/CustomDropdown';
+import { isChatUpload } from '../utils/chatUpload';
+import { CardStyle, Postcard } from '../components/Postcard';
+import { ChatLinkCard } from '../components/ChatLinkCard';
 import { formatChatTime } from '../utils/format';
 import { precompressImage, validateUploadFile } from '../utils/imageCompress';
 import { ImageLightbox } from '../components/ImageLightbox';
@@ -36,28 +61,151 @@ import { usePortalMode } from '../utils/portalMode';
 import { StealthWorkspaceCamouflage, type StealthTheme } from '../components/StealthWorkspaceCamouflage';
 import { ProChatControls } from '../components/ProChatControls';
 
+type CardMode = 'normal' | 'compact' | 'plain';
 interface Props {
+  onCardModeChange: (id: string, mode: CardMode) => void;
   user: UserProfile | null;
   onRequireAuth: () => void;
   initialPeer?: { id?: string; username: string } | null;
   onClearInitialPeer?: () => void;
   initialGroupId?: string | null;
   onClearInitialGroupId?: () => void;
+  onShowFullChat?: () => void;
+  incomingMatchNotice?: UndercoverMatchNotice;
   /** 桌面通知点击后按会话 id 直接打开私聊 */
   initialConvId?: string | null;
   onClearInitialConvId?: () => void;
   onSelectUser?: (username: string) => void;
   onUnreadChange?: (totalUnread: number) => void;
+  /** 站内打开文章详情，避免整页刷新导致黑屏 */
+  onOpenPost?: (postId: string) => void;
   /** 聊天页当前是否可见（常驻挂载后，切回来时需要重新贴到最新消息） */
   isActive?: boolean;
+  quick?: QuickChatControls;
 }
 
-// 与后端 get_group_messages 默认分页保持一致
-const GROUP_PAGE_SIZE = 50;
+const DIRECT_PAGE_SIZE = 30;
 const CHAT_DRAFTS_KEY = 'wb:chatDrafts:v1';
 
-type GroupHistoryCursor = { token?: string; legacySeq?: number };
-type ConversationRequest = { id: string; controller: AbortController };
+type ConversationRequest = { id: string; controller: AbortController; needsRead?: boolean; previewIds?: Set<string> };
+type GroupRequest = ConversationRequest & {
+  syncing?: boolean;
+  retryTimer?: number;
+  attempts?: number;
+  awaitingGroup?: boolean;
+  resyncPending?: boolean;
+  checkpoint?: GroupChatMessage;
+};
+type ChatPreview<T> = { id: string; viewer: string; until: number; messages: T[] };
+
+function recentChat<T extends { id: string }>(id: string, viewer: string, messages: T[], limit: number): ChatPreview<T> {
+  return { id, viewer, until: Date.now() + 60_000,
+    messages: messages.filter(message => !/^(?:c|gc)_/.test(message.id)).slice(-limit) };
+}
+
+function warmMessages<T>(snapshot: ChatPreview<T> | null, id: string, viewer: string): T[] {
+  return snapshot?.id === id && snapshot.viewer === viewer && snapshot.until > Date.now() ? snapshot.messages : [];
+}
+const LEVEL_FIREWORK_MS = 1900;
+const LEVEL_FIREWORK_COLORS = ['#FBBF24', '#FB7185', '#38BDF8', '#A78BFA', '#34D399'];
+const LEVEL_FIREWORK_BURSTS = [{ x: 26, y: 36 }, { x: 72, y: 32 }, { x: 52, y: 48 }];
+
+function GroupLevelFireworks() {
+  return createPortal(
+    <div aria-hidden="true" className="pointer-events-none fixed inset-0 z-[280] overflow-hidden motion-reduce:hidden">
+      {LEVEL_FIREWORK_BURSTS.map(({ x, y }, burst) => (
+        <div key={burst} className="absolute" style={{ left: `${x}%`, top: `${y}%` }}>
+          {Array.from({ length: 12 }, (_, spark) => {
+            const angle = (spark + burst / 3) * Math.PI / 6;
+            const distance = 48 + (spark % 3) * 22;
+            const dx = Math.cos(angle) * distance;
+            const dy = Math.sin(angle) * distance;
+            const color = LEVEL_FIREWORK_COLORS[(burst + spark) % LEVEL_FIREWORK_COLORS.length];
+            return (
+              <motion.span
+                key={spark}
+                className="absolute left-0 top-0 h-1.5 w-1.5 rounded-full"
+                style={{ backgroundColor: color, boxShadow: `0 0 8px ${color}` }}
+                initial={{ x: 0, y: 0, opacity: 0, scale: 0.4 }}
+                animate={{ x: [0, dx * 0.72, dx], y: [0, dy * 0.72, dy + 20], opacity: [0, 0.9, 0], scale: [0.4, 1, 0.2] }}
+                transition={{ duration: 1.05, delay: burst * 0.24, ease: 'easeOut', times: [0, 0.28, 1] }}
+              />
+            );
+          })}
+        </div>
+      ))}
+    </div>,
+    document.body,
+  );
+}
+
+// Virtuoso 移动窗口时保留重叠行。父组件刷新时 render 随之更新，不缓存旧权限和回调。
+const GroupRow = React.memo(function GroupRow({ message, render }: {
+  message: GroupChatMessage;
+  render: (message: GroupChatMessage) => React.ReactNode;
+}) {
+  return render(message);
+});
+
+const GROUP_FIRST_ITEM_INDEX = 1_000_000;
+
+type HistoryControl = { canLoad: boolean; loading: boolean; load: () => void };
+type GroupListContext = HistoryControl & { failed?: boolean };
+
+const QUICK_HISTORY_EDGE = 80;
+
+function QuickHistoryHeader({ canLoad, loading, load, failed }: HistoryControl & { failed: boolean }) {
+  return (
+    <div className="flex h-10 shrink-0 items-center justify-center" aria-busy={loading}>
+      {canLoad ? <button type="button" aria-disabled={loading} onClick={() => { if (!loading) load(); }}
+        className="wb-pressable h-8 rounded-full border border-wb-border-subtle px-3 text-xs text-wb-text-secondary hover:bg-wb-bg-subtle aria-disabled:opacity-60">
+        {loading ? '正在加载更早的消息…' : failed ? '更早的消息加载失败，重试' : '加载更早的消息'}
+      </button> : null}
+    </div>
+  );
+}
+
+const GROUP_LIST_COMPONENTS: Components<GroupChatMessage, GroupListContext> = {
+  Footer: () => <div className="h-12 shrink-0" aria-hidden="true" />,
+  Header: ({ context }) => context.canLoad ? (
+    <div className="flex justify-center py-1.5">
+      <button
+        type="button"
+        onClick={context.load}
+        disabled={context.loading}
+        className="rounded-full border border-wb-border-subtle bg-wb-bg-subtle px-3 py-1.5 text-2xs font-medium text-wb-text-secondary hover:border-wb-border-strong hover:text-wb-text-primary disabled:opacity-50"
+      >
+        {context.loading ? '正在加载…' : '加载更早的消息'}
+      </button>
+    </div>
+  ) : <div className="h-3" aria-hidden="true" />,
+};
+
+const DIRECT_LIST_COMPONENTS: Components<ChatMessage, GroupListContext> = {
+  Header: ({ context }) => context.canLoad ? (
+    <div className="px-3 py-2 text-center">
+      <button type="button" disabled={context.loading} onClick={context.load}
+        className="rounded-lg border border-wb-border-subtle px-3 py-2 text-xs text-wb-text-secondary hover:bg-wb-bg-subtle disabled:opacity-60">
+        {context.loading ? '正在加载…' : '加载更早的消息'}
+      </button>
+    </div>
+  ) : <div className="h-3" aria-hidden="true" />,
+  Footer: () => <div className="h-4" aria-hidden="true" />,
+};
+const QUICK_DIRECT_LIST_COMPONENTS: Components<ChatMessage, GroupListContext> = {
+  Header: ({ context }) => <QuickHistoryHeader {...context} failed={Boolean(context.failed)} />,
+};
+const QUICK_GROUP_LIST_COMPONENTS: Components<GroupChatMessage, GroupListContext> = {
+  Header: ({ context }) => <QuickHistoryHeader {...context} failed={Boolean(context.failed)} />,
+};
+
+// The sender's optimistic row, live echo, HTTP receipt and history share one
+// visual identity. Keep the authoritative id for requests, replies and anchors.
+function messageRowKey(msg: ChatMessage | GroupChatMessage, viewer?: string) {
+  if (!viewer || msg.sender_id !== viewer || !msg.client_msg_id) return msg.id;
+  const scope = 'room_id' in msg ? 'g:' + msg.room_id : 'c:' + msg.conversation_id;
+  return scope + ':' + viewer + ':' + msg.client_msg_id;
+}
 
 function mergeMessages<T extends { id: string; created_at: string; seq_id?: number | null; is_recalled?: boolean }>(
   current: T[], incoming: T[], optimisticId?: string,
@@ -74,15 +222,27 @@ function mergeMessages<T extends { id: string; created_at: string; seq_id?: numb
       || (left.seq_id ?? -1) - (right.seq_id ?? -1) || left.id.localeCompare(right.id);
   });
 }
+
+// 实时新消息走「尾部追加」快路径：新消息时间戳在最后一条之后时不再对整表排序，
+// 避免每来一条消息都 O(n log n) 重排 + 全量重渲染。
+function appendLiveMessage<T extends { id: string; created_at: string }>(
+  current: T[], incoming: T, optimisticId?: string,
+): T[] {
+  const base = optimisticId ? current.filter((message) => message.id !== optimisticId) : current;
+  if (!base.length) return [incoming];
+  const last = base[base.length - 1];
+  if (Date.parse(incoming.created_at) > Date.parse(last.created_at)) {
+    return [...base.filter((message) => message.id !== incoming.id), incoming];
+  }
+  return mergeMessages(base, [incoming]);
+}
 // 模块级常量：避免每条消息渲染时重复构造正则
-const IMG_IN_TEXT_RE_G = /(?:https?:\/\/[^\s/]+)?\/uploads\/[\w/.\-]+\.(?:webp|gif|png|jpe?g)(?:\?\S*)?/gi;
+const IMG_IN_TEXT_RE_G = /(?<![\w./:%?=#&-])(?:https?:\/\/[^\s/]+)?\/uploads\/[\w/.-]+\.(?:webp|gif|png|jpe?g)(?:\?\S*)?/gi;
+
+const IMG_PARTS = new RegExp('(' + IMG_IN_TEXT_RE_G.source + ')', 'gi');
 
 // 整条消息内容就是一张本站图片 → 渲染成表情图片
 const STICKER_URL_RE = /^\/uploads\/[\w/.-]+\.(webp|gif|png|jpe?g)$/i;
-
-// 会话列表预览：把图片/表情地址折叠成占位词。
-// 直接展示 /uploads/stickers/xxx.webp 既难看，也把存储路径暴露给了所有会话列表观察者。
-const ABS_UPLOAD_RE = /\/uploads\/[\w/.\-]+\.(webp|gif|png|jpe?g)(\?\S*)?$/i;
 
 /** 结构化群消息（骰子 / 机器人接龙等）在会话列表里不能露出原始 JSON。
  *  preview 可能带 "昵称: " 前缀，也可能被后端截断，因此要容忍两种形态。 */
@@ -111,55 +271,102 @@ const previewStructured = (raw: string): string | null => {
     const mark = obj.kind === 'wrong' ? '✕' : '✓';
     return `${head}${mark} ${obj.user} 接「${obj.user_word}」`;
   }
+  if (obj.post_id && typeof obj.title === 'string') return head + '[文章] ' + obj.title.slice(0, 40);
+  if (obj.grade && typeof obj.label === 'string') return head + '[求签] ' + obj.label;
+  if (obj.kind === 'end' && Array.isArray(obj.ranking)) return head + (obj.flag ? '[飞花令战报]' : '[接龙战报]');
   if (typeof obj.points === 'number') return `${head}🎲 ${obj.points}`;
   if (obj.text) return `${head}${String(obj.text).slice(0, 30)}`;
   if (obj.word) return `${head}🀄 ${obj.word}`;
   return null;
 };
 
-const formatPreview = (text?: string | null): string => {
+const formatPreview = (text?: string | null, query = ''): string => {
   const raw = (text || '').trim();
   if (!raw) return '';
   const structured = previewStructured(raw);
   if (structured) return structured;
   const label = (part: string) =>
     /\/uploads\/stickers\//i.test(part) ? '[表情]' : '[图片]';
-  // 整条就是一张图/一个表情 → 直接显示占位词
-  if (STICKER_URL_RE.test(raw) || ABS_UPLOAD_RE.test(raw)) return label(raw);
-  // 历史数据里可能被截断成半截 /uploads/... 路径：只要包含存储路径就折叠，
-  // 绝不把文件路径显示到会话列表上
-  return raw
+  // 历史预览可能在上传路径中间截断，仍使用图片或表情占位。
+  const preview = raw
     .split(/\s+/)
-    .map((part) =>
-      part.includes('/uploads/') || STICKER_URL_RE.test(part) || ABS_UPLOAD_RE.test(part)
-        ? label(part)
-        : part
-    )
-    .join(' ')
-    .slice(0, 50);
+    .map(part => part.includes('/uploads/') && isChatUpload(part) ? label(part) : part)
+    .join(' ');
+  if (!query) return preview.slice(0, 50);
+  const match = preview.toLowerCase().indexOf(query.toLowerCase());
+  const start = Math.max(0, match - 10);
+  return (start ? '…' : '') + preview.slice(start, start + 72) + (preview.length > start + 72 ? '…' : '');
 };
 
-// 输入框随内容自动增高（最多 5 行 ≈ 120px），超出后内部滚动
-const COMPOSER_MAX_HEIGHT = 120;
-const autoGrowTextarea = (el: HTMLTextAreaElement | null) => {
-  if (!el) return;
-  el.style.height = 'auto';
-  el.style.height = `${Math.min(el.scrollHeight, COMPOSER_MAX_HEIGHT)}px`;
+const COMPOSER_TEXT_STYLE = 'w-full min-w-0 border px-4 py-2 pr-11 text-xs md:text-sm leading-relaxed [overflow-wrap:anywhere]';
+
+type OutgoingMessage = {
+  id: string;
+  target: string;
+  replyId?: string;
+  status: 'sending' | 'failed';
+  error?: string;
+} & ({ kind: 'group'; message: GroupChatMessage } | { kind: 'direct'; message: ChatMessage });
+
+const chatTabOrder = ['direct', 'group'] as const;
+
+// 群头像：后端在未设置时会返回 dicebear 兜底图，
+// 这里只把「真正上传过」的地址当头像，其余仍显示地球/锁图标。
+const groupAvatarUrl = (g?: { avatar_url?: string } | null) => {
+  const url = (g?.avatar_url || '').trim();
+  if (!url || url.includes('dicebear.com')) return '';
+  return getCompatibleImageSource(url)?.preview || url;
 };
+
+function RoomAvatar({ group }: { group: GroupRoomItem }) {
+  return (
+    <SafeImage
+      compatiblePreview src={groupAvatarUrl(group) || undefined}
+      alt={group.name}
+      className="w-9 h-9 rounded-2xl object-cover border border-wb-border-subtle flex-shrink-0"
+      fallback={
+        <div className="w-9 h-9 rounded-2xl bg-gradient-to-br from-wb-info/10 to-purple-500/20 border border-wb-border-subtle flex items-center justify-center text-wb-text-primary flex-shrink-0 relative">
+          {group.is_public ? <Globe className="w-4 h-4 text-wb-brand" /> : <Lock className="w-4 h-4 text-wb-warn" />}
+        </div>
+      }
+    />
+  );
+}
 
 export const Chat: React.FC<Props> = ({
   user,
   onRequireAuth,
+  onCardModeChange,
   initialPeer,
   onClearInitialPeer,
   initialGroupId,
   onClearInitialGroupId,
+  onShowFullChat,
+  incomingMatchNotice,
   initialConvId,
   onClearInitialConvId,
   onSelectUser,
   onUnreadChange,
-  isActive = true,
+  onOpenPost,
+  isActive: pageVisible = true,
+  quick,
 }) => {
+  const compact = !!quick;
+  const sharedSocket = quick?.socket;
+  const [quickRoom, setQuickRoom] = useState<string | null>(null);
+  const [quickReload, setQuickReload] = useState(0);
+  const [quickFilter, setQuickFilter] = useState<'全部' | '私聊' | '群聊'>('全部');
+  const [quickRecalling, setQuickRecalling] = useState('');
+  const [quickHistoryFailed, setQuickHistoryFailed] = useState(false);
+  const quickHistoryTouch = useRef<number | null>(null);
+  const [membersFailed, setMembersFailed] = useState(false);
+  const [quickList, setQuickList] = useState<'loading' | 'ready' | 'error'>('loading');
+  const shown = pageVisible || compact;
+  useLayoutEffect(() => {
+    if (pageVisible) setQuickRoom(null);
+    if (!compact) setQuickList('loading');
+  }, [pageVisible, compact]);
+  const motionProfile = useMotionProfile();
   const toast = useToast();
   const confirmModal = useConfirm();
 
@@ -180,7 +387,18 @@ export const Chat: React.FC<Props> = ({
     }
     return null;
   });
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [{ messages, firstItemIndex: directFirstItemIndex }, setDirectList] = useState({
+    messages: [] as ChatMessage[], firstItemIndex: GROUP_FIRST_ITEM_INDEX,
+  });
+  const setMessages = useCallback((update: ChatMessage[] | ((current: ChatMessage[]) => ChatMessage[]), prepend = false) => {
+    setDirectList(current => {
+      const messages = typeof update === 'function' ? update(current.messages) : update;
+      if (!messages.length) return { messages, firstItemIndex: GROUP_FIRST_ITEM_INDEX };
+      const firstId = current.messages[0]?.id;
+      const addedBefore = prepend && firstId ? Math.max(0, messages.findIndex(message => message.id === firstId)) : 0;
+      return { messages, firstItemIndex: current.firstItemIndex - addedBefore };
+    });
+  }, []);
   const [isTyping, setIsTyping] = useState(false);
 
   // 本地置顶会话列表
@@ -221,6 +439,34 @@ export const Chat: React.FC<Props> = ({
       return [];
     }
   });
+  // 云端/其他标签页同步免打扰设置时，实时更新当前界面，避免开关被旧状态覆盖
+  useEffect(() => {
+    const apply = (groups: unknown, convs: unknown) => {
+      if (Array.isArray(groups)) setMutedGroupIds(groups as string[]);
+      if (Array.isArray(convs)) setMutedConvIds(convs as string[]);
+    };
+    const onSync = (event: Event) => {
+      const detail = (event as CustomEvent).detail || {};
+      apply(detail.groups, detail.convs);
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === 'geek_chat_muted_groups' || event.key === 'geek_chat_muted_convs') {
+        try {
+          apply(
+            JSON.parse(localStorage.getItem('geek_chat_muted_groups') || '[]'),
+            JSON.parse(localStorage.getItem('geek_chat_muted_convs') || '[]'),
+          );
+        } catch {}
+      }
+    };
+    window.addEventListener('muted-sync', onSync);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('muted-sync', onSync);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
   useEffect(() => {
     try {
       localStorage.setItem('geek_chat_muted_convs', JSON.stringify(mutedConvIds));
@@ -249,7 +495,7 @@ export const Chat: React.FC<Props> = ({
   // 发起新私聊弹窗状态
   const [isNewChatModalOpen, setIsNewChatModalOpen] = useState(false);
   // 弹窗无障碍：Esc 关闭、焦点陷阱、背景滚动锁定
-  const newChatDialogRef = useDialogA11y(isNewChatModalOpen, () => setIsNewChatModalOpen(false));
+  const newChatDialogRef = useDialogA11y(pageVisible && isNewChatModalOpen, () => setIsNewChatModalOpen(false));
   const [newChatTargetUsername, setNewChatTargetUsername] = useState('');
   const [isStartingChat, setIsStartingChat] = useState(false);
 
@@ -262,7 +508,49 @@ export const Chat: React.FC<Props> = ({
     }
     return null;
   });
-  const [groupMessages, setGroupMessages] = useState<GroupChatMessage[]>([]);
+
+  // Merely opening the recent list never selects the saved room or acknowledges its messages.
+  const quickTarget = chatTab === 'group' ? 'g:' + activeGroupId : 'c:' + activeConvId;
+  const quickSelected = compact && quickList === 'ready' && quickTarget === quickRoom &&
+    (chatTab === 'group' ? groups.some(g => g.id === activeGroupId && g.is_member) : conversations.some(c => c.id === activeConvId));
+  const isActive = pageVisible || quickSelected;
+
+  const [pendingPoll, setPendingPoll] = useState<any>(null);
+  const [pollPromptHidden, setPollPromptHidden] = useState(false);
+  useEffect(() => {
+    if (!pageVisible || !activeGroupId) { setPendingPoll(null); return; }
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const { data } = await apiClient.get(`/chat/groups/${activeGroupId}/polls`);
+        const pending = (data?.items || []).find((item: any) => !item.has_voted && !item.is_expired && !item.closed_at);
+        if (!cancelled) { setPendingPoll(pending || null); setPollPromptHidden(false); }
+      } catch { /* 忽略 */ }
+    };
+    void load();
+    const timer = window.setInterval(load, 15000);
+    const onVoted = () => void load();
+    window.addEventListener('group-poll-voted', onVoted);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener('group-poll-voted', onVoted);
+    };
+  }, [pageVisible, activeGroupId]);
+
+  const [{ messages: groupMessages, firstItemIndex: groupFirstItemIndex }, setGroupList] = useState({
+    messages: [] as GroupChatMessage[],
+    firstItemIndex: GROUP_FIRST_ITEM_INDEX,
+  });
+  const setGroupMessages = useCallback((update: GroupChatMessage[] | ((current: GroupChatMessage[]) => GroupChatMessage[]), prepend = false) => {
+    setGroupList(current => {
+      const messages = typeof update === 'function' ? update(current.messages) : update;
+      if (!messages.length) return { messages, firstItemIndex: GROUP_FIRST_ITEM_INDEX };
+      const firstId = current.messages[0]?.id;
+      const addedBefore = prepend && firstId ? Math.max(0, messages.findIndex(message => message.id === firstId)) : 0;
+      return { messages, firstItemIndex: current.firstItemIndex - addedBefore };
+    });
+  }, []);
   const [isGroupModalOpen, setIsGroupModalOpen] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupDesc, setNewGroupDesc] = useState('');
@@ -276,22 +564,21 @@ export const Chat: React.FC<Props> = ({
   const [membersModalTab, setMembersModalTab] = useState<'members' | 'requests'>('members');
   // 专业版门户：宽屏控制台 + 终端日志伪装 + 右侧折叠群成员看板
   const [portalMode] = usePortalMode();
-  const isPro = portalMode === 'pro';
+  const isPro = !compact && portalMode === 'pro';
 
   // 专业版专属：全屏沉浸工作台 + 六大工作软件摸鱼伪装。
   // 这些状态只在 isPro 时被读取，经典版既不渲染相关 UI 也不注册快捷键。
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [stealthTheme, setStealthTheme] = useState<StealthTheme>('normal');
   useEffect(() => {
-    if (!isPro) return;
+    if (!isPro || !isActive) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === 'F11') {
         e.preventDefault();
         setIsFullscreen((v) => !v);
       } else if (e.key === 'Escape') {
-        // 伪装层自己也监听 Esc，这里重复设 normal 是幂等的
-        if (stealthTheme !== 'normal') setStealthTheme('normal');
-        else if (isFullscreen) setIsFullscreen(false);
+        if (stealthTheme === 'normal' && isFullscreen) setIsFullscreen(false);
       } else if (e.altKey && e.key >= '1' && e.key <= '6') {
         // 从聊天工作台直接一键进入对应伪装皮肤（伪装层内切换由组件自己处理）
         const map: Record<string, StealthTheme> = {
@@ -304,7 +591,7 @@ export const Chat: React.FC<Props> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isPro, isFullscreen, stealthTheme]);
+  }, [isPro, isActive, isFullscreen, stealthTheme]);
   const [stealthMode, setStealthMode] = useState(() => {
     try { return localStorage.getItem('geek_chat_stealth_mode') === 'true'; } catch { return false; }
   });
@@ -315,6 +602,32 @@ export const Chat: React.FC<Props> = ({
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   const stealth = isPro && stealthMode;
+  const [savingCards, setSavingCards] = useState(false);
+  const cardMode: CardMode = user?.plain_chat_cards ? 'plain' : user?.compact_chat_cards ? 'compact' : 'normal';
+  const cardModePicker = user && chatTab === 'group' && (
+    <CustomDropdown ariaLabel="群聊卡片显示方式" size="xs" value={stealth ? 'plain' : cardMode} disabled={savingCards || stealth}
+      options={[
+        { value: 'normal', label: '标准模式', description: '完整卡片和插画' },
+        { value: 'compact', label: '简洁模式', description: '缩小卡片，精简摘要' },
+        { value: 'plain', label: '纯文字模式', description: '文字摘要，点击查看' },
+      ]}
+      icon={savingCards ? <Loader2 size={14} className="animate-spin" /> : <Layers size={14} />}
+      onChange={async (mode: CardMode) => {
+        if (mode === cardMode || savingCards) return;
+        setSavingCards(true);
+        try {
+          const compact = mode === 'compact';
+          const plain = mode === 'plain';
+          const { data } = await apiClient.put('/users/me/privacy', { compact_chat_cards: compact, plain_chat_cards: plain });
+          if (data.compact_chat_cards !== compact || data.plain_chat_cards !== plain) throw new Error('Preference not saved');
+          onCardModeChange(user.id, mode);
+        } catch {
+          toast.error('卡片显示方式保存失败，请重试');
+        } finally {
+          setSavingCards(false);
+        }
+      }} />
+  );
   const toggleStealthMode = () => setStealthMode((v) => {
     try { localStorage.setItem('geek_chat_stealth_mode', String(!v)); } catch { /* 忽略 */ }
     return !v;
@@ -340,11 +653,12 @@ export const Chat: React.FC<Props> = ({
   const [badgeBusy, setBadgeBusy] = useState(false);
   type GroupLevelProgress = { level: number; total: number; in_level: number; need: number };
   type GroupLevelBoard = {
-    items: { user_id: string; rank: number; nickname: string; group_level: number; group_exp: number; badge_name: string; badge_id: number; progress: GroupLevelProgress }[];
+    items: { user_id: string; rank: number; nickname: string; group_level: number; group_exp: number; badge_name: string; badge_kind?: 'special' | 'level'; progress: GroupLevelProgress }[];
     my_progress: GroupLevelProgress | null;
   };
   const [levelBoard, setLevelBoard] = useState<GroupLevelBoard | null>(null);
   const [levelBoardError, setLevelBoardError] = useState(false);
+  const levelBoardCache = useRef<{ request: ConversationRequest; at: number; tick: number; data: GroupLevelBoard } | null>(null);
   // 群经验变化后（玩游戏/发言升级）让已打开的等级榜重新拉一次
   const [levelBoardTick, setLevelBoardTick] = useState(0);
   const [actionBusy, setActionBusy] = useState(false);
@@ -356,15 +670,28 @@ export const Chat: React.FC<Props> = ({
   const [checkinDraft, setCheckinDraft] = useState<{ text: string; times_per_day: number; exp: number; daily_exp_cap: number; slots: CheckinSlot[] }>(
     { text: 'hhh', times_per_day: 3, exp: 10, daily_exp_cap: 10, slots: [] },
   );
+  const [checkinReadyRoom, setCheckinReadyRoom] = useState<string | null>(null);
+  const lastQuickCheckin = useRef(0);
+  const [diceBusy, setDiceBusy] = useState(false);
+  const diceRequestInFlight = useRef(false);
   const [showCheckinConfig, setShowCheckinConfig] = useState(false);
+  const memberActionDialogRef = useDialogA11y(pageVisible && Boolean(memberAction), () => setMemberAction(null), 150);
+  const levelBoardDialogRef = useDialogA11y(pageVisible && showLevelBoard, () => setShowLevelBoard(false), 150);
+  const checkinConfigDialogRef = useDialogA11y(pageVisible && showCheckinConfig, () => setShowCheckinConfig(false), 150);
   // 成语接龙 / 每日求签 / 群投票
-  const [activityKind, setActivityKind] = useState<'chain' | 'poll' | 'feihua' | 'draw' | null>(null);
+  const [activityKind, setActivityKind] = useState<GameDockKind | 'poll' | null>(null);
+  useTrafficView(pageVisible ? `/view/chat/${chatTab === 'group' ? 'group' : 'private'}` : null);
+  useTrafficView(pageVisible && chatTab === 'group' && activityKind
+    ? activityKind === 'poll' ? '/view/chat/poll' : `/game/group/${activityKind}` : null);
+  const [undercoverOpenSeq, setUndercoverOpenSeq] = useState(0);
+  const [viewedUndercoverId, setViewedUndercoverId] = useState<string | null>(null);
   const [activityTargetId, setActivityTargetId] = useState<string | null>(null);
-  const openActivity = (kind: 'chain' | 'poll' | 'feihua' | 'draw') => {
+  const openActivity = (kind: GameDockKind | 'poll') => {
     setActivityTargetId(null);
     setActivityKind(kind);
   };
   const openDockGame = (kind: GameDockKind, id?: string) => {
+    if (kind === 'undercover' && id) setUndercoverOpenSeq((seq) => seq + 1);
     setActivityTargetId(id ?? null);
     setActivityKind(kind);
   };
@@ -372,8 +699,7 @@ export const Chat: React.FC<Props> = ({
   const [chainTick, setChainTick] = useState(0);
   // 飞花令进度信号：feihua_update 推送后让面板重拉诗句流与榜单
   const [feihuaTick, setFeihuaTick] = useState(0);
-  const [fortune, setFortune] = useState<FortuneResult | null>(null);
-  const [fortuneBusy, setFortuneBusy] = useState(false);
+  const [fortuneView, setFortuneView] = useState<string | null>(null);
   // 成员管理搜索（本地过滤）+ 邀请入群联想（/users/search，用户名与唯一 ID 都能搜）
   const [memberQuery, setMemberQuery] = useState('');
   const [inviteCandidates, setInviteCandidates] = useState<any[]>([]);
@@ -391,8 +717,8 @@ export const Chat: React.FC<Props> = ({
 
   // 群资料与公告编辑状态 (群主/管理员)
   const [isEditGroupModalOpen, setIsEditGroupModalOpen] = useState(false);
-  const membersDialogRef = useDialogA11y(isMembersModalOpen, () => setIsMembersModalOpen(false));
-  const editGroupDialogRef = useDialogA11y(isEditGroupModalOpen, () => setIsEditGroupModalOpen(false));
+  const membersDialogRef = useDialogA11y(pageVisible && isMembersModalOpen, () => setIsMembersModalOpen(false));
+  const editGroupDialogRef = useDialogA11y(pageVisible && isEditGroupModalOpen, () => setIsEditGroupModalOpen(false));
   const [editGroupName, setEditGroupName] = useState('');
   const [editGroupDesc, setEditGroupDesc] = useState('');
   const [editGroupAvatar, setEditGroupAvatar] = useState('');
@@ -408,7 +734,7 @@ export const Chat: React.FC<Props> = ({
   const [announcementDraft, setAnnouncementDraft] = useState('');
   const [announcementPublishing, setAnnouncementPublishing] = useState(false);
   const [confirmingAnnouncementId, setConfirmingAnnouncementId] = useState<string | null>(null);
-  const announcementDialogRef = useDialogA11y(announcementHistoryOpen, () => setAnnouncementHistoryOpen(false));
+  const announcementDialogRef = useDialogA11y(pageVisible && announcementHistoryOpen, () => setAnnouncementHistoryOpen(false));
   const [mentionAllQuota, setMentionAllQuota] = useState<{ limit: number; used: number; remaining: number; can_use: boolean } | null>(null);
 
   // @ 艾特提及自动补全状态
@@ -431,21 +757,23 @@ export const Chat: React.FC<Props> = ({
   const [lightboxImg, setLightboxImg] = useState<string | null>(null);
 
   // 当前会话的所有图片（按消息顺序）：大图查看器据此左右切换与定位回原消息
+  const lightboxOpen = Boolean(lightboxImg);
   const chatImages = useMemo(() => {
+    if (!lightboxOpen) return [];
     const list: { url: string; msgId: string }[] = [];
     const source: { id: string; content: string; is_recalled?: boolean }[] =
       chatTab === 'group' ? (groupMessages as any) : (messages as any);
     for (const m of source) {
       if (m.is_recalled) continue;
-      const urls = (m.content || '').match(IMG_IN_TEXT_RE_G) || [];
+      const urls = ((m.content || '').match(IMG_IN_TEXT_RE_G) || []).filter(isChatUpload);
       for (const u of urls) list.push({ url: u, msgId: m.id });
     }
     return list;
-  }, [chatTab, groupMessages, messages]);
+  }, [chatTab, groupMessages, messages, lightboxOpen]);
 
   const lightboxIndex = lightboxImg
-    ? Math.max(0, chatImages.findIndex((x) => x.url === lightboxImg))
-    : 0;
+    ? chatImages.findIndex((x) => x.url === lightboxImg)
+    : -1;
   // 点头像看大图（群头像在会话头部，个人头像在成员/资料卡片）
   const [avatarPreview, setAvatarPreview] = useState<{ src: string; name: string } | null>(null);
 
@@ -453,29 +781,102 @@ export const Chat: React.FC<Props> = ({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchLoading, setSearchLoading] = useState(false);
-  const [searchResults, setSearchResults] = useState<any[]>([]);
+  const searchTicket = useRef(0);
+  const [searchOutcome, setSearchOutcome] = useState<{ query: string; error?: string } | null>(null);
+  const [searchResults, setSearchResults] = useState<(HistoryRow & { room_id?: string })[]>([]);
+  const [sender, setSender] = useState('');
+  const [dayFrom, setDayFrom] = useState('');
+  const [dayUntil, setDayUntil] = useState('');
+  const [searchKind, setSearchKind] = useState<'all' | 'image' | 'link'>('all');
+  const [searchPage, setSearchPage] = useState(0);
+  const [hasOlder, setHasOlder] = useState(false);
+  const searchCursors = useRef<string[]>([]);
+  const searchRequest = useRef<AbortController | null>(null);
+  const retryPage = useRef(0);
+  const searchList = useRef<HTMLDivElement>(null);
+  const grouped = chatTab === 'group';
+  const invalidDates = grouped && !!dayFrom && !!dayUntil && dayFrom > dayUntil;
+  const hasFilter = grouped && !!(sender.trim() || dayFrom || dayUntil || searchKind !== 'all');
+  const cancelSearch = () => {
+    searchTicket.current++;
+    searchRequest.current?.abort();
+    searchRequest.current = null;
+    setSearchLoading(false);
+  };
+  const closeSearch = () => {
+    cancelSearch();
+    setSearchOpen(false);
+  };
+  const resetSearch = () => {
+    cancelSearch();
+    setSearchOutcome(null);
+    setSearchPage(0);
+    setHasOlder(false);
+    setSearchResults([]);
+    searchCursors.current = [];
+  };
+  const clearSearchFilters = () => {
+    setSender(''); setDayFrom(''); setDayUntil(''); setSearchKind('all'); resetSearch();
+  };
   // @我 的消息
   const [mentionsOpen, setMentionsOpen] = useState(false);
   const [mentionsLoading, setMentionsLoading] = useState(false);
   const [mentionList, setMentionList] = useState<any[]>([]);
 
-  const runSearch = async () => {
+  const runSearch = async (page = 0) => {
     const q = searchQuery.trim();
-    const request = chatTab === 'group' ? groupRequestRef.current : directRequestRef.current;
-    if (!q || !request) return;
+    const request = grouped ? groupRequestRef.current : directRequestRef.current;
+    if ((!q && !hasFilter) || !request || searchLoading || invalidDates) return;
+    const pageSize = 30;
+    const beforeId = page > 0 ? searchCursors.current[page - 1] : undefined;
     const { signal } = request.controller;
-    const scope = chatTab === 'group' ? 'groups' : 'conversations';
+    if (signal.aborted || (page > 0 && !beforeId)) return;
+    searchRequest.current?.abort();
+    const task = new AbortController();
+    searchRequest.current = task;
+    const cancel = () => task.abort();
+    signal.addEventListener('abort', cancel, { once: true });
+    const ticket = ++searchTicket.current;
+    const scope = grouped ? 'groups' : 'conversations';
+    const params = { q, limit: pageSize + 1, before_id: beforeId, ...(grouped ? {
+      sender: sender.trim() || undefined, day_from: dayFrom || undefined,
+      day_until: dayUntil || undefined, kind: searchKind,
+    } : {}) };
+    const isCurrent = () =>
+      ticket === searchTicket.current && request === (grouped ? groupRequestRef.current : directRequestRef.current);
+    retryPage.current = page;
     setSearchLoading(true);
     try {
-      const res = await apiClient.get(`/chat/${scope}/${request.id}/messages/search`, { signal, params: { q, limit: 30 } });
-      if (!signal.aborted) setSearchResults(Array.isArray(res.data) ? res.data : []);
-    } catch {
-      if (!signal.aborted) {
-        setSearchResults([]);
-        toast.error('搜索失败，请稍后重试');
+      const res = await apiClient.get('/chat/' + scope + '/' + request.id + '/messages/search', { signal: task.signal, params });
+      if (task.signal.aborted || !isCurrent()) return;
+      const matches = Array.isArray(res.data) ? res.data : [];
+      const rows = matches.slice(0, pageSize);
+      searchCursors.current.length = page;
+      if (rows.length) searchCursors.current.push(rows[rows.length - 1].id);
+      setSearchResults(rows);
+      setSearchPage(page);
+      setHasOlder(matches.length > pageSize);
+      setSearchOutcome({ query: q });
+      if (searchList.current) searchList.current.scrollTop = 0;
+    } catch (error: any) {
+      if (!task.signal.aborted && isCurrent()) {
+        const changed = error?.response?.status === 409;
+        if (changed) {
+          retryPage.current = 0;
+          searchCursors.current = [];
+          setSearchPage(0);
+          setSearchResults([]);
+          setHasOlder(false);
+        }
+        setSearchOutcome({ query: q, error: changed ? '记录已变化 · 从头查找' : '搜索失败 · 重试' });
+        if (searchList.current) searchList.current.scrollTop = 0;
       }
     } finally {
-      if (!signal.aborted) setSearchLoading(false);
+      signal.removeEventListener('abort', cancel);
+      if (isCurrent()) {
+        searchRequest.current = null;
+        setSearchLoading(false);
+      }
     }
   };
 
@@ -494,22 +895,38 @@ export const Chat: React.FC<Props> = ({
   };
 
   // 跳到某条消息：同群直接滚动高亮，其他群先切过去
-  const jumpToSearchResult = (roomId: string, msgId: string) => {
-    setSearchOpen(false);
-    setMentionsOpen(false);
-    if (roomId && roomId !== activeGroupId) {
-      setChatTab('group');
-      setActiveGroupId(roomId);
-    }
-    window.setTimeout(() => {
-      const el = document.querySelector(`[data-msg-id="${msgId}"]`);
-      if (el) {
-        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        setActiveMsgId(msgId);
-      } else {
-        toast.info('这条消息较早，可能还没加载，请向上翻找');
+  type HistoryRow = { id: string; content: string; sender_username: string; sender_nickname?: string; created_at: string; msg_type?: string };
+  const [historyWindow, setHistoryWindow] = useState<{ id: string; rows: HistoryRow[] } | null>(null);
+  const historyRequest = useRef<AbortController | null>(null);
+  const historyAnchor = useRef<HTMLLIElement>(null);
+  const closeHistory = () => {
+    historyRequest.current?.abort();
+    setHistoryWindow(null);
+  };
+  useLayoutEffect(() => {
+    historyAnchor.current?.scrollIntoView({ block: 'center' });
+  }, [historyWindow]);
+  const jumpToSearchResult = async (roomId: string, msgId: string) => {
+    const target = roomId || activeConvId;
+    if (!target) return;
+    historyRequest.current?.abort();
+    const controller = new AbortController();
+    historyRequest.current = controller;
+    setHistoryWindow({ id: msgId, rows: [] });
+    try {
+      const { data } = await apiClient.get<HistoryRow[]>(`/chat/${roomId ? 'groups' : 'conversations'}/${target}/messages/search`, {
+        params: { around_id: msgId }, signal: controller.signal,
+      });
+      if (!controller.signal.aborted) {
+        if (!data.some(row => row.id === msgId)) throw new Error('missing');
+        setHistoryWindow({ id: msgId, rows: data });
       }
-    }, 700);
+    } catch {
+      if (!controller.signal.aborted) {
+        setHistoryWindow(null);
+        toast.error('无法载入原消息，请刷新后重试');
+      }
+    }
   };
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   type ComposerState = {
@@ -518,19 +935,17 @@ export const Chat: React.FC<Props> = ({
     pendingImageUrl?: string | null;
     pendingImageUploading?: boolean;
     uploadPercent?: number;
-    isSending?: boolean;
   };
   const [composerStates, setComposerStates] = useState<Record<string, ComposerState>>({});
   const draftKey = chatTab === 'group' ? `g:${activeGroupId ?? ''}` : `c:${activeConvId ?? ''}`;
   const { composerExpanded = false, replyTarget = null, pendingImageUrl = null,
-    pendingImageUploading = false, uploadPercent = 0, isSending = false } = composerStates[draftKey] ?? {};
+    pendingImageUploading = false, uploadPercent = 0 } = composerStates[draftKey] ?? {};
   const updateComposer = (update: Partial<ComposerState>) => {
     setComposerStates((prev) => ({ ...prev, [draftKey]: { ...prev[draftKey], ...update } }));
   };
   const setComposerExpanded = (composerExpanded: boolean) => updateComposer({ composerExpanded });
   const setReplyTarget = (replyTarget: ComposerState['replyTarget']) => updateComposer({ replyTarget });
   const setPendingImageUrl = (pendingImageUrl: string | null) => updateComposer({ pendingImageUrl });
-  const setIsSending = (isSending: boolean) => updateComposer({ isSending });
   const currentDraftKeyRef = useRef(draftKey);
   useLayoutEffect(() => { currentDraftKeyRef.current = draftKey; }, [draftKey]);
   const inputText = drafts[draftKey] ?? '';
@@ -565,9 +980,9 @@ export const Chat: React.FC<Props> = ({
   const [isWsConnected, setIsWsConnected] = useState(false);
 
   const groupsRef = useRef(groups);
-  useEffect(() => { groupsRef.current = groups; }, [groups]);
+  useLayoutEffect(() => { groupsRef.current = groups; }, [groups]);
+  const firstUnreadAtEntryRef = useRef<string | null>(null);
   const groupPageRef = useRef(0);
-  const unreadAtEntryRef = useRef(0);
   const [unreadAtEntry, setUnreadAtEntry] = useState(0);
   const [showBackToBottom, setShowBackToBottom] = useState(false);
   // 与 showBackToBottom 同步的 ref：滚动回调里需要判断「刚离开底部 / 刚回到底部」这一瞬间
@@ -579,11 +994,17 @@ export const Chat: React.FC<Props> = ({
   const [loadingGroupHistory, setLoadingGroupHistory] = useState(false);
   const groupCursorRef = useRef<GroupHistoryCursor | null>(null);
   const hasMoreGroupHistoryRef = useRef(false);
-  const groupRequestRef = useRef<ConversationRequest | null>(null);
+  const recentGroupEvents = useRef(new Set<string>());
+  const groupRequestRef = useRef<GroupRequest | null>(null);
+  const memberLoad = useRef<{ request: ConversationRequest; at: number; pending?: Promise<void>; refreshAfter?: boolean } | null>(null);
   const directRequestRef = useRef<ConversationRequest | null>(null);
   const groupLoadLockRef = useRef<ConversationRequest | null>(null);
   const directLoadLockRef = useRef<ConversationRequest | null>(null);
   const directHistoryRevisionRef = useRef(0);
+  const directMessagesRef = useRef<ChatMessage[]>([]);
+  const directPreviewRef = useRef<ChatPreview<ChatMessage> | null>(null);
+  const groupPreviewRef = useRef<ChatPreview<GroupChatMessage> | null>(null);
+  useLayoutEffect(() => { directMessagesRef.current = messages; }, [messages]);
   const recalledMessagesRef = useRef(new Set<string>());
   // 撤回前的原文：QQ 风格「重新编辑」需要把原文回填到输入框。
   // 撤回事件只带消息 id，所以在本地替换成「已撤回」之前先把内容记下来。
@@ -594,19 +1015,164 @@ export const Chat: React.FC<Props> = ({
     recalledOriginalsRef.current.set(msgId, text);
   }, []);
 
-  const pendingSendsRef = useRef(new Map<string, { draftKey: string; restoreDraft: () => void }>());
+  const [outgoing, setOutgoing] = useState<Record<string, OutgoingMessage>>({});
+  const sendingIds = useRef(new Set<string>());
+  const clearOutgoing = useCallback((id: string) => {
+    setOutgoing((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
 
   const activeConvIdRef = useRef<string | null>(null);
   const activeGroupIdRef = useRef<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<any>(null);
+  const socketCloseTimer = useRef<number | null>(null);
   const reconnectAttemptsRef = useRef<number>(0);
   // 最后一次收到 pong 的时间：用于检测"半开连接"（NAT 超时后界面仍显示已连接）
   const lastPongRef = useRef<number>(Date.now());
   const isDestroyedRef = useRef<boolean>(false);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
   // 只有用户停留在底部附近时才自动滚动，向上翻历史时不再被新消息/输入中提示强行拽回底部
-  const isAtBottomRef = useRef(true);
+  const conversationKey = isActive && !stealth ? (chatTab === 'group' ? activeGroupId : activeConvId) : null;
+  const conversationPanel = usePanelChange(conversationKey, chatTabOrder, chatTab);
+  const { mark: markMessage, mount: enterMessage } = useEntryMotion(conversationKey);
+  const messageMenuOpen = useRef(false);
+  const groupMessagesRef = useRef<GroupChatMessage[]>([]);
+  const showGroupLatest = useCallback(() => {
+    if (showBackToBottomRef.current) return;
+    showBackToBottomRef.current = true;
+    setShowBackToBottom(true);
+  }, []);
+  const onGroupBottom = useCallback(() => {
+    queueVisibleRead();
+    if (!showBackToBottomRef.current) return;
+    showBackToBottomRef.current = false;
+    setShowBackToBottom(false);
+    setNewMessagesWhileAway(0);
+  }, []);
+  const {
+    list: groupVirtuosoRef, scroller: groupScrollRef, following: groupFollowing,
+    leave: markGroupAway, latest: groupLatest, sync: syncGroupBottom, bind: bindGroupScroller, events: groupEvents,
+  } = useGroupScroll(
+    isActive && chatTab === 'group' ? activeGroupId : null,
+    groupMessages.at(-1)?.id, showGroupLatest, onGroupBottom, messageMenuOpen,
+  );
+  // The private timeline uses the same measured window and input-aware bottom-follow
+  // behavior as groups. Older pages adjust firstItemIndex instead of measuring every row.
+  const {
+    list: directVirtuosoRef, scroller: convScrollRef, following: directAtBottomRef,
+    leave: markDirectAway, latest: directLatest, sync: syncDirectBottom,
+    bind: bindDirectScroller, events: directEvents,
+  } = useGroupScroll(
+    isActive && chatTab === 'direct' && activeConvId ? (user?.id || '') + ':' + activeConvId : null,
+    messages.at(-1)?.id, showGroupLatest, onGroupBottom, messageMenuOpen,
+  );
+  const restoreDirectPrepend = useRef<(() => void) | null>(null);
+  const pendingDirectReading = useRef<{ key: string; id: string; offset: number } | null>(null);
+  const directAnchor = useDirectMediaAnchor(convScrollRef, directAtBottomRef,
+    isActive && chatTab === 'direct' && activeConvId ? (user?.id || '') + ':' + activeConvId : null, syncDirectBottom);
+  const restoreDirectReading = useCallback(() => {
+    const saved = pendingDirectReading.current;
+    if (!saved || !pageVisible || saved.key !== draftKey || !convScrollRef.current?.clientHeight) return false;
+    pendingDirectReading.current = null;
+    markDirectAway();
+    directAnchor.restoreAt(saved.id, saved.offset, id => {
+      const index = directMessagesRef.current.findIndex(message => message.id === id);
+      if (index >= 0) directVirtuosoRef.current?.scrollToIndex({ index, align: 'start', behavior: 'auto' });
+    });
+    return true;
+  }, [pageVisible, draftKey, convScrollRef, directVirtuosoRef, markDirectAway, directAnchor.restoreAt]);
+  const bindDirectTimeline = useCallback((node: HTMLElement | Window | null) => {
+    directAnchor.cancel();
+    bindDirectScroller(node);
+    if (node) {
+      directAnchor.capture();
+      // A virtual scroller can bind after its parent's layout effect. Keep
+      // the requested reading anchor until the actual new viewport exists.
+      restoreDirectReading();
+    }
+  }, [bindDirectScroller, directAnchor.cancel, directAnchor.capture, restoreDirectReading]);
+  const directHeightChanged = useCallback(() => {
+    if (!restoreDirectReading()) directAnchor.totalHeightChanged();
+  }, [restoreDirectReading, directAnchor.totalHeightChanged]);
+  const directTimelineEvents = {
+    ...directEvents,
+    onScroll(event: React.UIEvent<HTMLDivElement>) {
+      directEvents.onScroll(event); directAnchor.capture();
+    },
+    onWheel(event: React.WheelEvent<HTMLDivElement>) {
+      directAnchor.reset(); directEvents.onWheel(event);
+    },
+    onTouchStart(event: React.TouchEvent<HTMLDivElement>) {
+      directAnchor.reset(); directEvents.onTouchStart(event);
+    },
+    onTouchMove(event: React.TouchEvent<HTMLDivElement>) {
+      directAnchor.reset(); directEvents.onTouchMove(event);
+    },
+    onPointerDown(event: React.PointerEvent<HTMLDivElement>) {
+      directAnchor.reset(); directEvents.onPointerDown(event);
+    },
+    onKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+      directAnchor.reset(); directEvents.onKeyDown(event);
+    },
+  };
+  const readTimer = useRef<number | null>(null);
+  const queueVisibleRead = useCallback(() => {
+    if (document.hidden || readTimer.current !== null) return;
+    const group = groupRequestRef.current;
+    const request = group || directRequestRef.current;
+    const visible = () => {
+      if (messageMenuOpen.current) return false;
+      if (!group) return directAtBottomRef.current && atGroupBottom(convScrollRef.current);
+      if (!groupPageRef.current || group.syncing || group.resyncPending) return false;
+      return groupFollowing.current && atGroupBottom(groupScrollRef.current);
+    };
+    if (!request?.needsRead || !visible()) return;
+    readTimer.current = window.setTimeout(() => {
+      readTimer.current = null;
+      if (document.hidden || !visible() || request.controller.signal.aborted || !request.needsRead) return;
+      const through = group ? groupMessagesRef.current.at(-1)?.id : undefined;
+      if (group && !through) return;
+      const path = group ? '/chat/groups/' : '/chat/conversations/';
+      request.needsRead = false;
+      apiClient.post(path + request.id + '/read', null, {
+        signal: request.controller.signal,
+        params: through ? { through_message_id: through } : undefined,
+      })
+        .then(() => {
+          if (request.controller.signal.aborted || request.needsRead || document.hidden || !visible()) return;
+          if (group) setGroups(items => items.map(item => item.id === request.id && item.unread_count
+            ? { ...item, unread_count: 0, first_unread_message_id: null } : item));
+          else setConversations(items => items.map(item => item.id === request.id && item.unread_count
+            ? { ...item, unread_count: 0 } : item));
+        })
+        .catch(() => { if (!request.controller.signal.aborted) request.needsRead = true; });
+    }, 160);
+  }, []);
+  // Keep receiving messages while an action is open. Never recycle a selected
+  // row just to follow the tail, or acknowledge a new message before it is seen.
+  const holdTimeline = useCallback(() => {
+    messageMenuOpen.current = true;
+    const group = groupRequestRef.current;
+    const request = group || directRequestRef.current;
+    return () => {
+      messageMenuOpen.current = false;
+      if (!request || request.controller.signal.aborted) return;
+      if (group) {
+        syncGroupBottom();
+      } else {
+        syncDirectBottom();
+      }
+    };
+  }, [syncDirectBottom, syncGroupBottom]);
+  const cancelQueuedRead = () => {
+    if (readTimer.current === null) return;
+    window.clearTimeout(readTimer.current);
+    readTimer.current = null;
+  };
   // 移动端软键盘弹出时 visualViewport 会变矮，用它同步收缩聊天容器，避免输入区被遮挡
   const [vvHeight, setVvHeight] = useState<number | null>(null);
   const typingTimerRef = useRef<any>(null);
@@ -615,23 +1181,45 @@ export const Chat: React.FC<Props> = ({
   // 表情面板锚点：贴着点开的那个表情按钮弹出
   const emojiAnchorRef = useRef<HTMLElement | null>(null);
   const mentionPopoverRef = useRef<HTMLDivElement>(null);
-  const groupScrollRef = useRef<HTMLDivElement>(null);
-  const convScrollRef = useRef<HTMLDivElement>(null);
-  // 首次加载/切会话时需要"无动画直接贴到底部"：标记后由 useLayoutEffect 在绘制前完成
-  // 贴底时间窗：进入会话/切会话/自己发消息后的一小段时间内，
-  // 每次渲染都贴底。用时间窗而不是布尔标记，是因为消息是分几次渲染进来的
-  // （空列表 → 50 条 → 头像图片加载），布尔标记会在第一次渲染就被消费掉，
-  // 等数据真正填满时已经不再贴底，表现就是"进群后停在半空中"。
-  const stickUntilRef = useRef(0);
-  // 向上加载历史时的位置快照：加载完成后据此把阅读位置挪回原处
-  const historyRestoreRef = useRef<{ top: number; height: number } | null>(null);
-  // 程序化滚动（贴底/位置还原）会触发 onScroll，此时不能当成"用户滑到顶部"，
-  // 否则刚进群就会误触发一次历史加载，列表被拉长后又停在中间
-  const programmaticScrollAtRef = useRef(0);
-  // 上一次的 scrollTop：内容变高时浏览器也会派发 scroll 事件，
-  // 但此时 scrollTop 并没有变化，不能据此判定"用户爬楼了"
-  const lastScrollTopRef = useRef(0);
+  const confirmedOutgoing = useMemo(() => {
+    const ids = new Set<string>();
+    for (const list of [messages, groupMessages]) {
+      for (const item of list) {
+        if (item.client_msg_id && item.sender_id === user?.id) ids.add(item.client_msg_id);
+      }
+    }
+    return ids;
+  }, [messages, groupMessages, user?.id]);
+  useEffect(() => {
+    const settled = Object.keys(outgoing).filter((id) => confirmedOutgoing.has(id));
+    settled.forEach(clearOutgoing);
+  }, [outgoing, confirmedOutgoing, clearOutgoing]);
+  const displayedGroupMessages = useMemo(() => [
+    ...groupMessages,
+    ...Object.values(outgoing).flatMap((item) => item.kind === 'group' && item.target === activeGroupId &&
+      item.message.sender_id === user?.id && !confirmedOutgoing.has(item.id) ? [item.message] : []),
+  ], [groupMessages, outgoing, activeGroupId, user?.id, confirmedOutgoing]);
+  const displayedMessages = useMemo(() => [
+    ...messages,
+    ...Object.values(outgoing).flatMap((item) => item.kind === 'direct' && item.target === activeConvId &&
+      item.message.sender_id === user?.id && !confirmedOutgoing.has(item.id) ? [item.message] : []),
+  ], [messages, outgoing, activeConvId, user?.id, confirmedOutgoing]);
+  useLayoutEffect(() => {
+    groupMessagesRef.current = groupMessages;
+    if (isActive && chatTab === 'group') syncGroupBottom();
+  }, [groupMessages, displayedGroupMessages, chatTab, isActive, syncGroupBottom]);
+  useLayoutEffect(() => {
+    if (isActive && chatTab === 'direct') {
+      const restore = restoreDirectPrepend.current;
+      restoreDirectPrepend.current = null;
+      restore?.();
+      syncDirectBottom();
+    }
+  }, [displayedMessages, replyTarget, chatTab, isActive, syncDirectBottom]);
   const [loadingMessages, setLoadingMessages] = useState(false);
+  const [messageLoadError, setMessageLoadError] = useState(false);
+  const [hasMoreDirect, setHasMoreDirect] = useState(false);
+  const [loadingDirectHistory, setLoadingDirectHistory] = useState(false);
   const typingSentAtRef = useRef<number>(0);
   const resyncRef = useRef<() => void>(() => {});
   // 回前台补数据的节流时间戳（focus/visibility/online 会连续触发，避免重复整页刷新）
@@ -669,6 +1257,32 @@ export const Chat: React.FC<Props> = ({
   const onClearInitialGroupIdRef = useRef(onClearInitialGroupId);
   const toastRef = useRef(toast);
   const userIdRef = useRef(user?.id);
+  const notifyPrefs = useRef(user?.notification_prefs);
+  notifyPrefs.current = user?.notification_prefs;
+  const seenLevelUpsRef = useRef(new Map<string, number>());
+  const lastFireworkAtRef = useRef<number | null>(null);
+  const [levelFirework, setLevelFirework] = useState<{ roomId: string; userId: string } | null>(null);
+
+  const celebrateGroupLevelUp = useCallback((roomId: string, level: number) => {
+    const userId = userIdRef.current;
+    if (!userId || !Number.isInteger(level) || level <= 1) return false;
+    const key = JSON.stringify([userId, roomId]);
+    if (level <= (seenLevelUpsRef.current.get(key) ?? 1)) return false;
+    seenLevelUpsRef.current.set(key, level);
+    const now = performance.now();
+    if (!document.hidden && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      && (lastFireworkAtRef.current === null || now - lastFireworkAtRef.current >= LEVEL_FIREWORK_MS)) {
+      lastFireworkAtRef.current = now;
+      setLevelFirework({ roomId, userId });
+    }
+    return true;
+  }, []);
+
+  useEffect(() => {
+    if (!levelFirework) return;
+    const timer = window.setTimeout(() => setLevelFirework(null), LEVEL_FIREWORK_MS);
+    return () => window.clearTimeout(timer);
+  }, [levelFirework]);
 
   useEffect(() => {
     onUnreadChangeRef.current = onUnreadChange;
@@ -779,6 +1393,7 @@ export const Chat: React.FC<Props> = ({
   }, [groupMembers]);
   // 群聊列表：置顶的排最前，其余按最近消息时间倒序
   const sortedGroups = useMemo(() => {
+    if (!isActive) return [];
     const pinned = new Set(pinnedGroupIds);
     return [...groups].sort((a, b) => {
       const ap = pinned.has(a.id) ? 1 : 0;
@@ -788,10 +1403,11 @@ export const Chat: React.FC<Props> = ({
       const bt = b.last_message_at ? new Date(b.last_message_at).getTime() : 0;
       return bt - at;
     });
-  }, [groups, pinnedGroupIds]);
+  }, [groups, pinnedGroupIds, isActive]);
 
   // 排序后的会话列表 (置顶排在最前)：输入框每次按键都会重渲染，必须 memo
   const sortedConversations = useMemo(() => {
+    if (!isActive) return [];
     const pinnedSet = new Set(pinnedConvIds);
     return [...conversations].sort((a, b) => {
       const aPinned = pinnedSet.has(a.id);
@@ -805,7 +1421,284 @@ export const Chat: React.FC<Props> = ({
       if (bUnread > 0 && aUnread === 0) return 1;
       return new Date(b.last_message_at).getTime() - new Date(a.last_message_at).getTime();
     });
-  }, [conversations, pinnedConvIds]);
+  }, [conversations, pinnedConvIds, isActive]);
+
+  const receiveMessage = useCallback((event: MessageEvent) => {
+        if (wsRef.current !== event.currentTarget) return;
+        try {
+          const data = JSON.parse(event.data);
+
+          if (data.type === 'pong') {
+            lastPongRef.current = Date.now();
+            return;
+          }
+
+          // 你画我猜：画布变化只推轻量事件，打开画板的客户端自己去拉一次最新状态
+          if (data.type === 'draw_update') {
+            window.dispatchEvent(new CustomEvent('geek:draw-update', { detail: data }));
+            return;
+          }
+          if (data.type === 'undercover_update') {
+            window.dispatchEvent(new CustomEvent('geek:undercover-update', { detail: data }));
+            return;
+          }
+          if (data.type === 'undercover_match_updated' || data.type === 'undercover_match_notice') {
+            window.dispatchEvent(new CustomEvent('geek:undercover-match', { detail: data }));
+            return;
+          }
+
+          if (data.type === 'chain_update' || data.type === 'feihua_update') {
+            window.dispatchEvent(new CustomEvent('geek:group-game-update', { detail: data }));
+          }
+
+          // 1. 私聊消息
+          if (data.type === 'new_msg' || data.type === 'new_message') {
+            const isCurrentConv = data.conversation_id != null && data.conversation_id === directRequestRef.current?.id;
+            const newMsg: ChatMessage = data.message || {
+              id: data.msg_id,
+              conversation_id: data.conversation_id,
+              sender_id: data.sender_id,
+              msg_type: 'text',
+              content: data.content,
+              seq_id: data.seq_id,
+              is_read: false,
+              is_recalled: false,
+              created_at: data.created_at,
+              reply_to_id: data.reply_to_id || null,
+              reply_sender: data.reply_sender || '',
+              reply_snippet: data.reply_snippet || '',
+            };
+            if (isCurrentConv) {
+              if (directAtBottomRef.current && newMsg.sender_id !== userIdRef.current) markMessage(newMsg.id);
+              setMessages((prev) => appendLiveMessage(prev, newMsg));
+              // 正在爬楼时收到别人的新消息：给「回到最新消息」按钮加计数角标
+              if (!directAtBottomRef.current && newMsg.sender_id !== userIdRef.current) {
+                setNewMessagesWhileAway((n) => n + 1);
+              }
+              if (directRequestRef.current && newMsg.sender_id !== userIdRef.current) {
+                directRequestRef.current.needsRead = true;
+                queueVisibleRead();
+              }
+            }
+            setConversations((prev) =>
+              prev.map((c) => {
+                if (c.id === data.conversation_id) {
+                  return {
+                    ...c,
+                    last_message_preview: data.content || (data.message && data.message.content),
+                    last_message_at: data.created_at || (data.message && data.message.created_at),
+                    unread_count: (c.unread_count || 0) + (newMsg.sender_id !== userIdRef.current ? 1 : 0),
+                  };
+                }
+                return c;
+              })
+            );
+          }
+          // 2. 群聊消息广播
+          else if (data.type === 'group_msg') {
+            if (!data.msg_id || !data.room_id) return;
+            const recent = recentGroupEvents.current;
+            if (recent.has(data.msg_id)) return;
+            if (recent.size >= 2048) recent.delete(recent.values().next().value!);
+            recent.add(data.msg_id);
+            const isCurrentGroup = data.room_id != null && data.room_id === groupRequestRef.current?.id;
+            const isActivityMsg = ['chain', 'poll', 'fortune', 'feihua'].includes(data.msg_type);
+            const alreadyLoaded = isCurrentGroup && groupMessagesRef.current.some(m => m.id === data.msg_id);
+            const addsUnread = !alreadyLoaded && !isActivityMsg && !data.is_recalled && data.sender_id !== userIdRef.current;
+            if (data.client_msg_id && data.sender_id === userIdRef.current) clearOutgoing(data.client_msg_id);
+            if (isCurrentGroup) {
+              const newGMsg: GroupChatMessage = {
+                id: data.msg_id,
+                room_id: data.room_id,
+                client_msg_id: data.sender_id === userIdRef.current ? data.client_msg_id : undefined,
+                sender_id: data.sender_id,
+                sender_username: data.sender_username,
+                sender_nickname: data.sender_nickname,
+                sender_avatar: data.sender_avatar,
+                sender_level: data.sender_level || 1,
+                sender_is_bot: Boolean(data.sender_is_bot),
+                content: data.is_recalled ? '[该消息已撤回]' : data.content,
+                msg_type: data.msg_type || 'text',
+                seq_id: data.seq_id,
+                is_recalled: Boolean(data.is_recalled),
+                is_mention_all: Boolean(data.is_mention_all),
+                created_at: data.created_at,
+                // 引用信息必须一起带回来，否则 WS 广播覆盖乐观消息后，
+                // 气泡上的引用块会消失，只有刷新重新拉列表才出现
+                reply_to_id: data.reply_to_id || null,
+                reply_sender: data.reply_sender || '',
+                reply_snippet: data.reply_snippet || '',
+              };
+              if (addsUnread && groupFollowing.current) markMessage(newGMsg.id);
+              setGroupMessages((prev) => appendLiveMessage(prev, newGMsg, newGMsg.client_msg_id ?? undefined));
+              // 服务端随消息下发发送者的最新群等级：即时刷新铭牌，不必等重新拉成员列表
+              if (typeof data.sender_group_level === 'number' && data.sender_group_level > 0) {
+                setGroupMembers((prev) =>
+                  prev.map((m) =>
+                    m.user_id === data.sender_id
+                      ? {
+                          ...m,
+                          group_level: data.sender_group_level,
+                          group_exp: Number(data.sender_group_exp) || m.group_exp,
+                        }
+                      : m
+                  )
+                );
+              }
+              if (data.sender_level_up === true && data.sender_id === userIdRef.current
+                && celebrateGroupLevelUp(data.room_id, data.sender_group_level)) {
+                toastRef.current?.success?.(`群等级提升到 Lv.${data.sender_group_level}`);
+                setLevelBoardTick((n) => n + 1);
+              }
+              // 正在爬楼时收到别人的新消息：给「回到最新消息」按钮加计数角标
+              if (addsUnread && groupRequestRef.current) {
+                if (!groupFollowing.current) setNewMessagesWhileAway(n => n + 1);
+                groupRequestRef.current.needsRead = true;
+              }
+            }
+            setGroups((prev) =>
+              prev.map((g) => {
+                if (g.id !== data.room_id) return g;
+                if (isActivityMsg) return g;
+                const memberUnread = g.is_member && addsUnread;
+                return {
+                  ...g,
+                  last_message_preview: data.is_recalled
+                    ? '[该消息已撤回]'
+                    : `${data.sender_nickname || data.sender_username}: ${isGroupPostcard(data.msg_type) ? compactCard(data.msg_type, data.content) : data.content}`,
+                  last_message_at: data.created_at,
+                  unread_count: (g.unread_count || 0) + (memberUnread ? 1 : 0),
+                  first_unread_message_id: g.first_unread_message_id || (memberUnread ? data.msg_id : null),
+                };
+              })
+            );
+          } else if (data.type === 'chain_update') {
+            // 别人接了龙 / 开局 / 结算：通知打开着的接龙面板重新拉状态，
+            // 避免「他接了、我这边还显示旧读音」。
+            if (data.room_id === groupRequestRef.current?.id) {
+              setChainTick((n) => n + 1);
+            }
+          } else if (data.type === 'feihua_update') {
+            // 飞花令：别人答对 / 开局 / 结算时刷新面板的诗句流与实时榜
+            if (data.room_id === groupRequestRef.current?.id) {
+              setFeihuaTick((n) => n + 1);
+            }
+          } else if (data.type === 'lunch_update') {
+            // 群友加菜/删菜/改冻结时间：让打开着的转盘面板重新拉一次状态
+            if (data.room_id === groupRequestRef.current?.id) {
+              setLunchTick((n) => n + 1);
+            }
+          } else if (data.type === 'feihua_self') {
+            // 群内直接发诗句的判定结果：只回给发送者，不在群里发卡片
+            if (data.room_id === groupRequestRef.current?.id) {
+              if (data.ok) {
+                toast.success(data.info ? `✓ ${data.verse} —— ${data.info}` : `✓ 答对「${data.verse}」`);
+              } else {
+                toast.error(data.reason || '这句不算');
+              }
+            }
+          } else if (data.type === 'group_recall') {
+            if (data.message_id) {
+              markMessage('recall-' + data.message_id);
+              recalledMessagesRef.current.add(data.message_id);
+            }
+            if (data.room_id === groupRequestRef.current?.id) {
+              setGroupMessages((prev) => {
+                rememberRecalledContent(data.message_id, prev.find((m) => m.id === data.message_id)?.content);
+                return prev.map((m) =>
+                  m.id === data.message_id ? { ...m, is_recalled: true, content: '[该消息已撤回]' } : m
+                );
+              });
+            }
+            if (data.room_id) {
+              setGroups((prev) =>
+                prev.map((g) =>
+                  g.id === data.room_id
+                    ? {
+                        ...g,
+                        last_message_preview: '[该消息已撤回]',
+                      }
+                    : g
+                )
+              );
+            }
+          }
+          // 3. 群已解散 / 本人被移出 / 本人已退出：立即从列表移除并退出会话
+          else if (data.type === 'group_closed' || data.type === 'group_kicked' || data.type === 'group_left') {
+            const rid = data.room_id;
+            setGroups((prev) => prev.filter((g) => g.id !== rid));
+            if (activeGroupIdRef.current === rid) {
+              setActiveGroupId(null);
+              setGroupMessages([]);
+              setGroupMembers([]);
+            }
+            if (data.type === 'group_closed') {
+              toastRef.current?.warning(`群聊「${data.room_name || ''}」已被解散`);
+            } else if (data.type === 'group_kicked') {
+              toastRef.current?.warning(`您已被移出群聊「${data.room_name || ''}」`);
+            }
+          }
+          // 3.5 群公告发布 / 删除：当前正在看这个群就刷新置顶与历史
+          else if (data.type === 'group_announcement' || data.type === 'group_announcement_deleted') {
+            if (data.room_id && data.room_id === groupRequestRef.current?.id) {
+              void fetchGroupAnnouncementsRef.current?.(data.room_id);
+            }
+            if (data.type === 'group_announcement' && data.sender && data.sender_id !== userIdRef.current &&
+                notifyPrefs.current?.announcements !== false && !quietNow(notifyPrefs.current)) {
+              toastRef.current?.info(`${data.sender} 发布了新的群公告`);
+            }
+          }
+          // 4. 群成员/角色/群资料发生变化：刷新群列表与成员名单
+          else if (data.type === 'group_fortune_ring') {
+            if (data.room_id === groupRequestRef.current?.id) {
+              setGroupMembers(current => current.map(member => member.user_id === data.user_id
+                ? { ...member, fortune_ring_tier: data.ring_tier, fortune_ring_date: data.date }
+                : member));
+            }
+          } else if (data.type === 'group_members_changed' || data.type === 'group_joined') {
+            apiClient
+              .get('/chat/groups')
+              .then((res) => {
+                if (Array.isArray(res.data)) setGroups(res.data);
+              })
+              .catch(() => {});
+            if (data.room_id) void fetchGroupMembersRef.current?.(data.room_id);
+          } else if (data.type === 'ack') {
+            setMessages((prev) => {
+              const optimistic = prev.find((message) => message.id === data.client_msg_id);
+              if (!optimistic) return prev;
+              if (prev.some((message) => message.id === data.msg_id)) return mergeMessages(prev, [], optimistic.id);
+              return mergeMessages(prev, [{
+                ...optimistic, id: data.msg_id, seq_id: data.seq_id, created_at: data.created_at || optimistic.created_at,
+              }], optimistic.id);
+            });
+          } else if (data.type === 'typing') {
+            if (data.conversation_id === directRequestRef.current?.id) {
+              setIsTyping(true);
+              if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+              typingTimerRef.current = setTimeout(() => setIsTyping(false), 3000);
+            }
+          } else if (data.type === 'recall') {
+            if (data.message_id) {
+              markMessage('recall-' + data.message_id);
+              recalledMessagesRef.current.add(data.message_id);
+            }
+            setMessages((prev) => {
+              rememberRecalledContent(data.message_id, prev.find((m) => m.id === data.message_id)?.content);
+              return prev.map((m) =>
+                m.id === data.message_id ? { ...m, is_recalled: true, content: '[该消息已撤回]' } : m
+              );
+            });
+            if (data.conversation_id) {
+              setConversations((prev) =>
+                prev.map((c) => (c.id === data.conversation_id ? { ...c, last_message_preview: '[该消息已撤回]' } : c))
+              );
+            }
+          } else if (data.type === 'error') {
+            toastRef.current?.error(data.detail || '发送消息遇到问题');
+          }
+        } catch {}
+  }, [celebrateGroupLevelUp, clearOutgoing, queueVisibleRead]);
 
   // 建立 WebSocket 连接与事件监听
   const connectWebSocket = useCallback(() => {
@@ -864,252 +1757,7 @@ export const Chat: React.FC<Props> = ({
         }
       };
 
-      ws.onmessage = (event) => {
-        if (wsRef.current !== ws) return;
-        try {
-          const data = JSON.parse(event.data);
-
-          if (data.type === 'pong') {
-            lastPongRef.current = Date.now();
-            return;
-          }
-
-          // 1. 私聊消息
-          if (data.type === 'new_msg' || data.type === 'new_message') {
-            const isCurrentConv = data.conversation_id != null && data.conversation_id === directRequestRef.current?.id;
-            const newMsg: ChatMessage = data.message || {
-              id: data.msg_id,
-              conversation_id: data.conversation_id,
-              sender_id: data.sender_id,
-              msg_type: 'text',
-              content: data.content,
-              seq_id: data.seq_id,
-              is_read: false,
-              is_recalled: false,
-              created_at: data.created_at,
-              reply_to_id: data.reply_to_id || null,
-              reply_sender: data.reply_sender || '',
-              reply_snippet: data.reply_snippet || '',
-            };
-            if (isCurrentConv) {
-              setMessages((prev) => mergeMessages(prev, [newMsg]));
-              // 正在爬楼时收到别人的新消息：给「回到最新消息」按钮加计数角标
-              if (!isAtBottomRef.current && newMsg.sender_id !== userIdRef.current) {
-                setNewMessagesWhileAway((n) => n + 1);
-              }
-              // 活跃会话即时沉淀已读至服务端，避免刷新后仍亮红点
-              apiClient.post(`/chat/conversations/${data.conversation_id}/read`).catch(() => {});
-            }
-            setConversations((prev) =>
-              prev.map((c) => {
-                if (c.id === data.conversation_id) {
-                  return {
-                    ...c,
-                    last_message_preview: data.content || (data.message && data.message.content),
-                    last_message_at: data.created_at || (data.message && data.message.created_at),
-                    unread_count: isCurrentConv ? 0 : (c.unread_count || 0) + 1,
-                  };
-                }
-                return c;
-              })
-            );
-          }
-          // 2. 群聊消息广播
-          else if (data.type === 'group_msg') {
-            const isCurrentGroup = data.room_id != null && data.room_id === groupRequestRef.current?.id;
-            if (data.client_msg_id) pendingSendsRef.current.delete(data.client_msg_id);
-            if (isCurrentGroup) {
-              const newGMsg: GroupChatMessage = {
-                id: data.msg_id,
-                room_id: data.room_id,
-                sender_id: data.sender_id,
-                sender_username: data.sender_username,
-                sender_nickname: data.sender_nickname,
-                sender_avatar: data.sender_avatar,
-                sender_level: data.sender_level || 1,
-                content: data.is_recalled ? '[该消息已撤回]' : data.content,
-                msg_type: data.msg_type || 'text',
-                seq_id: data.seq_id,
-                is_recalled: Boolean(data.is_recalled),
-                is_mention_all: Boolean(data.is_mention_all),
-                created_at: data.created_at,
-                // 引用信息必须一起带回来，否则 WS 广播覆盖乐观消息后，
-                // 气泡上的引用块会消失，只有刷新重新拉列表才出现
-                reply_to_id: data.reply_to_id || null,
-                reply_sender: data.reply_sender || '',
-                reply_snippet: data.reply_snippet || '',
-              };
-              setGroupMessages((prev) => mergeMessages(prev, [newGMsg], data.client_msg_id));
-              // 服务端随消息下发发送者的最新群等级：即时刷新铭牌，不必等重新拉成员列表
-              if (typeof data.sender_group_level === 'number' && data.sender_group_level > 0) {
-                setGroupMembers((prev) =>
-                  prev.map((m) =>
-                    m.user_id === data.sender_id
-                      ? {
-                          ...m,
-                          group_level: data.sender_group_level,
-                          group_exp: Number(data.sender_group_exp) || m.group_exp,
-                        }
-                      : m
-                  )
-                );
-              }
-              if (data.sender_level_up && data.sender_id === userIdRef.current) {
-                toastRef.current?.success?.(`群等级提升到 Lv.${data.sender_group_level}`);
-              }
-              // 正在爬楼时收到别人的新消息：给「回到最新消息」按钮加计数角标
-              if (!isAtBottomRef.current && data.sender_id !== userIdRef.current && !data.is_recalled) {
-                setNewMessagesWhileAway((n) => n + 1);
-              }
-              // 正在查看该群时立即上报已读
-              apiClient.post(`/chat/groups/${data.room_id}/read`).catch(() => {});
-            }
-            setGroups((prev) =>
-              prev.map((g) => {
-                if (g.id !== data.room_id) return g;
-                // 群活动卡片（接龙/投票/求签/飞花令）不进会话预览、不加未读，避免刷屏
-                const isActivityMsg = ['chain', 'poll', 'fortune', 'feihua'].includes(
-                  String(data.msg_type || 'text')
-                );
-                if (isActivityMsg) {
-                  return { ...g, unread_count: isCurrentGroup ? 0 : g.unread_count || 0 };
-                }
-                return {
-                  ...g,
-                  last_message_preview: data.is_recalled
-                    ? '[该消息已撤回]'
-                    : `${data.sender_nickname || data.sender_username}: ${data.content}`,
-                  last_message_at: data.created_at,
-                  unread_count: isCurrentGroup ? 0 : (g.unread_count || 0) + 1,
-                };
-              })
-            );
-          } else if (data.type === 'chain_update') {
-            // 别人接了龙 / 开局 / 结算：通知打开着的接龙面板重新拉状态，
-            // 避免「他接了、我这边还显示旧读音」。
-            if (data.room_id === activeGroupIdRef.current) {
-              setChainTick((n) => n + 1);
-            }
-          } else if (data.type === 'feihua_update') {
-            // 飞花令：别人答对 / 开局 / 结算时刷新面板的诗句流与实时榜
-            if (data.room_id === activeGroupIdRef.current) {
-              setFeihuaTick((n) => n + 1);
-            }
-          } else if (data.type === 'lunch_update') {
-            // 群友加菜/删菜/改冻结时间：让打开着的转盘面板重新拉状态
-            if (data.room_id === activeGroupIdRef.current) {
-              setLunchTick((n) => n + 1);
-            }
-          } else if (data.type === 'feihua_self') {
-            // 群内直接发诗句的判定结果：只回给发送者，不在群里发卡片
-            if (data.room_id === activeGroupIdRef.current) {
-              if (data.ok) {
-                toast.success(data.info ? `✓ ${data.verse} —— ${data.info}` : `✓ 答对「${data.verse}」`);
-              } else {
-                toast.error(data.reason || '这句不算');
-              }
-            }
-          } else if (data.type === 'group_recall') {
-            if (data.message_id) recalledMessagesRef.current.add(data.message_id);
-            if (data.room_id === groupRequestRef.current?.id) {
-              setGroupMessages((prev) => {
-                rememberRecalledContent(data.message_id, prev.find((m) => m.id === data.message_id)?.content);
-                return prev.map((m) =>
-                  m.id === data.message_id ? { ...m, is_recalled: true, content: '[该消息已撤回]' } : m
-                );
-              });
-            }
-            if (data.room_id) {
-              setGroups((prev) =>
-                prev.map((g) =>
-                  g.id === data.room_id
-                    ? {
-                        ...g,
-                        last_message_preview: '[该消息已撤回]',
-                      }
-                    : g
-                )
-              );
-            }
-          }
-          // 3. 群已解散 / 本人被移出 / 本人已退出：立即从列表移除并退出会话
-          else if (data.type === 'group_closed' || data.type === 'group_kicked' || data.type === 'group_left') {
-            const rid = data.room_id;
-            setGroups((prev) => prev.filter((g) => g.id !== rid));
-            if (activeGroupIdRef.current === rid) {
-              setActiveGroupId(null);
-              setGroupMessages([]);
-              setGroupMembers([]);
-            }
-            if (data.type === 'group_closed') {
-              toastRef.current?.warning(`群聊「${data.room_name || ''}」已被解散`);
-            } else if (data.type === 'group_kicked') {
-              toastRef.current?.warning(`您已被移出群聊「${data.room_name || ''}」`);
-            }
-          }
-          // 3.5 群公告发布 / 删除：当前正在看这个群就刷新置顶与历史
-          else if (data.type === 'group_announcement' || data.type === 'group_announcement_deleted') {
-            if (data.room_id && data.room_id === activeGroupIdRef.current) {
-              void fetchGroupAnnouncementsRef.current?.(data.room_id);
-            }
-            if (data.type === 'group_announcement' && data.sender && data.sender_id !== userIdRef.current) {
-              toastRef.current?.info(`${data.sender} 发布了新的群公告`);
-            }
-          }
-          // 4. 群成员/角色/群资料发生变化：刷新群列表与成员名单
-          else if (data.type === 'group_members_changed' || data.type === 'group_joined') {
-            apiClient
-              .get('/chat/groups')
-              .then((res) => {
-                if (Array.isArray(res.data)) setGroups(res.data);
-              })
-              .catch(() => {});
-            if (data.room_id) void fetchGroupMembersRef.current?.(data.room_id);
-          } else if (data.type === 'ack') {
-            if (data.client_msg_id) pendingSendsRef.current.delete(data.client_msg_id);
-            setMessages((prev) => {
-              const optimistic = prev.find((message) => message.id === data.client_msg_id);
-              if (!optimistic) return prev;
-              if (prev.some((message) => message.id === data.msg_id)) return mergeMessages(prev, [], optimistic.id);
-              return mergeMessages(prev, [{
-                ...optimistic, id: data.msg_id, seq_id: data.seq_id, created_at: data.created_at || optimistic.created_at,
-              }], optimistic.id);
-            });
-          } else if (data.type === 'typing') {
-            if (data.conversation_id === directRequestRef.current?.id) {
-              setIsTyping(true);
-              if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
-              typingTimerRef.current = setTimeout(() => setIsTyping(false), 3000);
-            }
-          } else if (data.type === 'recall') {
-            if (data.message_id) recalledMessagesRef.current.add(data.message_id);
-            setMessages((prev) => {
-              rememberRecalledContent(data.message_id, prev.find((m) => m.id === data.message_id)?.content);
-              return prev.map((m) =>
-                m.id === data.message_id ? { ...m, is_recalled: true, content: '[该消息已撤回]' } : m
-              );
-            });
-            if (data.conversation_id) {
-              setConversations((prev) =>
-                prev.map((c) => (c.id === data.conversation_id ? { ...c, last_message_preview: '[该消息已撤回]' } : c))
-              );
-            }
-          } else if (data.type === 'error') {
-            const clientMsgId = data.client_msg_id;
-            const pendingSend = pendingSendsRef.current.get(clientMsgId);
-            if (pendingSend) {
-              pendingSendsRef.current.delete(clientMsgId);
-              pendingSend.restoreDraft();
-              if (pendingSend.draftKey !== currentDraftKeyRef.current) return;
-              const removePending = <T extends ChatMessage | GroupChatMessage,>(prev: T[]) =>
-                prev.filter((message) => message.id !== clientMsgId);
-              if (pendingSend.draftKey.startsWith('g:')) setGroupMessages(removePending);
-              else setMessages(removePending);
-            }
-            toastRef.current?.error(data.detail || '发送消息遇到问题');
-          }
-        } catch {}
-      };
+      ws.onmessage = receiveMessage;
 
       ws.onclose = async (ev) => {
         // 已被更新连接替换掉的旧 socket：它的 onclose 迟到不能把新连接标记为断开
@@ -1166,16 +1814,17 @@ export const Chat: React.FC<Props> = ({
     } catch {
       setIsWsConnected(false);
     }
-    // 依赖为空：内部一律通过 ref 读取最新回调，避免父组件重渲染导致反复重连
-  }, []);
+    // 可变回调通过 ref 读取，避免父组件重渲染导致反复重连
+  }, [receiveMessage]);
 
   // 获取群聊列表
-  const fetchGroups = useCallback(() => {
+  const fetchGroups = useCallback((autoSelect = true) => {
     apiClient
       .get('/chat/groups')
       .then((res) => {
         if (Array.isArray(res.data)) {
           setGroups(res.data);
+          if (!autoSelect) return;
           const isDesktop = typeof window !== 'undefined' && window.innerWidth >= 768;
           const savedGroupId = typeof window !== 'undefined' ? localStorage.getItem('geek_chat_active_group_id') : null;
           if (isDesktop && savedGroupId && res.data.some((g: any) => g.id === savedGroupId)) {
@@ -1205,8 +1854,8 @@ export const Chat: React.FC<Props> = ({
   }, []);
 
   useEffect(() => {
-    fetchGroupAnnouncementsRef.current = fetchGroupAnnouncements;
-  }, [fetchGroupAnnouncements]);
+    fetchGroupAnnouncementsRef.current = pageVisible ? fetchGroupAnnouncements : null;
+  }, [pageVisible, fetchGroupAnnouncements]);
 
   // 确认已读：该公告不再置顶，自动归入历史
   const confirmAnnouncementRead = async (announcementId: string) => {
@@ -1284,22 +1933,50 @@ export const Chat: React.FC<Props> = ({
   }, []);
 
   // 获取群成员列表
-  const fetchGroupMembers = useCallback(async (roomId: string) => {
+  const fetchGroupMembers = useCallback(async function loadMembers(roomId: string, useRecent = false) {
     const request = groupRequestRef.current;
     if (request?.id !== roomId) return;
     const { signal } = request.controller;
-    setLoadingMembers(true);
-    try {
-      const res = await apiClient.get(`/chat/groups/${roomId}/members`, { signal });
-      if (!signal.aborted && Array.isArray(res.data)) setGroupMembers(res.data);
-    } catch {
-      // 保留已有成员列表，等待下次刷新。
-    } finally {
-      if (!signal.aborted) setLoadingMembers(false);
+    let load = memberLoad.current;
+    if (!load || load.request !== request) {
+      load = { request, at: 0 };
+      memberLoad.current = load;
     }
+    if (load.pending) {
+      if (!useRecent) load.refreshAfter = true;
+      return load.pending;
+    }
+    if (useRecent && Date.now() - load.at < 30000) return;
+    const current = load;
+    const relevant = () => !signal.aborted && memberLoad.current === current;
+    if (!current.at) setLoadingMembers(true);
+    setMembersFailed(false);
+    current.pending = apiClient.get<GroupMemberItem[]>(`/chat/groups/${roomId}/members`, { signal })
+      .then(({ data }) => {
+        if (!relevant() || !Array.isArray(data)) return;
+        setGroupMembers(data);
+        current.at = Date.now();
+      })
+      .catch((error) => {
+        if (relevant()) setMembersFailed(true);
+        if (relevant() && error?.response?.status === 403) {
+          setGroupMembers([]);
+          current.at = 0;
+        }
+      })
+      .finally(() => {
+        current.pending = undefined;
+        if (!relevant()) return;
+        setLoadingMembers(false);
+        if (current.refreshAfter) {
+          current.refreshAfter = false;
+          void loadMembers(roomId);
+        }
+      });
+    return current.pending;
   }, []);
 
-  useEffect(() => { fetchGroupMembersRef.current = fetchGroupMembers; }, [fetchGroupMembers]);
+  useEffect(() => { fetchGroupMembersRef.current = pageVisible ? fetchGroupMembers : null; }, [pageVisible, fetchGroupMembers]);
 
   const fetchGroupJoinRequests = useCallback(async (roomId: string) => {
     const request = groupRequestRef.current;
@@ -1328,23 +2005,40 @@ export const Chat: React.FC<Props> = ({
     const { signal } = request.controller;
     const revision = directHistoryRevisionRef.current;
     directLoadLockRef.current = request;
+    const cachedIds = initial ? request.previewIds : null;
     if (initial) setLoadingMessages(true);
+    setMessageLoadError(false);
     try {
-      const { data } = await apiClient.get<ChatMessage[]>(`/chat/${convId}/messages`, { signal });
+      const { data } = await apiClient.get<ChatMessage[]>(`/chat/${convId}/messages`, { signal, params: { mark_read: false } });
       if (!signal.aborted && revision === directHistoryRevisionRef.current && Array.isArray(data)) {
-        setMessages((prev) => mergeMessages(prev, applyRecalls(data)));
+        setMessages(prev => mergeMessages(cachedIds ? prev.filter(message => !cachedIds.has(message.id)) : prev, applyRecalls(data)));
+        if (initial) {
+          request.previewIds = undefined;
+          setHasMoreDirect(data.length >= DIRECT_PAGE_SIZE);
+        }
+        request.needsRead = true;
+        queueVisibleRead();
       }
-    } catch {
-      // 实时消息仍可用，重连或回到前台时再同步。
+    } catch (error: any) {
+      if (signal.aborted) return;
+      if ([401, 403, 404].includes(error?.response?.status)) {
+        directPreviewRef.current = null;
+        setMessages([]);
+      }
+      setMessageLoadError(true);
     } finally {
       if (directLoadLockRef.current === request) directLoadLockRef.current = null;
       if (initial && !signal.aborted) setLoadingMessages(false);
     }
-  }, [applyRecalls]);
+  }, [applyRecalls, queueVisibleRead]);
 
-  const loadGroupMessages = useCallback(async (roomId: string, mode: 'latest' | 'older' = 'latest', restoreScroll = false) => {
+  const loadGroupMessages = useCallback(async function load(roomId: string, mode: 'latest' | 'older' = 'latest', targetId?: string) {
     const request = groupRequestRef.current;
-    if (request?.id !== roomId || groupLoadLockRef.current === request) return false;
+    if (request?.id !== roomId) return false;
+    if (groupLoadLockRef.current === request) {
+      if (mode === 'latest') request.resyncPending = true;
+      return false;
+    }
     const previousPage = groupPageRef.current;
     if (mode === 'older' && (!previousPage || !hasMoreGroupHistoryRef.current)) return false;
     const page = mode === 'older' ? previousPage + 1 : 1;
@@ -1352,49 +2046,84 @@ export const Chat: React.FC<Props> = ({
     const { signal } = request.controller;
     groupLoadLockRef.current = request;
     const initial = !previousPage;
+    const cachedIds = initial ? request.previewIds : null;
     if (initial) setLoadingMessages(true);
+    if (mode === 'latest') {
+      window.clearTimeout(request.retryTimer);
+      request.syncing = true;
+      setMessageLoadError(false);
+    }
     try {
-      const res = await apiClient.get<GroupChatMessage[]>(`/chat/groups/${roomId}/messages`, {
-        signal,
-        params: {
-          page, size: GROUP_PAGE_SIZE,
-          ...(cursor?.token ? { before_cursor: cursor.token } : cursor?.legacySeq ? { before_seq_id: cursor.legacySeq } : {}),
-        },
-      });
+      const until = mode === 'older' ? (targetId ? { id: targetId } : undefined)
+        : initial ? undefined : request.checkpoint ?? null;
+      const result = await fetchGroupRange(roomId, signal, page, cursor, until);
       if (signal.aborted) return false;
-      const list = Array.isArray(res.data) ? res.data : [];
+      const list = result.data;
       if (initial || mode === 'older') {
-        const hasMore = res.headers['x-has-more'] === '1'
-          || (res.headers['x-has-more'] === undefined && list.length >= GROUP_PAGE_SIZE);
-        const token = res.headers['x-next-history-cursor'];
-        const legacySeq = Number(res.headers['x-next-cursor']);
-        groupCursorRef.current = typeof token === 'string' && token
-          ? { token } : legacySeq > 0 ? { legacySeq } : null;
-        groupPageRef.current = page;
-        hasMoreGroupHistoryRef.current = hasMore;
-        setHasMoreGroupHistory(hasMore);
+        groupCursorRef.current = result.next;
+        groupPageRef.current = result.page;
+        hasMoreGroupHistoryRef.current = result.more;
+        setHasMoreGroupHistory(result.more);
       }
-      if (restoreScroll && groupScrollRef.current) {
-        const { scrollTop, scrollHeight } = groupScrollRef.current;
-        historyRestoreRef.current = { top: scrollTop, height: scrollHeight };
+      setGroupMessages(prev => mergeMessages(cachedIds ? prev.filter(message => !cachedIds.has(message.id)) : prev, applyRecalls(list)), mode === 'older');
+      if (mode === 'latest') {
+        request.previewIds = undefined;
+        request.checkpoint = result.data.at(-1);
+        request.syncing = false;
+        request.attempts = 0;
+        request.needsRead = true;
       }
-      setGroupMessages((prev) => mergeMessages(prev, applyRecalls(list)));
       return true;
-    } catch {
+    } catch (error: any) {
+      if (!signal.aborted && mode === 'latest') {
+        if ([401, 403, 404].includes(error?.response?.status)) {
+          groupPreviewRef.current = null;
+          setGroupMessages([]);
+        } else if ((request.attempts ?? 0) < 2 && (!error.response || error.response.status >= 500)) {
+          request.attempts = (request.attempts ?? 0) + 1;
+          request.retryTimer = window.setTimeout(() => {
+            if (!signal.aborted && groupRequestRef.current === request) void load(roomId);
+          }, request.attempts * 2000);
+        }
+        setMessageLoadError(true);
+      }
       return false;
     } finally {
       if (groupLoadLockRef.current === request) groupLoadLockRef.current = null;
       if (initial && !signal.aborted) setLoadingMessages(false);
+      if (request.resyncPending && !signal.aborted) {
+        request.resyncPending = false;
+        void load(roomId);
+      }
     }
-  }, [applyRecalls]);
+  }, [applyRecalls, setGroupMessages]);
+
+  const chatUserId = user?.id;
+  useLayoutEffect(() => { recentGroupEvents.current.clear(); }, [chatUserId]);
+  useEffect(() => {
+    if (!compact || !chatUserId) return;
+    const task = new AbortController();
+    const signal = task.signal;
+    setQuickList('loading');
+    Promise.all([
+      apiClient.get<ConversationItem[]>('/chat/conversations', { signal }),
+      apiClient.get<GroupRoomItem[]>('/chat/groups', { signal }),
+    ]).then(([direct, rooms]) => {
+      if (signal.aborted) return;
+      if (!Array.isArray(direct.data) || !Array.isArray(rooms.data)) throw new Error('会话响应异常');
+      setConversations(direct.data);
+      setGroups(rooms.data);
+      setQuickList('ready');
+    }).catch(() => { if (!signal.aborted) setQuickList('error'); });
+    return () => task.abort();
+  }, [compact, chatUserId, quickReload]);
 
   useEffect(() => {
-    if (!user) {
+    if (!pageVisible) return;
+    if (!chatUserId) {
       onRequireAuthRef.current?.();
       return;
     }
-
-    isDestroyedRef.current = false;
 
     // 若从用户主页点击“发私信”传入了目标用户，自动创建或定位该会话
     if (initialPeer) {
@@ -1438,9 +2167,18 @@ export const Chat: React.FC<Props> = ({
     }
 
     fetchGroups();
+  }, [chatUserId, initialPeer, pageVisible, fetchGroups]);
 
-    // WS 常连：切到后台不再主动断开，避免每次切 tab 都重新握手。
-    // 回到前台 / 网络恢复 / 窗口重新聚焦时立即补连（有重复连接保护，是幂等的）。
+  useEffect(() => {
+    if (!pageVisible || !chatUserId) return;
+    isDestroyedRef.current = false;
+    if (socketCloseTimer.current !== null) {
+      window.clearTimeout(socketCloseTimer.current);
+      socketCloseTimer.current = null;
+    }
+    setIsWsConnected(wsRef.current?.readyState === WebSocket.OPEN);
+
+    // 站点通知连接负责后台未读。聊天连接只服务当前聊天页面。
     const ensureConnected = () => {
       if (isDestroyedRef.current) return;
       reconnectAttemptsRef.current = 0;
@@ -1459,6 +2197,7 @@ export const Chat: React.FC<Props> = ({
     };
     const onWake = () => {
       ensureConnected();
+      queueVisibleRead();
       refreshIfStale();
     };
     const onVisibility = () => {
@@ -1497,19 +2236,43 @@ export const Chat: React.FC<Props> = ({
         clearTimeout(reconnectTimeoutRef.current);
         reconnectTimeoutRef.current = null;
       }
-      // 卸载时清掉输入中提示等零散定时器，避免在已卸载组件上 setState
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
-      if (historyRestoreRef.current) clearTimeout(historyRestoreRef.current as any);
-      const ws = wsRef.current;
-      wsRef.current = null;
-      if (ws) {
-        try {
-          ws.close();
-        } catch {}
-      }
+      const closeSocket = () => {
+        socketCloseTimer.current = null;
+        const ws = wsRef.current;
+        wsRef.current = null;
+        ws?.close();
+      };
+      closeSocket();
     };
-    // 回调统一走 ref，避免父组件重渲染导致 WebSocket 反复重建
-  }, [user, initialPeer, connectWebSocket, fetchGroups]);
+  }, [chatUserId, connectWebSocket, pageVisible, queueVisibleRead]);
+
+  // The mini view borrows the site's connection. It never owns the heartbeat or reconnect lifetime.
+  const sharedInterrupted = useRef(false);
+  useEffect(() => {
+    if (!compact) { sharedInterrupted.current = false; return; }
+    if (!sharedSocket || sharedSocket.readyState !== WebSocket.OPEN) {
+      sharedInterrupted.current = true;
+      setIsWsConnected(false);
+      return;
+    }
+    const wake = () => { if (!document.hidden) queueVisibleRead(); };
+    wsRef.current = sharedSocket;
+    sharedSocket.addEventListener('message', receiveMessage);
+    document.addEventListener('visibilitychange', wake);
+    setIsWsConnected(true);
+    if (sharedInterrupted.current) resyncRef.current?.();
+    sharedInterrupted.current = false;
+    return () => {
+      document.removeEventListener('visibilitychange', wake);
+      sharedSocket.removeEventListener('message', receiveMessage);
+      if (subscribedRoomRef.current && sharedSocket.readyState === WebSocket.OPEN) {
+        sharedSocket.send(JSON.stringify({ type: 'leave_group', room_id: subscribedRoomRef.current }));
+      }
+      subscribedRoomRef.current = null;
+      if (wsRef.current === sharedSocket) wsRef.current = null;
+    };
+  }, [compact, sharedSocket, receiveMessage, queueVisibleRead]);
 
   // ---------- 连接状态灯 ----------
   // 常驻小圆点：绿=WS 实时通道，黄=降级走 HTTP，灰=离线。
@@ -1547,45 +2310,58 @@ export const Chat: React.FC<Props> = ({
     return () => clearTimeout(timer);
   }, [rawConnStatus]);
 
-  const visibleConvId = chatTab === 'direct' ? activeConvId : null;
-  const visibleGroupId = chatTab === 'group' ? activeGroupId : null;
+  const visibleConvId = isActive && chatTab === 'direct' ? activeConvId : null;
+  const visibleGroupId = isActive && chatTab === 'group' ? activeGroupId : null;
   useLayoutEffect(() => {
     setShowActionMenu(false);
     setShowEmojiPicker(false);
     setShowMentionPopover(false);
     setSearchOpen(false);
-    setSearchLoading(false);
-    setSearchResults([]);
+    closeHistory();
+    clearSearchFilters();
     setSearchQuery('');
     setLightboxImg(null);
     setIsTyping(false);
     if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
-    historyRestoreRef.current = null;
-    lastScrollTopRef.current = 0;
-    isAtBottomRef.current = true;
-    stickUntilRef.current = Date.now() + 3000;
+    restoreDirectPrepend.current = null;
+    if (pendingDirectReading.current?.key !== draftKey) pendingDirectReading.current = null;
+    setQuickHistoryFailed(false);
+    quickHistoryTouch.current = null;
+    directAtBottomRef.current = true;
     showBackToBottomRef.current = false;
     setShowBackToBottom(false);
     setNewMessagesWhileAway(0);
     setLoadingMessages(false);
+    setMessageLoadError(false);
   }, [visibleConvId, visibleGroupId, user?.id]);
 
   useLayoutEffect(() => {
-    setMessages([]);
-    if (!visibleConvId || !user?.id) return;
-    const request = { id: visibleConvId, controller: new AbortController() };
+    const viewer = user?.id;
+    const cached = visibleConvId && viewer ? warmMessages(directPreviewRef.current, visibleConvId, viewer) : [];
+    setMessages(cached);
+    setHasMoreDirect(false);
+    setLoadingDirectHistory(false);
+    if (!visibleConvId || !viewer) return;
+    const request = { id: visibleConvId, controller: new AbortController(), previewIds: new Set(cached.map(message => message.id)) };
     directRequestRef.current = request;
-    setConversations((prev) => prev.map((c) => (c.id === visibleConvId ? { ...c, unread_count: 0 } : c)));
-    void loadConversationMessages(visibleConvId, true);
     return () => {
+      directPreviewRef.current = recentChat(visibleConvId, viewer, directMessagesRef.current, DIRECT_PAGE_SIZE);
       directRequestRef.current = null;
       request.controller.abort();
+      cancelQueuedRead();
     };
+  }, [visibleConvId, user?.id]);
+  useEffect(() => {
+    if (visibleConvId && user?.id) void loadConversationMessages(visibleConvId, true);
   }, [visibleConvId, user?.id, loadConversationMessages]);
 
   useLayoutEffect(() => {
-    setGroupMessages([]);
+    const viewer = user?.id;
+    const cached = visibleGroupId && viewer ? warmMessages(groupPreviewRef.current, visibleGroupId, viewer) : [];
+    setGroupMessages(cached);
     setGroupMembers([]);
+    memberLoad.current = null;
+    setMembersFailed(false);
     setGroupAnnouncements([]);
     setJoinRequests([]);
     setLoadingMembers(false);
@@ -1600,33 +2376,55 @@ export const Chat: React.FC<Props> = ({
     setShowLevelBoard(false);
     setLevelBoard(null);
     setLevelBoardError(false);
+    levelBoardCache.current = null;
     setMemberAction(null);
     setBadgeList([]);
     setShowCheckinConfig(false);
     setActivityKind(null); setActivityTargetId(null);
+    setFortuneView(null);
     setLoadingGroupHistory(false);
     setJumpingToUnread(false);
     groupPageRef.current = 0;
     groupCursorRef.current = null;
     hasMoreGroupHistoryRef.current = false;
     setHasMoreGroupHistory(false);
-    if (!visibleGroupId || !user?.id) return;
-    const request = { id: visibleGroupId, controller: new AbortController() };
+    if (!visibleGroupId || !viewer) return;
+    const request: GroupRequest = { id: visibleGroupId, controller: new AbortController(), previewIds: new Set(cached.map(message => message.id)) };
     groupRequestRef.current = request;
-    void loadGroupMessages(visibleGroupId);
-    void fetchGroupMembers(visibleGroupId);
-    void fetchGroupAnnouncements(visibleGroupId);
 
-    const entryUnread = groupsRef.current.find((g) => g.id === visibleGroupId)?.unread_count || 0;
-    unreadAtEntryRef.current = entryUnread;
-    setUnreadAtEntry(entryUnread);
-    setGroups((prev) => prev.map((g) => (g.id === visibleGroupId ? { ...g, unread_count: 0 } : g)));
-    apiClient.post(`/chat/groups/${visibleGroupId}/read`, null, { signal: request.controller.signal }).catch(() => {});
+    const entryGroup = groupsRef.current.find((g) => g.id === visibleGroupId);
+    groupRequestRef.current.awaitingGroup = !entryGroup;
+    const entryUnread = entryGroup?.unread_count || 0;
+    firstUnreadAtEntryRef.current = entryGroup?.first_unread_message_id || null;
+    setUnreadAtEntry(entryGroup?.first_unread_message_id ? entryUnread : 0);
     return () => {
+      groupPreviewRef.current = recentChat(visibleGroupId, viewer, groupMessagesRef.current, GROUP_PAGE_SIZE);
       groupRequestRef.current = null;
+      window.clearTimeout(request.retryTimer);
       request.controller.abort();
+      cancelQueuedRead();
     };
-  }, [visibleGroupId, user?.id, fetchGroupMembers, fetchGroupAnnouncements, loadGroupMessages]);
+  }, [visibleGroupId, user?.id, setGroupMessages]);
+  // The mini view needs only the timeline. Load side panels on promotion without resetting the timeline.
+  useEffect(() => {
+    if (!pageVisible || !visibleGroupId) return;
+    void fetchGroupMembers(visibleGroupId, true);
+    void fetchGroupAnnouncements(visibleGroupId);
+  }, [pageVisible, visibleGroupId, user?.id, fetchGroupMembers, fetchGroupAnnouncements]);
+  useEffect(() => {
+    if (visibleGroupId && user?.id) void loadGroupMessages(visibleGroupId);
+  }, [visibleGroupId, user?.id, loadGroupMessages]);
+
+  // 刷新页面直接打开群时，列表接口可能晚于消息接口返回。只初始化一次。
+  useLayoutEffect(() => {
+    const request = groupRequestRef.current;
+    if (!request?.awaitingGroup) return;
+    const entry = groups.find(item => item.id === request.id);
+    if (!entry) return;
+    request.awaitingGroup = false;
+    firstUnreadAtEntryRef.current = entry.first_unread_message_id ?? null;
+    setUnreadAtEntry(entry.first_unread_message_id ? entry.unread_count || 0 : 0);
+  }, [groups]);
 
   // 进入/切换群聊时订阅房间推送；离开群聊 Tab 时退订，避免持续接收无用帧
   useEffect(() => {
@@ -1638,7 +2436,7 @@ export const Chat: React.FC<Props> = ({
     }
     if (visibleGroupId) ws.send(JSON.stringify({ type: 'join_group', room_id: visibleGroupId }));
     subscribedRoomRef.current = visibleGroupId;
-  }, [chatTab, activeGroupId, isWsConnected]);
+  }, [visibleGroupId, isWsConnected, sharedSocket]);
 
   // 全局未读 = 私聊未读 + 群聊未读（导航栏红点的唯一数据源，避免两处口径不一致）
   useEffect(() => {
@@ -1651,61 +2449,45 @@ export const Chat: React.FC<Props> = ({
     onUnreadChangeRef.current?.(privateTotal + groupTotal);
   }, [conversations, groups]);
 
-  // 点「↑ N 条未读」：自动向后翻页加载历史（无需手动点加载），
-  // 加载够 N 条对应的页数后滚到上次退出时看到的那条消息
   const jumpToUnread = async () => {
     const request = groupRequestRef.current;
-    const target = unreadAtEntryRef.current;
-    if (!request || target <= 0 || jumpingToUnread || groupLoadLockRef.current === request) return;
+    const target = firstUnreadAtEntryRef.current;
+    if (!request || !target || jumpingToUnread || groupLoadLockRef.current === request) return;
     const { signal } = request.controller;
+    markGroupAway();
     setJumpingToUnread(true);
-    stickUntilRef.current = 0;
-    historyRestoreRef.current = null;
-
-    const pagesNeeded = Math.min(9, Math.ceil((target + 1) / GROUP_PAGE_SIZE));
-    while (!signal.aborted && groupPageRef.current < pagesNeeded) {
-      if (!await loadGroupMessages(request.id, 'older')) break;
+    try {
+      let idx = groupMessagesRef.current.findIndex(m => m.id === target);
+      if (idx < 0 && await loadGroupMessages(request.id, 'older', target)) {
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        if (signal.aborted || groupFollowing.current) return;
+        idx = groupMessagesRef.current.findIndex(m => m.id === target);
+      }
+      if (idx >= 0) {
+        markGroupAway();
+        groupVirtuosoRef.current?.scrollToIndex({ index: idx, align: 'center', behavior: motionScroll() });
+        firstUnreadAtEntryRef.current = null;
+        setUnreadAtEntry(0);
+        return;
+      }
+      if (!signal.aborted) toastRef.current?.error('暂时无法定位首条未读消息，请重试');
+    } finally {
+      if (!signal.aborted) setJumpingToUnread(false);
     }
-
-    await new Promise((r) => window.setTimeout(r, 320));
-    if (signal.aborted) return;
-    const container = groupScrollRef.current;
-    const nodes = container?.querySelectorAll<HTMLElement>('[data-msg-id]');
-    if (container && nodes && nodes.length) {
-      const idx = Math.max(0, nodes.length - target - 1);
-      const node = nodes[idx];
-      container.scrollTop = Math.max(0, node.offsetTop - container.offsetTop - 24);
-      programmaticScrollAtRef.current = Date.now();
-      isAtBottomRef.current = false;
-      showBackToBottomRef.current = true;
-      setShowBackToBottom(true);
-    }
-    setJumpingToUnread(false);
-    unreadAtEntryRef.current = 0;
-    setUnreadAtEntry(0);
   };
 
-  // 爬完楼一键回到最新消息；若翻过历史页则重新拉最新一页
+  // 回到当前列表的末尾，保留已经加载的历史。
   const scrollToLatest = () => {
-    const el = groupScrollRef.current;
-    if (!el) return;
-    // 已翻过的历史页保留在列表里，不再整体重拉 page=1（否则回到底部后历史全丢）
-    isAtBottomRef.current = true;
-    stickUntilRef.current = Date.now() + 3000;
-    window.requestAnimationFrame(() => {
-      const cur = groupScrollRef.current;
-      if (cur) cur.scrollTop = cur.scrollHeight;
-    });
-    showBackToBottomRef.current = false;
-    setShowBackToBottom(false);
-    setNewMessagesWhileAway(0);
+    if (chatTab === 'group') return groupLatest();
+    directAnchor.cancel();
+    directLatest();
     // 保留 unreadAtEntry：回到底部后用户仍可再跳回未读位置
   };
 
   // 断线重连后的补偿同步（WS 不会重放断线期间的消息）
   useEffect(() => {
     resyncRef.current = () => {
-      fetchGroups();
+      fetchGroups(!compact);
       if (visibleGroupId) void loadGroupMessages(visibleGroupId);
       if (visibleConvId) void loadConversationMessages(visibleConvId);
       apiClient
@@ -1718,28 +2500,119 @@ export const Chat: React.FC<Props> = ({
     };
   });
 
+  const loadMoreDirectHistory = async () => {
+    const request = directRequestRef.current;
+    const first = directMessagesRef.current[0];
+    if (!request || !first || !hasMoreDirect || directLoadLockRef.current === request) return;
+    const { signal } = request.controller;
+    const revision = directHistoryRevisionRef.current;
+    directLoadLockRef.current = request;
+    if (compact) setQuickHistoryFailed(false);
+    setLoadingDirectHistory(true);
+    try {
+      const { data } = await apiClient.get<ChatMessage[]>(`/chat/${request.id}/messages`, {
+        signal, params: { before_message_id: first.id, mark_read: false },
+      });
+      if (signal.aborted || revision !== directHistoryRevisionRef.current) return;
+      if (!Array.isArray(data)) throw new Error('私聊历史响应格式异常');
+      // An overlapping/stale page that doesn't advance the oldest cursor must
+      // not result in repeatedly requesting the same page from the mini window.
+      const known = new Set(directMessagesRef.current.map(message => message.id));
+      const advances = data.some(message => !known.has(message.id));
+      setHasMoreDirect(data.length >= DIRECT_PAGE_SIZE && advances);
+      if (data.length && advances) {
+        markDirectAway();
+        restoreDirectPrepend.current = directAnchor.pinPrepend(id => {
+          const index = directMessagesRef.current.findIndex(message => message.id === id);
+          if (index >= 0) directVirtuosoRef.current?.scrollToIndex({ index, align: 'start', behavior: 'auto' });
+        });
+        setMessages(prev => mergeMessages(prev, applyRecalls(data)), true);
+      }
+    } catch {
+      if (!signal.aborted && revision === directHistoryRevisionRef.current) {
+        if (compact) setQuickHistoryFailed(true);
+        else toast.error('更早的私聊消息加载失败，请重试');
+      }
+    } finally {
+      if (directLoadLockRef.current === request) directLoadLockRef.current = null;
+      if (!signal.aborted) setLoadingDirectHistory(false);
+    }
+  };
+
   // 向上加载更早的群聊历史
   const loadMoreGroupHistory = async () => {
     const request = groupRequestRef.current;
     if (!request || loadingGroupHistory || !hasMoreGroupHistoryRef.current || groupLoadLockRef.current === request || jumpingToUnread) return;
+    if (compact) setQuickHistoryFailed(false);
     setLoadingGroupHistory(true);
-    stickUntilRef.current = 0;
-    await loadGroupMessages(request.id, 'older', true);
-    if (!request.controller.signal.aborted) setLoadingGroupHistory(false);
+    markGroupAway();
+    const loaded = await loadGroupMessages(request.id, 'older');
+    if (request.controller.signal.aborted) return;
+    setLoadingGroupHistory(false);
+    if (!loaded) {
+      if (compact) setQuickHistoryFailed(true);
+      else toastRef.current?.error('更早的消息加载失败，请点击重新加载');
+    }
   };
 
-  // 用户滚动时记录是否仍贴在底部（80px 容差），作为是否自动滚动的依据
+  // Only new upward input may fetch a page automatically. Virtuoso's initial
+  // measurement and scroll compensation aren't input events, so they never
+  // drain history or retry failed requests in the background.
+  const maybeLoadQuickHistory = (el: HTMLDivElement, group: boolean) => {
+    if (quickHistoryFailed || loadingMessages || messageLoadError || messageMenuOpen.current ||
+        el.scrollTop > QUICK_HISTORY_EDGE) return;
+    if (group) void loadMoreGroupHistory();
+    else void loadMoreDirectHistory();
+  };
+
+  const handleQuickHistoryKey = (event: React.KeyboardEvent<HTMLDivElement>, group: boolean) => {
+    if (event.target !== event.currentTarget || event.ctrlKey || event.altKey || event.metaKey) return;
+    if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.shiftKey && event.key === ' ')) {
+      maybeLoadQuickHistory(event.currentTarget, group);
+    }
+  };
+
+  const handleQuickHistoryWheel = (event: React.WheelEvent<HTMLDivElement>, group: boolean) => {
+    if (event.deltaY < 0 && !event.ctrlKey && !event.metaKey) maybeLoadQuickHistory(event.currentTarget, group);
+  };
+
+  const startQuickHistoryTouch = (event: React.TouchEvent<HTMLDivElement>) => {
+    quickHistoryTouch.current = event.touches.length === 1 ? event.touches[0].clientY : null;
+  };
+
+  const moveQuickHistoryTouch = (event: React.TouchEvent<HTMLDivElement>, group: boolean) => {
+    if (event.touches.length !== 1) { quickHistoryTouch.current = null; return; }
+    const y = event.touches[0].clientY;
+    const previous = quickHistoryTouch.current;
+    if (previous === null || Math.abs(y - previous) < 8) return;
+    quickHistoryTouch.current = y;
+    if (y > previous) maybeLoadQuickHistory(event.currentTarget, group);
+  };
+
   // 点击引用块跳转到被引用的那条消息，并短暂高亮
   const [highlightMsgId, setHighlightMsgId] = useState<string | null>(null);
   const jumpToMessage = (msgId?: string | null) => {
     if (!msgId) return;
-    const el = pickVisibleScrollEl();
-    const target = el?.querySelector(`[data-msg-id="${msgId}"]`) as HTMLElement | null;
-    if (!target) {
+    if (chatTab === 'group') {
+      const idx = groupMessagesRef.current.findIndex((m) => m.id === msgId);
+      if (idx < 0) {
+        toast.info('这条消息在更早的记录里，继续向上加载就能看到');
+        return;
+      }
+      markGroupAway();
+      groupVirtuosoRef.current?.scrollToIndex({ index: idx, align: 'center', behavior: motionScroll() });
+      setHighlightMsgId(msgId);
+      window.setTimeout(() => setHighlightMsgId((cur) => (cur === msgId ? null : cur)), 1800);
+      return;
+    }
+    const idx = directMessagesRef.current.findIndex(message => message.id === msgId);
+    if (idx < 0) {
       toast.info('这条消息在更早的记录里，继续向上加载就能看到');
       return;
     }
-    target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    markDirectAway();
+    directAnchor.cancel();
+    directVirtuosoRef.current?.scrollToIndex({ index: idx, align: 'center', behavior: motionScroll() });
     setHighlightMsgId(msgId);
     window.setTimeout(() => setHighlightMsgId((cur) => (cur === msgId ? null : cur)), 1800);
   };
@@ -1753,132 +2626,16 @@ export const Chat: React.FC<Props> = ({
     () => typeof window !== 'undefined' && window.innerWidth < 768
   );
   useEffect(() => {
+    if (!isActive) return;
     const onResize = () => setIsNarrow(window.innerWidth < 768);
+    onResize();
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
-  }, []);
-
-  // 取当前真正可见的消息容器：刷新恢复时 chatTab 与 DOM 可能短暂不同步，
-  // 只看 ref 会贴错容器（贴到隐藏的那个），用户就会停在顶部
-  const pickVisibleScrollEl = () => {
-    const g = groupScrollRef.current;
-    const c = convScrollRef.current;
-    if (g && g.offsetParent !== null) return g;
-    if (c && c.offsetParent !== null) return c;
-    return chatTab === 'group' ? g : c;
-  };
-
-  const scrollRafRef = useRef<number | null>(null);
-  const handleMsgScroll = (e: React.UIEvent<HTMLDivElement>) => {
-    const el = e.currentTarget;
-    // 滚动事件用 rAF 合并：高频滚动时一帧只做一次 layout 读取，
-    // 避免每次 scroll 都强制同步布局造成掉帧
-    if (scrollRafRef.current !== null) return;
-    scrollRafRef.current = window.requestAnimationFrame(() => {
-      scrollRafRef.current = null;
-      runMsgScroll(el);
-    });
-  };
-
-  const runMsgScroll = (el: HTMLDivElement) => {
-    const top = el.scrollTop;
-    const prevTop = lastScrollTopRef.current;
-    lastScrollTopRef.current = top;
-
-    // 关键：只有滚动位置真的变了才更新"是否在底部"。
-    // 消息追加 / 图片加载会撑高列表并触发 scroll 事件，但 scrollTop 不变，
-    // 以前会被误判成"用户爬楼"，于是刷新后停在顶部再也不贴底。
-    if (Math.abs(top - prevTop) > 2) {
-      isAtBottomRef.current = el.scrollHeight - top - el.clientHeight < 80;
-      if (!isAtBottomRef.current) stickUntilRef.current = 0;
-    }
-    // 爬楼时显示「回到底部」（群聊 / 私聊共用）
-    const away = el.scrollHeight - top - el.clientHeight > 200;
-    if (showBackToBottomRef.current !== away) {
-      showBackToBottomRef.current = away;
-      setShowBackToBottom(away);
-      // 开始爬楼 / 回到底部：新增消息角标都从 0 重新计
-      setNewMessagesWhileAway(0);
-    }
-
-    // 「↑ N 条未读」是一次性的历史跳转入口，不随滚动消失。
-    // 只在「点了它 / 手动关闭 / 切换会话」时才收起；滚动只负责右下角的回到底部箭头。
-    // 滚到接近顶部时自动拉更早的历史（微信/QQ 的做法），不用再点按钮。
-    // loadingGroupHistory 本身就防重入，一次触底只会发一个请求。
-    // 历史消息改为「手动加载更多」：上滑不再自动翻页，
-    // 避免加载时列表跳动，以及未读提示条与自动加载互相打断。
-  };
-
-  // 首次加载 / 切会话 / 切回聊天页：在浏览器绘制之前把滚动条设到底部。
-  // 用 scrollTop 而不是 scrollIntoView，既能避免"从顶部滚到底"的动画，
-  // 也不会把整页一起滚动。
-  useLayoutEffect(() => {
-    if (!isActive) return;
-    const el = pickVisibleScrollEl();
-    if (!el) return;
-
-    // 1) 向上加载历史：把用户原本看到的那条消息挪回屏幕原位置。
-    //    在绘制前完成，不会出现"闪一下再跳"。
-    if (historyRestoreRef.current) {
-      const snap = historyRestoreRef.current;
-      historyRestoreRef.current = null;
-      el.scrollTop = snap.top + (el.scrollHeight - snap.height);
-      programmaticScrollAtRef.current = Date.now();
-      return;
-    }
-
-    // 2) 贴底条件：仍在「刚进入会话」的时间窗内，或者用户本来就贴着底部。
-    //    后者很关键 —— 刷新后头像、表情图片是陆续加载的，列表高度会持续变高；
-    //    只在时间窗内贴底的话，图片晚一点加载完就会停在中间。
-    const inEntryWindow = Date.now() < stickUntilRef.current;
-    if (!inEntryWindow && !isAtBottomRef.current) return;
-    // 用户已经自己滑走了：立刻终止贴底，别再把他拽回来
-    if (!isAtBottomRef.current && !inEntryWindow) return;
-
-    el.scrollTop = el.scrollHeight;
-    programmaticScrollAtRef.current = Date.now();
-  }, [isActive, chatTab, messages, groupMessages]);
-
-  // 常驻高度观察：内容变高（图片加载、消息追加）时，
-  // 只要用户还贴着底部就继续贴底；一旦爬楼立即停手。
-  useEffect(() => {
-    if (!isActive) return;
-    const el = pickVisibleScrollEl();
-    if (!el) return;
-    const inner = el.firstElementChild as HTMLElement | null;
-    const ro = new ResizeObserver(() => {
-      if (!isAtBottomRef.current) return;
-      el.scrollTop = el.scrollHeight;
-      programmaticScrollAtRef.current = Date.now();
-    });
-    try {
-      ro.observe(inner || el);
-    } catch {}
-    return () => ro.disconnect();
-  }, [isActive, chatTab, activeConvId, activeGroupId]);
-
-  // 切群 / 从别的页面切回聊天：直接停在最新消息（即使期间没有新消息）
-  useLayoutEffect(() => {
-    if (!isActive) return;
-    const el = pickVisibleScrollEl();
-    if (!el) return;
-    isAtBottomRef.current = true;
-    stickUntilRef.current = Date.now() + 3000;
-    el.scrollTop = el.scrollHeight;
-    lastScrollTopRef.current = el.scrollTop;
-    programmaticScrollAtRef.current = Date.now();
-  }, [isActive, chatTab, activeConvId, activeGroupId]);
-
-  // 新消息到达时：仅在用户本来就贴着底部的情况下平滑跟随
-  useEffect(() => {
-    if (!isAtBottomRef.current) return;
-    const el = chatTab === 'group' ? groupScrollRef.current : convScrollRef.current;
-    el?.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    // isTyping 不再触发：对方正在输入时不应打断正在阅读历史的用户
-  }, [messages, groupMessages, chatTab]);
+  }, [isActive]);
 
   // 软键盘适配：仅当可视高度明显小于窗口高度（即键盘弹起）时才收缩容器
   useEffect(() => {
+    if (!isActive) return;
     const vv = window.visualViewport;
     if (!vv) return;
     const apply = () => setVvHeight(vv.height);
@@ -1889,7 +2646,7 @@ export const Chat: React.FC<Props> = ({
       vv.removeEventListener('resize', apply);
       vv.removeEventListener('scroll', apply);
     };
-  }, []);
+  }, [isActive]);
 
   // @ 艾特过滤成员列表
   const filteredMentionMembers = React.useMemo(() => {
@@ -1945,33 +2702,32 @@ export const Chat: React.FC<Props> = ({
     }
 
     list.push(...humans);
-    return list;
-  }, [filteredMentionMembers, canMentionAll, mentionQuery]);
+    return compact ? list.slice(0, 30) : list;
+  }, [filteredMentionMembers, canMentionAll, mentionQuery, compact]);
 
   // 打开 @ 面板时查一次 @全体成员 今日剩余额度
   useEffect(() => {
-    if (!showMentionPopover || !canMentionAll || !activeGroupId) return;
+    if (!isActive || !showMentionPopover || !canMentionAll || !activeGroupId) return;
     apiClient
       .get(`/chat/groups/${activeGroupId}/mention-all-quota`)
       .then((res) => setMentionAllQuota(res.data))
       .catch(() => setMentionAllQuota(null));
-  }, [showMentionPopover, canMentionAll, activeGroupId]);
+  }, [showMentionPopover, canMentionAll, activeGroupId, isActive]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value;
     setInputText(val);
-    autoGrowTextarea(e.currentTarget);
 
     if (chatTab === 'group') {
       const cursor = e.target.selectionStart || val.length;
       const textBeforeCursor = val.slice(0, cursor);
-      const match = /@([a-zA-Z0-9_\u4e00-\u9fa5]*)$/.exec(textBeforeCursor);
+      const match = /@([a-zA-Z0-9_.\-\u4e00-\u9fa5]*)$/.exec(textBeforeCursor);
       if (match) {
         setMentionQuery(match[1]);
         setShowMentionPopover(true);
         setMentionIndex(0);
         if (groupMembers.length === 0 && activeGroupId) {
-          fetchGroupMembers(activeGroupId);
+          void fetchGroupMembers(activeGroupId, compact);
         }
       } else {
         setShowMentionPopover(false);
@@ -2004,26 +2760,46 @@ export const Chat: React.FC<Props> = ({
     const cursor = inputRef.current?.selectionStart || inputText.length;
     const textBeforeCursor = inputText.slice(0, cursor);
     const textAfterCursor = inputText.slice(cursor);
-    const mentionName = (member as any).is_all ? '全体成员' : member.nickname || member.username;
+    const mentionName = (member as MentionCandidate).is_all ? '全体成员'
+      : compact ? member.username : member.nickname || member.username;
     const newBefore = textBeforeCursor.replace(/@([a-zA-Z0-9_.\-\u4e00-\u9fa5]*)$/, `@${mentionName} `);
     setInputText(newBefore + textAfterCursor);
     setShowMentionPopover(false);
     setMentionQuery(null);
-    setTimeout(() => {
-      if (inputRef.current) {
-        inputRef.current.focus();
-        const nextPos = newBefore.length;
-        inputRef.current.setSelectionRange(nextPos, nextPos);
-      }
-    }, 10);
+    requestAnimationFrame(() => {
+      const input = inputRef.current;
+      if (!input || currentDraftKeyRef.current !== draftKey) return;
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(newBefore.length, newBefore.length);
+    });
   };
 
-  // 切换会话后草稿内容变化，重新按内容撑开输入框高度
-  useEffect(() => {
-    autoGrowTextarea(inputRef.current);
-  }, [draftKey, chatTab]);
+  const openQuickMentions = () => {
+    const field = inputRef.current;
+    if (!field || !visibleGroupId) return;
+    const before = inputText.slice(0, field.selectionStart);
+    const inserted = before + (before.endsWith('@') ? '' : '@');
+    setInputText(inserted + inputText.slice(field.selectionEnd));
+    setMentionQuery('');
+    setMentionIndex(0);
+    setShowMentionPopover(true);
+    void fetchGroupMembers(visibleGroupId, true);
+    field.focus({ preventScroll: true });
+    requestAnimationFrame(() => {
+      if (inputRef.current === field && currentDraftKeyRef.current === draftKey)
+        field.setSelectionRange(inserted.length, inserted.length);
+    });
+  };
 
-  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>, expanded = false) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const enterSends = e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey &&
+      !window.matchMedia('(pointer: coarse)').matches;
+    if (compact && showMentionPopover && (e.key === 'Escape' || (enterSends && !mentionCandidates.length))) {
+      e.preventDefault();
+      setShowMentionPopover(false);
+      return;
+    }
     if (showMentionPopover && mentionCandidates.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -2035,7 +2811,7 @@ export const Chat: React.FC<Props> = ({
         setMentionIndex((prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length);
         return;
       }
-      if (e.key === 'Enter' || e.key === 'Tab') {
+      if (enterSends || e.key === 'Tab') {
         e.preventDefault();
         const selected = mentionCandidates[mentionIndex] || mentionCandidates[0];
         if (selected) {
@@ -2050,11 +2826,28 @@ export const Chat: React.FC<Props> = ({
       }
     }
 
-    // textarea 不会像 input 那样回车提交表单，这里显式触发；
-    // Shift+Enter 保留换行，输入法组合中（中文拼音未上屏）不拦截
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    // Enter 发送；Shift+Enter 换行；输入法组合中不拦截。
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
-      (e.currentTarget.form as HTMLFormElement | null)?.requestSubmit();
+      const target = e.currentTarget;
+      const start = target.selectionStart;
+      const end = target.selectionEnd;
+      setShowMentionPopover(false);
+      const next = inputText.slice(0, start) + '\n' + inputText.slice(end);
+      setInputText(next);
+      requestAnimationFrame(() => {
+        target.selectionStart = target.selectionEnd = start + 1;
+      });
+      return;
+    }
+    if (enterSends) {
+      e.preventDefault();
+      if (expanded) {
+        setComposerExpanded(false);
+        void handleSendMessage();
+      } else {
+        e.currentTarget.form?.requestSubmit();
+      }
     }
   };
 
@@ -2068,31 +2861,76 @@ export const Chat: React.FC<Props> = ({
   const handleQuickMention = (targetUsername: string) => {
     if (chatTab !== 'group') return;
     // 优先插入可修改的昵称：username 里可能带 - 或很长，直接 @ 用户名显示很难看
-    const display = (memberByUsername.get(targetUsername)?.nickname || '').trim() || targetUsername;
+    const display = compact ? targetUsername : (memberByUsername.get(targetUsername)?.nickname || '').trim() || targetUsername;
+    setShowMentionPopover(false);
     setInputText((prev) => {
       const trimmed = prev.trim();
       return trimmed ? `${trimmed} @${display} ` : `@${display} `;
     });
-    inputRef.current?.focus();
+    inputRef.current?.focus({ preventScroll: true });
   };
 
-  // 渲染带有 @高亮 的消息内容
+  const beginReply = (reply: NonNullable<ComposerState['replyTarget']>, groupUsername?: string) => {
+    setReplyTarget(reply);
+    setShowMentionPopover(false);
+    setMentionQuery(null);
+    if (groupUsername && groupUsername !== user?.username) {
+      const mention = `@${groupUsername}`;
+      setInputText((prev) => prev.split(/\s+/).includes(mention)
+        ? prev : `${mention} ${prev}`);
+    }
+    requestAnimationFrame(() => {
+      const input = inputRef.current;
+      if (!input || currentDraftKeyRef.current !== draftKey) return;
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(input.value.length, input.value.length);
+    });
+  };
+
+  function renderGroupCard(msg: GroupChatMessage, onActivity: (kind: 'poll' | 'chain' | 'feihua') => void, plain: boolean) {
+
+
+
+    if (plain && msg.msg_type === 'fortune_card') {
+      const result = readFortuneCard(msg.content);
+      return <Postcard scene="fortune" label="每日求签" title={result ? result.label + ' · ' + result.grade : '查看签文'}
+        onOpen={() => setFortuneView(msg.id)} />;
+    }
+    return <GroupPostcard message={msg} member={!!activeGroup?.is_member} compact={!plain && cardMode === 'compact'}
+      onPost={onOpenPost} onFortune={() => msg.msg_type === 'fortune' ? openFortune() : setFortuneView(msg.id)}
+      onActivity={onActivity} onLevels={() => setShowLevelBoard(true)} onRoll={rollDice} rolling={diceBusy} />;
+  }
+
   const renderMessageContent = (
     content: string,
     currentUsername?: string,
     validUsernames?: Set<string> | null,
     nickMap?: Record<string, string>,
-    nickToUsername?: Record<string, string> | null
+    nickToUsername?: Record<string, string> | null,
+    plain = stealth,
   ) => {
+    const renderText = (value: string) => renderChatText(value, currentUsername, validUsernames, nickMap, nickToUsername);
+    const renderTextWithLinks = (value: string) =>
+      renderPlainTextLinks(value, renderText, undefined, url => <ChatLinkCard url={url} />);
     // 自定义表情：整条消息内容就是一张本站上传图片的地址，直接渲染成图片
     const trimmed = (content || '').trim();
+
+    if (plain) {
+      const parts = trimmed.split(IMG_PARTS);
+      return <span className="whitespace-pre-wrap [overflow-wrap:anywhere]">{parts.map((part, i) =>
+        i % 2 === 1 && isChatUpload(part)
+          ? <button type="button" key={i} className="hover:underline" onClick={e => {
+              e.stopPropagation();
+              setLightboxImg(part);
+            }}>{part.includes('/uploads/stickers/') ? '[表情]' : '[图片]'}</button>
+          : <React.Fragment key={i}>{renderTextWithLinks(part)}</React.Fragment>)}</span>;
+    }
     if (STICKER_URL_RE.test(trimmed)) {
       return (
         <div className="relative inline-block group/sticker">
           <SafeImage
             src={trimmed}
             compatiblePreview
-            loading="eager"
             alt="表情"
             onClick={(e) => {
               e.stopPropagation();
@@ -2123,13 +2961,16 @@ export const Chat: React.FC<Props> = ({
 
     // 粘贴图片后补了文字一起发：从任意文本里提取图片地址渲染成缩略图，
     // 不依赖换行符（空格分隔、历史数据里的字面 \n 都能识别）
-    const IMG_IN_TEXT_RE = IMG_IN_TEXT_RE_G;
-    const urls = trimmed.match(IMG_IN_TEXT_RE) || [];
-    const textPart = trimmed.replace(IMG_IN_TEXT_RE, '').replace(/\\n/g, ' ').trim();
-    if (urls.length > 0 && textPart.length > 0) {
+    const urls: string[] = [];
+    const textPart = trimmed.replace(IMG_IN_TEXT_RE_G, match => {
+      if (!isChatUpload(match)) return match;
+      urls.push(match);
+      return '';
+    }).replace(/\\n/g, '\n').trim();
+    if (urls.length > 0) {
       return (
         <div className="space-y-1">
-          <p className="whitespace-pre-wrap break-words">{textPart}</p>
+          {textPart && <p className="whitespace-pre-wrap break-words">{renderTextWithLinks(textPart)}</p>}
           {urls.map((u, i) => (
             <SafeImage
               key={i}
@@ -2143,6 +2984,16 @@ export const Chat: React.FC<Props> = ({
       );
     }
 
+    return <span className="whitespace-pre-wrap [overflow-wrap:anywhere]">{renderTextWithLinks(content || '')}</span>;
+  };
+
+  const renderChatText = (
+    content: string,
+    currentUsername?: string,
+    validUsernames?: Set<string> | null,
+    nickMap?: Record<string, string>,
+    nickToUsername?: Record<string, string> | null,
+  ) => {
     // 用户名允许 - 和 .（如 dalian-tongzhi-instrumen），正则漏掉会让 @ 只匹配到前半段
     const mentionRegex = /@([a-zA-Z0-9_.\-\u4e00-\u9fa5]+)/g;
     const parts: React.ReactNode[] = [];
@@ -2205,9 +3056,15 @@ export const Chat: React.FC<Props> = ({
   };
 
   const uploadLocksRef = useRef(new Set<string>());
+  const quickImageInput = useRef<HTMLInputElement>(null);
   // 选择、粘贴和拖放共用待发送附件，上传结果始终归入开始上传时的会话。
   const uploadPendingImage = async (file: File) => {
     if (!(chatTab === 'group' ? activeGroupId : activeConvId) || !file?.type.startsWith('image/') || uploadLocksRef.current.has(draftKey)) return;
+    if (compact) {
+      if (currentDraftKeyRef.current !== draftKey || (chatTab === 'group'
+        ? !activeGroup?.is_member : !activeConv || activeConv.is_blocked || activeConv.is_blocked_by_peer)) return;
+      if (pendingImageUrl) { toast.info('请先移除当前附件'); return; }
+    }
     const invalid = validateUploadFile(file);
     if (invalid) {
       toast.error(invalid);
@@ -2226,7 +3083,12 @@ export const Chat: React.FC<Props> = ({
           if (e.total) updateComposer({ uploadPercent: Math.min(99, Math.round((e.loaded / e.total) * 100)) });
         },
       });
-      if (res.data?.url) setPendingImageUrl(res.data.url);
+      const url = res.data?.url;
+      if (compact) {
+        const attachment = typeof url === 'string' ? quickMediaUrl(url) : null;
+        if (!attachment) throw new Error('Invalid uploaded image');
+        setPendingImageUrl(attachment);
+      } else if (url) setPendingImageUrl(url);
     } catch (err: any) {
       if (currentDraftKeyRef.current === draftKey) toast.error(err?.response?.data?.detail || '图片上传失败');
     } finally {
@@ -2238,188 +3100,73 @@ export const Chat: React.FC<Props> = ({
   // 拖拽图片上传（私聊 / 群聊两个输入区共用一套视觉反馈，与 Ctrl+V 互不冲突）
   const imageDrop = useImageDrop((file) => { void uploadPendingImage(file); });
 
-  // 双通道消息发送 (私聊 & 群聊统一处理)
-  // overrideContent：发送自定义表情时直接传图片地址，不经过输入框，也不污染草稿
-  const handleSendMessage = async (e?: React.FormEvent, overrideContent?: string) => {
-    e?.preventDefault();
+  const deliverMessage = async (item: OutgoingMessage) => {
+    if (sendingIds.current.has(item.id)) return;
+    sendingIds.current.add(item.id);
+    setOutgoing((prev) => ({ ...prev, [item.id]: { ...item, status: 'sending', error: undefined } }));
+    try {
+      const path = item.kind === 'group' ? `/chat/groups/${item.target}/messages` : `/chat/${item.target}/messages`;
+      const { data } = await apiClient.post(path, {
+        content: item.message.content, client_msg_id: item.id, reply_to_message_id: item.replyId,
+      }, { timeout: 12_000 });
+      if (currentDraftKeyRef.current === `${item.kind === 'group' ? 'g' : 'c'}:${item.target}`) {
+        if (item.kind === 'group') {
+          setGroupMessages((prev) => mergeMessages(prev, applyRecalls([data as GroupChatMessage])));
+        } else {
+          setMessages((prev) => mergeMessages(prev, applyRecalls([data as ChatMessage])));
+        }
+      }
+      if (item.kind === 'direct') {
+        setConversations((prev) => prev.map((c) => c.id === item.target &&
+          (!c.last_message_at || new Date(c.last_message_at) <= new Date(data.created_at))
+          ? { ...c, last_message_preview: data.content, last_message_at: data.created_at } : c));
+      }
+      clearOutgoing(item.id);
+    } catch (error: any) {
+      const detail = error.response?.data?.detail;
+      setOutgoing((prev) => prev[item.id] ? {
+        ...prev,
+        [item.id]: { ...item, status: 'failed', error: typeof detail === 'string' ? detail : '未收到发送确认' },
+      } : prev);
+    } finally {
+      sendingIds.current.delete(item.id);
+    }
+  };
+
+  const handleSendMessage = (event?: React.FormEvent, overrideContent?: string, standalone = false) => {
+    event?.preventDefault();
     const request = chatTab === 'group' ? groupRequestRef.current : directRequestRef.current;
-    if (!request || currentDraftKeyRef.current !== draftKey || isSending || (!overrideContent && pendingImageUploading)) return;
-    const { signal } = request.controller;
+    if (!request || !user || currentDraftKeyRef.current !== draftKey || (!overrideContent && pendingImageUploading)) return;
     const attachment = overrideContent ? null : pendingImageUrl;
     const text = (overrideContent ?? inputText).trim();
     const content = attachment ? [text, attachment].filter(Boolean).join('\n') : text;
     if (!content) return;
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, '0')).join('');
+    const reply = standalone ? null : replyTarget;
+    const target = request.id;
+    const base = {
+      id, client_msg_id: id, sender_id: user.id, content, seq_id: 0, is_recalled: false,
+      msg_type: 'text' as const, created_at: new Date().toISOString(),
+      reply_to_id: reply?.id, reply_sender: reply?.sender, reply_snippet: reply?.snippet,
+    };
+    const envelope = { id, target, replyId: reply?.id, status: 'sending' as const };
+    const item: OutgoingMessage = chatTab === 'group'
+      ? { ...envelope, kind: 'group', message: {
+        ...base, room_id: target, sender_username: user.username,
+        sender_nickname: user.nickname || user.username, sender_avatar: user.avatar_url || '', sender_level: user.level || 1,
+      } }
+      : { ...envelope, kind: 'direct', message: { ...base, conversation_id: target, is_read: false } };
     if (attachment) setPendingImageUrl(null);
-    const trackWebSocketSend = (clientMsgId: string) => {
-      const pending = pendingSendsRef.current;
-      pending.set(clientMsgId, { draftKey, restoreDraft });
-      window.setTimeout(() => { pending.delete(clientMsgId); }, 60_000);
-    };
-    const restoreDraft = () => {
-      if (overrideContent) return;
-      setInputText((prev) => prev || text);
-      if (attachment) {
-        setComposerStates((prev) => prev[draftKey]?.pendingImageUrl ? prev : {
-          ...prev, [draftKey]: { ...prev[draftKey], pendingImageUrl: attachment },
-        });
-      }
-    };
-
-    if (chatTab === 'group') {
-      if (!activeGroupId) return;
-      const clientMsgId = `gc_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-
-      // 发送表情图片时不动输入框里的草稿
-      if (!overrideContent) setInputText('');
-      setShowEmojiPicker(false);
-      setIsSending(true);
-      setReplyTarget(null);
-
-      // 乐观 UI 预先插入，让群聊发送即时呈现，杜绝延迟感知
-      const optimisticMsg: GroupChatMessage = {
-        id: clientMsgId,
-        room_id: activeGroupId,
-        sender_id: user?.id || '',
-        sender_username: user?.username || '',
-        sender_nickname: user?.nickname || user?.username || '',
-        sender_avatar: user?.avatar_url || '',
-        sender_level: user?.level || 1,
-        content,
-        msg_type: 'text',
-        seq_id: 0,
-        is_recalled: false,
-        created_at: new Date().toISOString(),
-        reply_to_id: replyTarget?.id || null,
-        reply_sender: replyTarget?.sender || '',
-        reply_snippet: replyTarget?.snippet || '',
-      };
-      setGroupMessages((prev) => [...prev, optimisticMsg]);
-      setGroups((prev) =>
-        prev.map((g) =>
-          g.id === activeGroupId
-            ? {
-                ...g,
-                last_message_preview: `${user?.nickname || user?.username}: ${content}`,
-                last_message_at: new Date().toISOString(),
-              }
-            : g
-        )
-      );
-      // 主动发消息时无条件回到底部（只滚动消息容器，不动整页）
-      isAtBottomRef.current = true;
-      window.requestAnimationFrame(() => {
-        const el = groupScrollRef.current;
-        el?.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-      });
-
-      // 1. 群聊 WebSocket 优先
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        try {
-          wsRef.current.send(
-            JSON.stringify({
-              type: 'group_msg',
-              room_id: activeGroupId,
-              content,
-              client_msg_id: clientMsgId,
-              reply_to_message_id: replyTarget?.id || undefined,
-            })
-          );
-          trackWebSocketSend(clientMsgId);
-          setIsSending(false);
-          return;
-        } catch {}
-      }
-
-      // 2. 群聊 HTTP 降级
-      try {
-        const res = await apiClient.post(`/chat/groups/${activeGroupId}/messages`, {
-          content,
-          client_msg_id: clientMsgId,
-          reply_to_message_id: replyTarget?.id || undefined,
-        });
-        if (currentDraftKeyRef.current === draftKey) {
-          setGroupMessages((prev) => mergeMessages(prev, applyRecalls([res.data]), clientMsgId));
-        }
-      } catch (err: any) {
-        if (!signal.aborted) {
-          setGroupMessages((prev) => prev.filter((m) => m.id !== clientMsgId));
-          toast.error(err.response?.data?.detail || '群消息发送失败');
-        }
-        restoreDraft();
-      } finally {
-        setIsSending(false);
-      }
-      return;
-    }
-
-    // ---------- 私聊发送 ----------
-    if (!activeConvId) return;
-
-    const clientMsgId = `c_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-    if (!overrideContent) setInputText('');
-    setReplyTarget(null);
+    if (!overrideContent || /^@[^\s@]+\s*$/.test(inputText.trim())) setInputText('');
+    if (!standalone) setReplyTarget(null);
     setShowEmojiPicker(false);
-    setIsSending(true);
+    setShowMentionPopover(false);
+    setMentionQuery(null);
+    setMentionIndex(0);
+    if (chatTab === 'direct') { directAnchor.cancel(); directLatest(); }
 
-    // 乐观 UI
-    const optimisticMsg: ChatMessage = {
-      id: clientMsgId,
-      conversation_id: activeConvId,
-      sender_id: user?.id || '',
-      msg_type: 'text',
-      content,
-      seq_id: 0,
-      is_read: false,
-      is_recalled: false,
-      created_at: new Date().toISOString(),
-    };
-    // 主动发消息时无条件回到底部
-    isAtBottomRef.current = true;
-    setMessages((prev) => [...prev, optimisticMsg]);
-    setConversations((prev) =>
-      prev.map((c) =>
-        c.id === activeConvId
-          ? { ...c, last_message_preview: content, last_message_at: new Date().toISOString() }
-          : c
-      )
-    );
 
-    // WebSocket 优先
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      try {
-        wsRef.current.send(
-          JSON.stringify({
-            type: 'msg',
-            conversation_id: activeConvId,
-            content,
-            client_msg_id: clientMsgId,
-            reply_to_message_id: replyTarget?.id || undefined,
-          })
-        );
-        trackWebSocketSend(clientMsgId);
-        setIsSending(false);
-        return;
-      } catch {}
-    }
-
-    // HTTP 降级通道
-    try {
-      const res = await apiClient.post(`/chat/${activeConvId}/messages`, {
-        content,
-        reply_to_message_id: replyTarget?.id || undefined,
-      });
-      if (currentDraftKeyRef.current === draftKey) {
-        setMessages((prev) => mergeMessages(prev, applyRecalls([res.data]), clientMsgId));
-      }
-    } catch (err: any) {
-      if (!signal.aborted) {
-        setMessages((prev) => prev.filter((m) => m.id !== clientMsgId));
-        toast.error(err.response?.data?.detail || '消息发送失败，请稍后重试');
-      }
-      restoreDraft();
-    } finally {
-      setIsSending(false);
-    }
+    void deliverMessage(item);
   };
 
   // 插入表情
@@ -2436,6 +3183,7 @@ export const Chat: React.FC<Props> = ({
     rememberRecalledContent(msgId, messages.find((m) => m.id === msgId)?.content);
     try {
       await apiClient.post(`/chat/messages/${msgId}/recall`);
+      markMessage('recall-' + msgId);
       recalledMessagesRef.current.add(msgId);
       setMessages((prev) =>
         prev.map((m) => (m.id === msgId ? { ...m, is_recalled: true, content: '[该消息已撤回]' } : m))
@@ -2452,11 +3200,34 @@ export const Chat: React.FC<Props> = ({
   };
 
   // 撤回群聊消息 (发送者2分钟内或群主/管理员)
+  const groupRecallBusy = useRef(false);
   const handleRecallGroupMessage = async (msgId: string) => {
-    if (!activeGroupId) return;
-    rememberRecalledContent(msgId, groupMessages.find((m) => m.id === msgId)?.content);
+    const request = groupRequestRef.current;
+    const target = groupMessagesRef.current.find(m => m.id === msgId);
+    if (!user || !activeGroupId || request?.id !== activeGroupId || !target || target.is_recalled ||
+        target.room_id !== activeGroupId || groupRecallBusy.current || recalledMessagesRef.current.has(msgId)) return;
+    groupRecallBusy.current = true;
     try {
+      if (target.sender_id !== user.id) {
+        if (!canModerateRef.current) return;
+        const author = (target.sender_nickname || target.sender_username || '群成员').slice(0, 20);
+        const preview = target.msg_type === 'image' ? '[图片]' : target.msg_type === 'text'
+          ? formatPreview(compactSnippet(target.content)) : compactCard(target.msg_type, target.content);
+        const brief = Array.from(preview.replace(/\s+/g, ' ').trim()).slice(0, 24).join('');
+        if (!await confirmModal({
+          title: '撤回其他成员的消息？',
+          description: `将撤回 ${author} 的群消息${brief ? `「${brief}${preview.length > brief.length ? '…' : ''}」` : ''}。群内所有人都将看不到原消息，此操作无法撤销。`,
+          confirmText: '确认撤回', cancelText: '取消', danger: true,
+        })) return;
+        // Never retarget the action to a new row, room, account or role.
+        const current = groupMessagesRef.current.find(m => m.id === msgId);
+        if (request !== groupRequestRef.current || request.controller.signal.aborted ||
+            !canModerateRef.current || userIdRef.current !== user.id || !current || current.is_recalled ||
+            current.sender_id !== target.sender_id || current.room_id !== activeGroupId ||
+            current.content !== target.content || recalledMessagesRef.current.has(msgId)) return;
+      } else rememberRecalledContent(msgId, target.content);
       await apiClient.post(`/chat/groups/${activeGroupId}/messages/${msgId}/recall`);
+      markMessage('recall-' + msgId);
       recalledMessagesRef.current.add(msgId);
       setGroupMessages((prev) =>
         prev.map((m) => (m.id === msgId ? { ...m, is_recalled: true, content: '[该消息已撤回]' } : m))
@@ -2467,6 +3238,8 @@ export const Chat: React.FC<Props> = ({
       toast.info('群消息已撤回');
     } catch (err: any) {
       toast.error(err.response?.data?.detail || '无法撤回此群消息');
+    } finally {
+      groupRecallBusy.current = false;
     }
   };
 
@@ -2543,8 +3316,10 @@ export const Chat: React.FC<Props> = ({
     if (!ok) return;
     try {
       await apiClient.delete(`/chat/conversations/${convId}/messages`);
+      if (directPreviewRef.current?.id === convId) directPreviewRef.current = null;
       if (directRequestRef.current?.id === convId) {
         directHistoryRevisionRef.current += 1;
+        setHasMoreDirect(false);
         setMessages([]);
       }
       setConversations((prev) =>
@@ -2567,6 +3342,12 @@ export const Chat: React.FC<Props> = ({
     if (!ok) return;
     try {
       await apiClient.delete(`/chat/conversations/${convId}`);
+      if (directPreviewRef.current?.id === convId) directPreviewRef.current = null;
+      if (directRequestRef.current?.id === convId) {
+        directHistoryRevisionRef.current += 1;
+        directMessagesRef.current = [];
+        setMessages([]);
+      }
       setConversations((prev) => {
         const nextList = prev.filter((c) => c.id !== convId);
         if (activeConvId === convId) {
@@ -2683,7 +3464,7 @@ export const Chat: React.FC<Props> = ({
     if (!activeGroupId) return;
     setMembersModalTab('members');
     setIsMembersModalOpen(true);
-    fetchGroupMembers(activeGroupId);
+    fetchGroupMembers(activeGroupId, true);
     const isOwnerOrAdmin =
       activeGroup?.my_role === 'owner' ||
       activeGroup?.my_role === 'admin' ||
@@ -2851,19 +3632,14 @@ export const Chat: React.FC<Props> = ({
     }
   };
 
-  // 群头像：后端在未设置时会返回 dicebear 兜底图，
-  // 这里只把「真正上传过」的地址当头像，其余仍显示地球/锁图标。
-  const groupAvatarUrl = (g?: { avatar_url?: string } | null) => {
-    const url = (g?.avatar_url || '').trim();
-    if (!url || url.includes('dicebear.com')) return '';
-    return url;
-  };
-
   // 群内管理员名额：1 位群主 + 最多 5 位管理员
   const GROUP_ADMIN_LIMIT = 10;
   const groupAdminCount = groupMembers.filter((m) => m.role === 'admin').length;
 
   useLayoutEffect(() => {
+    if (!pageVisible) return;
+    setCheckinReadyRoom(null);
+    lastQuickCheckin.current = 0;
     setCheckinCfg({ text: 'hhh', times_per_day: 3, exp: 10, daily_exp_cap: 10, slots: [] });
     const request = groupRequestRef.current;
     if (!request) return;
@@ -2872,44 +3648,50 @@ export const Chat: React.FC<Props> = ({
       .then(({ data }) => {
         if (signal.aborted) return;
         setCheckinCfg({
-          text: data?.text || 'hhh',
+          text: typeof data?.text === 'string' ? data.text : '',
           times_per_day: data?.times_per_day || 3,
           exp: data?.exp || 10,
           daily_exp_cap: data?.daily_exp_cap || 10,
           slots: Array.isArray(data?.slots) ? data.slots : [],
         });
+        setCheckinReadyRoom(request.id);
       })
       .catch(() => {});
-  }, [visibleGroupId, user?.id]);
+  }, [pageVisible, visibleGroupId, user?.id]);
 
-  /** 工具箱：@提及 / 接龙 / 骰子 / 打卡，风格与现有输入工具行一致 */
-  const triggerMention = () => {
-    setInputText((prev) => `${prev}@`);
-    setMentionQuery('');
-    setShowMentionPopover(true);
-    setMentionIndex(0);
+  const openFortune = () => {
+    if (!activeGroup?.is_member) return;
     setShowToolbox(false);
-    inputRef.current?.focus();
+    setFortuneView('mine');
   };
 
-  const drawFortune = async () => {
-    if (!activeGroupId || fortuneBusy) return;
+  const rollDice = async () => {
+    if (!activeGroupId || diceRequestInFlight.current) return;
+    diceRequestInFlight.current = true;
+    setDiceBusy(true);
     setShowToolbox(false);
-    setFortuneBusy(true);
     try {
-      const res = await apiClient.post(`/chat/groups/${activeGroupId}/fortune`);
-      setFortune(res.data);
+      const res = await apiClient.post(`/chat/groups/${activeGroupId}/dice`);
       reportGroupExp(toast, res.data);
     } catch (err: any) {
-      toast.error(err?.response?.data?.detail || '求签失败');
+      toast.error(err?.response?.data?.detail || '掷骰子失败');
     } finally {
-      setFortuneBusy(false);
+      diceRequestInFlight.current = false;
+      setDiceBusy(false);
     }
+  };
+
+  const sendGroupCheckin = () => {
+    if (checkinReadyRoom !== activeGroupId || !checkinCfg.text.trim() ||
+        Date.now() - lastQuickCheckin.current < 1500) return;
+    lastQuickCheckin.current = Date.now();
+    setShowToolbox(false);
+    void handleSendMessage(undefined, checkinCfg.text, true);
   };
 
   // 11:00 午餐提醒：每个群每天只弹一次，3 秒自动收起
   useEffect(() => {
-    if (!activeGroupId || chatTab !== 'group') return;
+    if (!pageVisible || !activeGroupId || chatTab !== 'group') return;
     const check = () => {
       const now = new Date();
       const minutes = now.getHours() * 60 + now.getMinutes();
@@ -2925,37 +3707,27 @@ export const Chat: React.FC<Props> = ({
     check();
     const timer = window.setInterval(check, 30000);
     return () => window.clearInterval(timer);
-  }, [activeGroupId, chatTab]);
+  }, [activeGroupId, chatTab, pageVisible]);
 
   const toolboxActions = [
-    { key: 'mention', label: '@ 提及成员', hint: '选择群友', icon: AtSign, run: triggerMention },
+    { key: 'draw', label: '你画我猜', hint: '群内限时猜词', icon: Pencil, run: () => {
+      setShowToolbox(false); openActivity('draw');
+    } },
     { key: 'chain', label: '成语接龙', hint: '机器人自动裁判 · 答对 +5 群经验', icon: ListOrdered, run: () => {
       setShowToolbox(false); openActivity('chain');
     } },
     { key: 'feihua', label: '飞花令', hint: '令字抢答 · 答对 +5 群经验', icon: Feather, run: () => {
       setShowToolbox(false); openActivity('feihua');
     } },
-    { key: 'dice', label: '掷骰子', hint: '掷一次按发言计 2 群经验', icon: Dices, run: () => {
-      setShowToolbox(false);
-      if (!activeGroupId) return;
-      void apiClient.post(`/chat/groups/${activeGroupId}/dice`)
-        .then((res) => reportGroupExp(toast, res.data))
-        .catch((err: any) => toast.error(err?.response?.data?.detail || '掷骰子失败'));
-    } },
-    { key: 'draw', label: '你画我猜', hint: '群内限时猜词', icon: Pencil, run: () => {
-      setShowToolbox(false); openActivity('draw');
-    } },
+    { key: 'dice', label: '掷骰子', hint: '掷一次按发言计 2 群经验', icon: Dices, run: () => { void rollDice(); } },
     { key: 'lunch', label: '今天吃什么', hint: '午餐转盘 · 群共享菜盘', icon: Utensils, run: () => {
       setShowToolbox(false); setShowLunchWheel(true);
     } },
-    { key: 'fortune', label: '每日求签', hint: '每天 2 次 · 每次 +2 群经验', icon: Sparkles, run: () => { void drawFortune(); } },
+    { key: 'fortune', label: '每日求签', hint: '每天两次，可分享签文和佩戴描边', icon: Sparkles, run: openFortune },
     { key: 'poll', label: '群投票', hint: '实时结果 · 首次投票 +2 群经验', icon: BarChart3, run: () => {
       setShowToolbox(false); openActivity('poll');
     } },
-    { key: 'checkin', label: '发签到语', hint: `发送「${checkinCfg.text}」得经验`, icon: CalendarCheck, run: () => {
-      setShowToolbox(false);
-      void handleSendMessage(undefined, checkinCfg.text);
-    } },
+    { key: 'checkin', label: '发签到语', hint: `发送「${checkinCfg.text}」得经验`, icon: CalendarCheck, run: sendGroupCheckin },
     { key: 'checkinCfg', label: '签到设置', hint: '仅管理员可改', icon: Timer, run: () => {
       setShowToolbox(false);
       setCheckinDraft({ ...checkinCfg });
@@ -3068,27 +3840,37 @@ export const Chat: React.FC<Props> = ({
   };
 
   useEffect(() => {
-    setLevelBoard(null);
-    setLevelBoardError(false);
     const groupRequest = groupRequestRef.current;
-    if (!showLevelBoard || !groupRequest || groupRequest.id !== visibleGroupId) return;
+    if (!isActive || !showLevelBoard || !groupRequest || groupRequest.id !== visibleGroupId) return;
+    setLevelBoardError(false);
+    const cache = levelBoardCache.current;
+    if (cache?.request === groupRequest) {
+      setLevelBoard(cache.data);
+      if (cache.tick === levelBoardTick && Date.now() - cache.at < 15000) return;
+    }
 
     const request = new AbortController();
     const isCurrent = () => !request.signal.aborted && groupRequestRef.current === groupRequest;
     apiClient.get<GroupLevelBoard>(`/chat/groups/${groupRequest.id}/levels`, { signal: request.signal })
-      .then(({ data }) => { if (isCurrent()) setLevelBoard(data); })
+      .then(({ data }) => {
+        if (!isCurrent()) return;
+        levelBoardCache.current = { request: groupRequest, at: Date.now(), tick: levelBoardTick, data };
+        setLevelBoard(data);
+      })
       .catch(() => { if (isCurrent()) setLevelBoardError(true); });
     return () => request.abort();
-  }, [showLevelBoard, visibleGroupId, levelBoardTick]);
+  }, [showLevelBoard, visibleGroupId, levelBoardTick, isActive]);
 
-  // 群经验变化（发言/接龙/飞花令/骰子/求签/投票）：同步自己的铭牌等级，
-  // 等级榜开着的话顺手刷新，避免「升了级但界面还是旧等级」
+  // 群活动经验变化：同步自己的铭牌等级，并复用发言升级的庆祝逻辑。
   useEffect(() => {
     const onExpChanged = (event: Event) => {
       const detail = (event as CustomEvent).detail || {};
+      const roomId = groupRequestRef.current?.id;
       const me = user?.id;
+      if (!roomId || !me) return;
       const level = Number(detail.group_level) || 0;
-      if (me && level > 0) {
+      if (detail.level_up === true) celebrateGroupLevelUp(roomId, level);
+      if (level > 0) {
         setGroupMembers((prev) =>
           prev.map((m) => (m.user_id === me ? { ...m, group_level: level } : m))
         );
@@ -3097,7 +3879,7 @@ export const Chat: React.FC<Props> = ({
     };
     window.addEventListener('geek:group-exp-changed', onExpChanged);
     return () => window.removeEventListener('geek:group-exp-changed', onExpChanged);
-  }, [user?.id, showLevelBoard]);
+  }, [user?.id, showLevelBoard, celebrateGroupLevelUp]);
 
   const myLevelProgress = levelBoard?.my_progress;
   const myLevelStatus = myLevelProgress && (myLevelProgress.need > 0
@@ -3201,10 +3983,59 @@ export const Chat: React.FC<Props> = ({
 
   const activeConv = conversations.find((c) => c.id === activeConvId);
   const activeGroup = groups.find((g) => g.id === activeGroupId);
+  // Queue state outlives the game panel; the server is authoritative when hidden.
+  const matchRoom = visibleGroupId && activeGroup?.is_member ? visibleGroupId : null;
+  const match = useUndercoverMatch(matchRoom, isWsConnected);
+  const [matchNotice, setMatchNotice] = useState<UndercoverMatchNotice | null>(incomingMatchNotice ?? null);
+  const [dismissedMatch, setDismissedMatch] = useState('');
+  const [pendingMatchEntry, setPendingMatchEntry] = useState<{ roomId: string; id: string } | null>(null);
+  const noticeRoom = matchNotice?.room_id && matchNotice.room_id !== matchRoom ? matchNotice.room_id : null;
+  const remoteMatch = useUndercoverMatch(noticeRoom, isWsConnected);
+  useEffect(() => { if (incomingMatchNotice) setMatchNotice(incomingMatchNotice); }, [incomingMatchNotice]);
+  useEffect(() => {
+    const onMatchUpdate = (event: Event) => {
+      const payload = (event as CustomEvent<unknown>).detail;
+      if (validUndercoverNotice(payload)) setMatchNotice(previous =>
+        previous?.room_id === payload.room_id && previous?.round_id === payload.round_id && previous?.phase === payload.phase ? previous : payload);
+    };
+    window.addEventListener('geek:undercover-match', onMatchUpdate);
+    return () => window.removeEventListener('geek:undercover-match', onMatchUpdate);
+  }, []);
+  // Wait for the receiving room's normal chat reset before opening the game.
+  useEffect(() => {
+    if (!pendingMatchEntry || visibleGroupId !== pendingMatchEntry.roomId) return;
+    setUndercoverOpenSeq(seq => seq + 1);
+    setActivityTargetId(pendingMatchEntry.id);
+    setActivityKind('undercover');
+    setPendingMatchEntry(null);
+  }, [pendingMatchEntry, visibleGroupId]);
+  const openMatchedGame = (roomId: string, id: string) => {
+    if (visibleGroupId === roomId) { openDockGame('undercover', id); return; }
+    setPendingMatchEntry({ roomId, id });
+    setChatTab('group');
+    setActiveGroupId(roomId);
+    onShowFullChat?.();
+  };
+  const openMatchDetails = () => {
+    if (match.data?.phase === 'matched' && match.data.game_id) openDockGame('undercover', match.data.game_id);
+    else openActivity('undercover');
+  };
+  const matchPanelOpen = pageVisible && chatTab === 'group' && activityKind === 'undercover';
+  const remoteIsCurrent = remoteMatch.data && matchNotice && remoteMatch.data.round_id === matchNotice.round_id && remoteMatch.data.phase === matchNotice.phase;
+  const promptMatch = remoteIsCurrent ? remoteMatch : match;
+  const promptRoom = remoteIsCurrent ? noticeRoom : matchRoom;
+  const promptKey = promptRoom && promptMatch.data?.round_id ? [promptRoom, promptMatch.data.round_id, promptMatch.data.phase].join(':') : '';
+  const showMatchPrompt = promptKey && promptKey !== dismissedMatch && promptMatch.data?.joined
+    && (promptMatch.data.phase === 'retry' && !promptMatch.data.confirmed || promptMatch.data.phase === 'matched')
+    && (promptRoom !== matchRoom || !matchPanelOpen);
+  const matchPrompt = showMatchPrompt ? <UndercoverMatchPrompt match={promptMatch}
+    onEnter={id => { if (promptRoom) { setDismissedMatch(promptKey); openMatchedGame(promptRoom, id); } }}
+    onDismiss={() => setDismissedMatch(promptKey)} /> : null;
+
 
   // 手机端：进入某个具体会话时通知顶栏隐藏底部 Dock（那里要留给输入栏），
   // 回到会话列表时恢复。Chat 为常驻挂载，事件在切换 tab 时也会持续有效。
-  const inConversation = Boolean(
+  const inConversation = pageVisible && Boolean(
     (chatTab === 'direct' && activeConv) || (chatTab === 'group' && activeGroup)
   );
   useEffect(() => {
@@ -3221,7 +4052,6 @@ export const Chat: React.FC<Props> = ({
       setActiveGroupId(null);
       setShowToolbox(false);
       setShowEmojiPicker(false);
-      setShowMentionPopover(false);
     };
     window.addEventListener('geek:chat-show-list', handler);
     return () => window.removeEventListener('geek:chat-show-list', handler);
@@ -3232,22 +4062,536 @@ export const Chat: React.FC<Props> = ({
     [groupMembers, user?.id, activeGroup]
   );
 
+  const canModerateGroup = myGroupRole === 'owner' || myGroupRole === 'admin' ||
+    user?.role === 'super_admin' || user?.role === 'admin';
+  const canModerateRef = useRef(canModerateGroup);
+  useLayoutEffect(() => { canModerateRef.current = canModerateGroup; }, [canModerateGroup]);
+
+  const readingAnchor = useRef<{ key: string; id: string; offset: number; index: number } | null>(null);
+  const captureReading = () => {
+    const group = chatTab === 'group';
+    const el = group ? groupScrollRef.current : convScrollRef.current;
+    if (!el || el.scrollHeight - el.clientHeight - el.scrollTop < 4) return;
+    const top = el.getBoundingClientRect().top;
+    const row = Array.from(el.querySelectorAll<HTMLElement>('[data-msg-id]'))
+      .find(item => item.getBoundingClientRect().bottom > top + 1);
+    if (!row?.dataset.msgId) return;
+    const id = row.dataset.msgId;
+    const index = (group ? displayedGroupMessages : displayedMessages).findIndex(m => m.id === id);
+    if (index < 0) return;
+    readingAnchor.current = { key: draftKey, id, offset: row.getBoundingClientRect().top - top, index };
+    if (group) markGroupAway();
+    else {
+      pendingDirectReading.current = { key: draftKey, id, offset: row.getBoundingClientRect().top - top };
+      markDirectAway();
+    }
+  };
+  useLayoutEffect(() => {
+    const saved = readingAnchor.current;
+    if (!pageVisible || !saved) return;
+    readingAnchor.current = null;
+    if (draftKey !== saved.key) return;
+    const group = chatTab === 'group';
+    const el = group ? groupScrollRef.current : convScrollRef.current;
+    if (!group) {
+      inputRef.current?.focus({ preventScroll: true });
+      restoreDirectReading();
+      return;
+    }
+    if (!el) return;
+    inputRef.current?.focus({ preventScroll: true });
+    const align = () => {
+      const row = el.querySelector<HTMLElement>('[data-msg-id="' + CSS.escape(saved.id) + '"]');
+      if (!row) return;
+      const rect = row.getBoundingClientRect();
+      const offset = Math.max(saved.offset, Math.min(0, 16 - rect.height));
+      el.scrollTop += rect.top - el.getBoundingClientRect().top - offset;
+    };
+    align();
+    // Allow Virtuoso's first measurement; never compete with user input.
+    let frame = 0, tries = 0;
+    const settle = () => {
+      align();
+      if (++tries < 6) frame = requestAnimationFrame(settle);
+    };
+    const stop = () => cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(settle);
+    const events = ['wheel', 'pointerdown', 'keydown'];
+    events.forEach(name => el.addEventListener(name, stop, { once: true }));
+    return () => { stop(); events.forEach(name => el.removeEventListener(name, stop)); };
+  }, [pageVisible, draftKey, chatTab, groupScrollRef, convScrollRef, restoreDirectReading]);
+
+  if (!shown) return matchPrompt;
+
+  const mayRecallGroup = (msg: GroupChatMessage) => canModerateGroup ||
+    (msg.sender_id === user?.id && Date.now() - Date.parse(msg.created_at) < 120000);
+  const mayRecallDirect = (msg: ChatMessage) => msg.sender_id === user?.id &&
+    (Date.now() - Date.parse(msg.created_at) < 120000 || user?.role === 'admin' || user?.role === 'super_admin');
+
+  const renderGroupRow = (msg: GroupChatMessage) => {
+    const card = isGroupPostcard(msg.msg_type) || isSingleHttpLink(msg.content || '');
+    const isMe = msg.sender_id === user?.id;
+    if (msg.is_recalled) {
+      return (
+        <div key={msg.id} ref={enterMessage} data-entry={'recall-' + msg.id} className="flex justify-center py-2 px-4 md:px-6 select-none">
+          <div className="inline-flex items-center gap-1.5">
+            <span className="inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full bg-wb-bg-subtle/80 border border-wb-border-subtle/50 text-2xs text-wb-text-muted">
+              {isMe
+                ? '你撤回了一条消息'
+                : `${msg.sender_nickname || msg.sender_username} 撤回了一条消息`}
+            </span>
+            {isMe && (
+              <button
+                type="button"
+                onClick={() => void handleReeditRecalled(msg.id, 'group')}
+                title="把撤回前的原文填回输入框"
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-2xs font-semibold text-wb-info bg-wb-info/10 border border-wb-info/25 hover:bg-wb-info/20 transition-colors"
+              >
+                <Edit3 className="w-3 h-3" />
+                重新编辑
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    }
+    const senderMember = memberByUsername.get(msg.sender_username);
+    const isOwner = senderMember?.role === 'owner';
+    const isAdmin = senderMember?.role === 'admin';
+    const canRecallGroup = mayRecallGroup(msg);
+
+    return (
+      <div
+        key={messageRowKey(msg, user?.id)}
+        data-msg-id={msg.id}
+        data-stealth-row={stealth ? 'true' : undefined}
+        onClick={() => setActiveMsgId((prev) => (prev === msg.id ? null : msg.id))}
+        className={`flex gap-2.5 items-start group rounded-2xl transition-colors px-4 md:px-6 pb-4 ${
+          isMe ? 'flex-row-reverse' : 'flex-row'
+        } ${highlightMsgId === msg.id ? 'bg-wb-warn/15 ring-2 ring-wb-warn/40' : ''}`}
+      >
+        <div
+          className="cursor-pointer shrink-0"
+          onClick={() => onSelectUser?.(msg.sender_username)}
+          title={`查看 @${msg.sender_username} 的个人主页`}
+        >
+          <UserAvatar
+            username={msg.sender_username}
+            avatarUrl={msg.sender_avatar}
+            size="sm"
+          />
+        </div>
+
+        <div data-log-content className={`min-w-0 max-w-[78%] md:max-w-[65%] flex flex-col space-y-1 ${isMe ? 'items-end' : 'items-start'}`}>
+          {/* 发送人昵称、角色徽章、等级与快捷 @ 提及 */}
+          <div className={`flex items-center gap-1.5 text-3xs text-wb-text-muted flex-wrap ${isMe ? 'flex-row-reverse justify-start' : 'justify-start'}`}>
+            <span
+              className="font-semibold text-wb-text-secondary cursor-pointer hover:underline"
+              onClick={() => onSelectUser?.(msg.sender_username)}
+            >
+              {msg.sender_nickname || msg.sender_username}
+            </span>
+
+
+            {/* 群主 / 管理员角标 */}
+            {isOwner ? (
+              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full text-3xs font-bold bg-wb-warn/15 text-wb-warn border border-wb-warn/25">
+                <Crown className="w-2.5 h-2.5 fill-current" />
+                <span>群主</span>
+              </span>
+            ) : isAdmin ? (
+              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full text-3xs font-semibold bg-wb-info/15 text-wb-info border border-wb-info/25">
+                <Shield className="w-2.5 h-2.5" />
+                <span>管理员</span>
+              </span>
+            ) : null}
+
+            <GroupBadge
+              level={msg.sender_is_bot ? 50 : senderMember?.group_level || 1}
+              specialName={senderMember?.badge_kind === 'special' ? senderMember.badge_name : null}
+              showLevel={senderMember?.badge_kind !== 'special'}
+            />
+            <span>
+              {formatChatTime(msg.created_at)}
+            </span>
+
+          </div>
+
+          {/* 消息气泡：使用 w-fit max-w-full，短文本紧贴文字绝不被顶栏过长信息撑开 */}
+          <div
+            ref={enterMessage}
+            data-entry={msg.id} data-side={isMe ? 'end' : 'start'}
+            data-delivery={outgoing[msg.id]?.status}
+            className={`w-fit max-w-full text-xs md:text-sm leading-relaxed break-words relative ${
+              card ? 'p-0 bg-transparent shadow-none text-wb-text-primary' :
+              STICKER_URL_RE.test((msg.content || '').trim())
+                ? // 表情包：裸图，不加气泡，不加内边距
+                  'bg-transparent p-0 shadow-none self-start'
+                : `rounded-2xl px-3.5 py-2.5 shadow-sm ${
+                    isMe
+                      ? 'bg-wb-text-primary text-wb-bg-page rounded-tr-xs self-end'
+                      : 'bg-wb-bg-subtle text-wb-text-primary rounded-tl-xs border border-wb-border-subtle self-start'
+                  }`
+            }`}
+          >
+            {/* 引用块：只占两行高度，能看清"回复的是谁、说了什么" */}
+            {msg.reply_snippet && (
+              <div
+                onClick={() => jumpToMessage(msg.reply_to_id)}
+                title="点击跳到原消息"
+                className="mb-1.5 max-w-full px-2 py-1 rounded-lg bg-black/10 border-l-2 border-current/40 overflow-hidden cursor-pointer hover:bg-black/20 transition-colors"
+              >
+                <div className="text-3xs font-semibold opacity-80 truncate">
+                  {msg.reply_sender}
+                </div>
+                <div className="text-3xs opacity-80 truncate">{formatPreview(msg.reply_snippet)}</div>
+              </div>
+            )}
+            <CardStyle.Provider value={stealth ? 'terminal' : cardMode === 'plain' ? 'plain' : null}>
+              {isGroupPostcard(msg.msg_type)
+                ? renderGroupCard(msg, kind => { setShowToolbox(false); openActivity(kind); }, stealth || cardMode === 'plain')
+                : renderMessageContent(msg.content, user?.username, groupMemberNameSet, groupMemberNickMap, groupMemberNickToUsername, stealth || cardMode === 'plain')}
+            </CardStyle.Provider>
+          </div>
+        </div>
+        <MessageActions
+          holdTimeline={holdTimeline}
+          isMe={isMe}
+          active={activeMsgId === msg.id}
+          compensateHeader={!stealth}
+          sending={outgoing[msg.id]?.status}
+          sendError={outgoing[msg.id]?.error}
+          onRetry={() => { if (outgoing[msg.id]) void deliverMessage(outgoing[msg.id]); }}
+          onCancelSend={() => clearOutgoing(msg.id)}
+          canRecall={canRecallGroup}
+          onRecall={() => handleRecallGroupMessage(msg.id)}
+          onMention={() => handleQuickMention(msg.sender_username)}
+          onReply={() => beginReply({
+            id: msg.id,
+            sender: msg.sender_nickname || msg.sender_username,
+            snippet: STICKER_URL_RE.test((msg.content || '').trim())
+              ? '[图片]'
+              : formatPreview(msg.content || '').slice(0, 60),
+          }, msg.sender_username)}
+        />
+      </div>
+    );
+  };
+
+  const latestMessageButton = showBackToBottom ? (
+    <button
+      type="button"
+      onClick={scrollToLatest}
+      aria-label={newMessagesWhileAway ? `回到最新消息（${newMessagesWhileAway} 条新消息）` : '回到最新消息'}
+      title="回到最新消息"
+      className="wb-chat-rail-button relative z-10 min-h-8 shrink-0 pointer-events-auto"
+    >
+      <ArrowDown className="h-4 w-4 shrink-0" />
+      <span className="hidden sm:inline">最新消息</span>
+      {newMessagesWhileAway > 0 && (
+        <span className="min-w-[18px] rounded-full bg-wb-danger px-1 text-center text-3xs font-bold text-white">
+          {newMessagesWhileAway > 99 ? '99+' : newMessagesWhileAway}
+        </span>
+      )}
+    </button>
+  ) : null;
+  if (quick) {
+    const group = chatTab === 'group';
+    const title = group ? activeGroup?.name : activeConv?.peer_nickname || activeConv?.peer_username;
+    const recent = quickSelected ? [] : [
+      ...conversations.map(c => ({ id: c.id, group: false, room: null, name: c.peer_nickname || c.peer_username, avatar: c.peer_avatar,
+        at: c.last_message_at, unread: c.unread_count, preview: c.last_message_preview })),
+      ...groups.filter(g => g.is_member).map(g => ({ id: g.id, group: true, room: g, name: g.name, avatar: undefined,
+        at: g.last_message_at || g.created_at, unread: g.unread_count, preview: g.last_message_preview })),
+    ].sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0));
+    const filtered = recent.filter(row => quickFilter === '全部' || row.group === (quickFilter === '群聊'));
+    const blocked = group ? !activeGroup?.is_member : Boolean(activeConv?.is_blocked || activeConv?.is_blocked_by_peer);
+    const attachment = pendingImageUrl ? quickMediaUrl(pendingImageUrl) : null;
+    const attachmentLabel = attachment && quickMediaIsSticker(attachment) ? '表情' : '图片';
+    const uploadBusy = pendingImageUploading;
+    const canSend = !blocked && !uploadBusy && (!pendingImageUrl || !!attachment) && !!(attachment || inputText.trim());
+    const recalled = (id: string) => recalledMessagesRef.current.has(id) ||
+      (group ? groupMessages : messages).some(item => item.id === id && item.is_recalled);
+    const recall = async (message: ChatMessage | GroupChatMessage) => {
+      if (quickRecalling || recalled(message.id)) return;
+      setQuickRecalling(message.id);
+      try {
+        // Moderating another member always goes through the shared group confirmation.
+        if (message.sender_id === user?.id && !await confirmModal({
+          title: '撤回消息',
+          description: '确定撤回这条消息？',
+          danger: true, confirmText: '撤回',
+        })) return;
+        if (currentDraftKeyRef.current !== draftKey || recalledMessagesRef.current.has(message.id)) return;
+        if (group) await handleRecallGroupMessage(message.id);
+        else await handleRecall(message.id);
+      } finally { setQuickRecalling(''); }
+    };
+    const actionClass = 'wb-pressable grid size-7 place-items-center rounded-full text-wb-text-muted hover:bg-wb-bg-subtle hover:text-wb-brand focus-visible:text-wb-brand';
+    const bubble = (message: ChatMessage | GroupChatMessage) => {
+      const mine = message.sender_id === user?.id;
+      const delivery = outgoing[message.id];
+      const roomMessage = group && 'sender_username' in message ? message : null;
+      const sender = mine ? user?.nickname || user?.username || '我'
+        : roomMessage?.sender_nickname || roomMessage?.sender_username || title || '对方';
+      const mediaMessage = !message.is_recalled && ['text', 'image', 'sticker'].includes(message.msg_type);
+      const parsed = mediaMessage ? splitQuickChatMedia(message.content || '') : null;
+      const images = parsed?.images ?? [];
+      const text = message.is_recalled ? '消息已撤回'
+        : message.msg_type === 'text' ? parsed?.caption ?? ''
+        : mediaMessage ? images.length ? parsed?.caption ?? '' : message.msg_type === 'sticker' ? '[表情不可预览]' : '[图片不可预览]'
+        : compactCard(message.msg_type, message.content);
+      const snippet = [text, ...new Set(images.map(url => quickMediaIsSticker(url) ? '[表情]' : '[图片]'))].filter(Boolean).join(' ');
+      const interactive = !delivery && !message.is_recalled;
+      // The direct recall API enforces two minutes even for site admins.
+      const recallUntil = group && canModerateGroup ? Infinity : mine ? Date.parse(message.created_at) + 120000 : 0;
+      const quote = message.reply_to_id && !message.is_recalled
+        ? recalled(message.reply_to_id) ? '原消息已撤回' : formatPreview(compactSnippet(message.reply_snippet)) || '引用消息'
+        : null;
+      return <div key={messageRowKey(message, user?.id)} data-msg-id={message.id} className={'flex flex-col gap-1 px-3 py-1.5 ' + (mine ? 'items-end' : 'items-start') + (highlightMsgId === message.id ? ' rounded-xl bg-wb-warn/15 ring-1 ring-inset ring-wb-warn/40' : '')}>
+        {!mine && roomMessage && <span className="max-w-full truncate text-2xs text-wb-text-muted">{sender}</span>}
+        <QuickMessage holdTimeline={holdTimeline} key={message.is_recalled ? 'recalled' : 'message'} mine={mine} sender={sender} media={images.length > 0}
+          reply={interactive && !blocked ? () => beginReply({ id: message.id, sender, snippet: snippet.slice(0, 80) }, roomMessage?.sender_username) : undefined}
+          mention={interactive && roomMessage?.sender_username && !mine ? () => handleQuickMention(roomMessage.sender_username) : undefined}
+          recall={interactive ? () => void recall(message) : undefined} recallUntil={recallUntil} recalling={!!quickRecalling}>
+          {quote && <button type="button" onClick={event => { event.stopPropagation(); jumpToMessage(message.reply_to_id); }} title="定位原消息" className="mb-1 block max-w-full line-clamp-2 border-l-2 border-current pl-2 text-left text-xs opacity-80 hover:opacity-100">{message.reply_sender}：{quote}</button>}
+          {text}
+          {images.length > 0 && <div className={text ? 'mt-1 flex flex-wrap gap-1.5' : 'flex flex-wrap gap-1.5'}>
+            {images.map(url => {
+              const sticker = quickMediaIsSticker(url);
+              const label = sticker ? '表情' : '图片';
+              return <button key={url} type="button" aria-label={'查看' + label}
+                className="block max-w-full cursor-zoom-in overflow-hidden rounded-xl bg-wb-bg-subtle/70 focus-visible:outline-2 focus-visible:outline-wb-brand"
+                onClick={event => { event.stopPropagation(); setLightboxImg(url); }}>
+                <SafeImage src={url} compatiblePreview alt={label}
+                  className={sticker ? 'block size-24 max-w-full object-contain' : 'block h-28 w-40 max-w-full object-contain'} />
+              </button>;
+            })}
+          </div>}
+          {delivery?.status === 'sending' && (
+            <span role="status" aria-label="发送中" className="pointer-events-none absolute right-full top-1/2 mr-0.5 -translate-y-1/2 text-wb-text-muted">
+              <Loader2 aria-hidden="true" className="size-2.5 motion-safe:animate-spin" />
+            </span>
+          )}
+        </QuickMessage>
+        {delivery?.status === 'failed' && <button className="py-1 text-xs text-wb-danger" onClick={() => void deliverMessage(delivery)}>{delivery.error} · 重试</button>}
+      </div>;
+    };
+    const submit = () => {
+      if (!canSend || uploadLocksRef.current.has(draftKey)) return;
+      // The full composer owns the quote, text, attachment and retry envelope.
+      if (replyTarget && recalled(replyTarget.id)) {
+        setReplyTarget(null);
+        toast.info('原消息已撤回，引用已取消，请确认后再发送');
+        return;
+      }
+      handleSendMessage();
+      inputRef.current?.focus({ preventScroll: true });
+    };
+    const setQuickSticker = (url: string) => {
+      if (blocked || currentDraftKeyRef.current !== draftKey || uploadLocksRef.current.has(draftKey)) return;
+      if (pendingImageUrl) { toast.info('请先移除当前附件'); return; }
+      const path = quickMediaUrl(url);
+      if (!path) { toast.error('无法使用这个表情'); return; }
+      setPendingImageUrl(path);
+      inputRef.current?.focus({ preventScroll: true });
+    };
+    const insertQuickEmoji = (emoji: string) => {
+      const input = inputRef.current;
+      if (!input || currentDraftKeyRef.current !== draftKey) return;
+      const position = input.selectionStart;
+      setInputText(inputText.slice(0, position) + emoji + inputText.slice(input.selectionEnd));
+      input.focus({ preventScroll: true });
+      requestAnimationFrame(() => {
+        if (inputRef.current === input && currentDraftKeyRef.current === draftKey) {
+          input.setSelectionRange(position + emoji.length, position + emoji.length);
+        }
+      });
+    };
+    return <>{createPortal(<QuickChatPanel
+      controls={{ ...quick, maximize: () => { if (quickSelected) captureReading(); quick.maximize(); } }}
+      title={quickSelected && title ? title : '最近会话'}
+      kind={quickSelected ? group ? '群聊' : '私聊' : undefined}
+      avatar={quickSelected && (group && activeGroup ? <RoomAvatar group={activeGroup} />
+        : activeConv && <UserAvatar username={activeConv.peer_username} avatarUrl={activeConv.peer_avatar} size={36} />)}
+      back={quickSelected ? () => setQuickRoom(null) : undefined}>
+      {!quickSelected ? <>
+        <div className="mx-3 mt-3 flex rounded-full bg-wb-bg-subtle p-1" role="group" aria-label="筛选最近会话">
+          {(['全部', '私聊', '群聊'] as const).map(value => <button type="button" key={value} aria-pressed={quickFilter === value}
+            className="wb-pressable min-h-8 flex-1 rounded-full text-xs text-wb-text-secondary aria-pressed:bg-wb-bg-surface aria-pressed:font-semibold aria-pressed:text-wb-brand aria-pressed:shadow-sm"
+            onClick={() => setQuickFilter(value)}>{value}</button>)}
+        </div>
+        <div key={quickFilter} className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2">
+          {quickList === 'loading' ? <p className="p-5 text-center text-xs" role="status">正在加载会话…</p>
+            : quickList === 'error' ? <button className="w-full p-5 text-center text-wb-brand" onClick={() => setQuickReload(n => n + 1)}>会话加载失败，重试</button>
+            : !recent.length ? <p className="p-5 text-center text-xs text-wb-text-muted">暂无会话，可在完整聊天中发起私聊或加入群聊。</p>
+            : !filtered.length ? <p role="status" className="p-5 text-center text-xs text-wb-text-muted">暂无{quickFilter}会话</p>
+            : filtered.map(row => {
+              const key = (row.group ? 'g:' : 'c:') + row.id;
+              return <button type="button" key={key} className="flex w-full items-center gap-3 rounded-2xl p-3 text-left hover:bg-wb-bg-subtle"
+                onClick={() => {
+                  setChatTab(row.group ? 'group' : 'direct');
+                  if (row.group) setActiveGroupId(row.id); else setActiveConvId(row.id);
+                  setQuickRoom(key);
+                }}>
+                <span className="shrink-0" aria-hidden="true">{row.room ? <RoomAvatar group={row.room} />
+                  : <UserAvatar username={row.name} avatarUrl={row.avatar} size={36} />}</span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-1.5"><span className="truncate font-medium">{row.name}</span>
+                    <small className={'shrink-0 rounded-full px-1.5 text-2xs leading-4 ' + (row.group ? 'bg-wb-brand/10 text-wb-brand' : 'bg-wb-bg-subtle text-wb-text-secondary')}>{row.group ? '群聊' : '私聊'}</small></span>
+                  <span className="mt-0.5 block truncate text-xs text-wb-text-muted">{drafts[key] ? '有未发送的草稿' : formatPreview(compactSnippet(row.preview)) || '暂无消息'}</span>
+                </span>
+                {!!row.unread && <span className="rounded-full bg-wb-danger px-1.5 text-2xs leading-5 text-white">{row.unread > 99 ? '99+' : row.unread}</span>}
+              </button>;
+            })}
+        </div>
+      </> : <>
+        {messageLoadError && <button className="p-2 text-xs text-wb-danger" onClick={() => resyncRef.current?.()}>消息加载失败，点击重试</button>}
+        {loadingMessages && <p className="p-2 text-center text-xs" role="status">正在同步…</p>}
+        {!loadingMessages && !messageLoadError && !(group ? displayedGroupMessages : displayedMessages).length &&
+          <p className="p-4 text-center text-xs text-wb-text-muted">暂无消息</p>}
+        {group ? <Virtuoso key={draftKey} ref={groupVirtuosoRef} scrollerRef={bindGroupScroller}
+          className="min-h-0 flex-1" style={{ overflowAnchor: 'none', overscrollBehaviorY: 'contain' }}
+          tabIndex={0} aria-label="群聊消息" {...groupEvents} totalListHeightChanged={syncGroupBottom}
+          onWheel={event => { groupEvents.onWheel(event); handleQuickHistoryWheel(event, true); }}
+          onKeyDown={event => { groupEvents.onKeyDown(event); handleQuickHistoryKey(event, true); }}
+          onTouchStart={event => { groupEvents.onTouchStart(event); startQuickHistoryTouch(event); }}
+          onTouchMove={event => { groupEvents.onTouchMove(event); moveQuickHistoryTouch(event, true); }}
+          data={displayedGroupMessages} firstItemIndex={groupFirstItemIndex} initialTopMostItemIndex={{ index: 'LAST', align: 'end' }}
+          context={{ canLoad: hasMoreGroupHistory, loading: loadingGroupHistory, load: loadMoreGroupHistory, failed: quickHistoryFailed }}
+          components={QUICK_GROUP_LIST_COMPONENTS}
+          computeItemKey={(_, msg) => messageRowKey(msg, user?.id)} defaultItemHeight={70} itemContent={(_, msg) => bubble(msg)} />
+        : <Virtuoso key={draftKey} ref={directVirtuosoRef} scrollerRef={bindDirectTimeline}
+            className="min-h-0 flex-1" style={{ overflowAnchor: 'none', overscrollBehaviorY: 'contain' }}
+            tabIndex={0} aria-label="私聊消息" {...directTimelineEvents} totalListHeightChanged={directHeightChanged}
+            onWheel={event => { directTimelineEvents.onWheel(event); handleQuickHistoryWheel(event, false); }}
+            onKeyDown={event => { directTimelineEvents.onKeyDown(event); handleQuickHistoryKey(event, false); }}
+            onTouchStart={event => { directTimelineEvents.onTouchStart(event); startQuickHistoryTouch(event); }}
+            onTouchMove={event => { directTimelineEvents.onTouchMove(event); moveQuickHistoryTouch(event, false); }}
+            data={displayedMessages} firstItemIndex={directFirstItemIndex} initialTopMostItemIndex={{ index: 'LAST', align: 'end' }}
+            context={{ canLoad: hasMoreDirect, loading: loadingDirectHistory, load: loadMoreDirectHistory, failed: quickHistoryFailed }}
+            components={QUICK_DIRECT_LIST_COMPONENTS}
+            computeItemKey={(_, msg) => messageRowKey(msg, user?.id)} defaultItemHeight={70}
+            increaseViewportBy={{ top: 160, bottom: 160 }} itemContent={(_, msg) => <div ref={directAnchor.observeRow}>{bubble(msg)}</div>} />}
+        {showBackToBottom && <div className="flex justify-center p-1">{latestMessageButton}</div>}
+        {!blocked && <EmojiStickerPanel
+          isOpen={showEmojiPicker} anchor={emojiAnchorRef.current}
+          onClose={() => setShowEmojiPicker(false)}
+          onSelectEmoji={insertQuickEmoji} onSelectSticker={setQuickSticker} />}
+        {blocked ? <p className="p-4 text-center text-xs text-wb-text-muted">{group ? '加入群聊后可发消息' : '当前无法发送私聊消息'}</p>
+          : <form className="relative shrink-0 border-t border-wb-border-subtle p-3"
+              onSubmit={e => { e.preventDefault(); submit(); }} {...imageDrop.handlers}>
+            {imageDrop.dragging && <div className={DROP_HINT_CLASS}><ImagePlus size={16} />松开即可上传图片</div>}
+            {uploadBusy || pendingImageUrl ? <div className="mb-2 flex items-center gap-2 rounded-xl bg-wb-bg-subtle p-1.5 text-xs">
+              {uploadBusy ? <>
+                <Loader2 className="size-5 animate-spin text-wb-brand motion-reduce:animate-none" aria-hidden="true" />
+                <span role="status">正在上传图片{uploadPercent > 0 ? ` · ${uploadPercent}%` : '…'}</span>
+              </> : <>
+                {attachment && <SafeImage src={attachment} compatiblePreview alt={'待发送' + attachmentLabel}
+                  className="block size-9 shrink-0 rounded-lg object-contain" />}
+                <span className="min-w-0 flex-1">{attachment ? attachmentLabel + '已就绪，可与文字一起发送' : '附件无法预览，请移除后重新选择'}</span>
+                <button type="button" className={actionClass} aria-label="移除待发送附件" onClick={() => setPendingImageUrl(null)}><X size={14} /></button>
+              </>}
+            </div> : null}
+            {replyTarget && <div className="mb-2 flex items-center gap-2 rounded-lg bg-wb-bg-subtle pl-2 text-xs">
+              <span className="min-w-0 flex-1 truncate">回复 {replyTarget.sender}：{recalled(replyTarget.id) ? '原消息已撤回' : compactSnippet(replyTarget.snippet)}</span>
+              <button type="button" className={actionClass} aria-label="取消引用" onClick={() => {
+                setReplyTarget(null);
+                inputRef.current?.focus({preventScroll: true});
+              }}><X size={14} /></button>
+            </div>}
+            {group && showMentionPopover && <div ref={mentionPopoverRef}
+              className="absolute inset-x-3 bottom-full z-10 mb-1 max-h-[min(12rem,32dvh)] overflow-y-auto overscroll-contain rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-1.5 text-xs shadow-lg">
+              {loadingMembers && <div role="status" className="p-2">正在加载群成员…</div>}
+              {membersFailed && <button type="button" className="w-full p-2 text-wb-brand"
+                onClick={() => visibleGroupId && void fetchGroupMembers(visibleGroupId)}>成员加载失败，重试</button>}
+              {!membersFailed && !loadingMembers && !mentionCandidates.length && <p className="p-2" role="status">没有匹配的成员</p>}
+              <div role="listbox" id="quick-mentions" aria-label="选择要提及的群成员">
+                {mentionCandidates.map((member, index) =>
+                  <button key={member.user_id} id={'quick-mention-' + index} ref={el => { mentionItemRefs.current[index] = el; }}
+                    tabIndex={-1} type="button" role="option" aria-selected={mentionIndex === index}
+                    className="flex min-h-9 w-full items-center gap-2 rounded-lg px-2 text-left hover:bg-wb-bg-subtle aria-selected:bg-wb-brand/10"
+                    onMouseDown={e => e.preventDefault()} onClick={() => handleSelectMention(member)}>
+                    <strong className="truncate">{member.nickname || member.username}</strong>
+                    <span className="min-w-0 truncate text-wb-text-muted">{member.is_all ? '通知所有人' : '@' + member.username}</span>
+                  </button>)}
+              </div>
+            </div>}
+            <div className="wb-composer-actions flex items-center gap-1.5">
+              <input ref={quickImageInput} type="file" accept="image/*" hidden onChange={event => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = '';
+                if (file) void uploadPendingImage(file);
+              }} />
+              <button type="button" className={actionClass + ' shrink-0 disabled:opacity-40'}
+                aria-label="选择图片" title="选择图片（也支持粘贴和拖放）" disabled={uploadBusy || Boolean(pendingImageUrl)}
+                onClick={() => { setShowEmojiPicker(false); quickImageInput.current?.click(); }}><ImagePlus size={17} /></button>
+              <button type="button" className={actionClass + ' shrink-0'} aria-label="选择表情" title="选择表情"
+                aria-expanded={showEmojiPicker} onClick={event => {
+                  emojiAnchorRef.current = event.currentTarget;
+                  setShowMentionPopover(false);
+                  setShowEmojiPicker(open => !open);
+                }}><Smile size={17} /></button>
+              {group && <button type="button" className={actionClass + ' shrink-0'} aria-label="提及群成员"
+                aria-haspopup="listbox" aria-expanded={showMentionPopover}
+                onClick={() => { setShowEmojiPicker(false); openQuickMentions(); }}><AtSign size={17} /></button>}
+              <textarea ref={inputRef} rows={2} value={inputText} aria-label="聊天小窗消息" placeholder="说点什么…"
+                aria-controls={group && showMentionPopover ? 'quick-mentions' : undefined}
+                aria-autocomplete={group ? 'list' : undefined}
+                aria-activedescendant={group && showMentionPopover && mentionCandidates[mentionIndex] ? 'quick-mention-' + mentionIndex : undefined}
+                className="min-w-0 flex-1 resize-none rounded-xl bg-wb-bg-subtle px-3 py-2 text-sm leading-5"
+                onChange={handleInputChange} onKeyDown={event => handleInputKeyDown(event)}
+                onPaste={event => {
+                  const file = Array.from(event.clipboardData.files).find(item => item.type.startsWith('image/'));
+                  if (!file) return; // ordinary text keeps native cursor and clipboard behavior
+                  event.preventDefault();
+                  void uploadPendingImage(file);
+                }} />
+              <button type="submit" className="wb-pressable grid size-10 place-items-center rounded-full bg-wb-brand text-white disabled:opacity-40"
+                aria-label="发送消息" disabled={!canSend}><Send size={17} /></button>
+            </div>
+          </form>}
+      </>}
+    </QuickChatPanel>, document.body)}
+      {quickSelected && <ImageLightbox src={lightboxImg} onClose={() => setLightboxImg(null)} />}
+    </>;
+  }
+
+  const quickGroupActions = [
+    { label: '签到', icon: CalendarCheck, act: sendGroupCheckin, busy: checkinReadyRoom !== activeGroupId || !checkinCfg.text.trim() },
+    { label: '掷骰子', icon: Dices, act: () => { void rollDice(); }, busy: diceBusy },
+    { label: '每日求签', icon: Sparkles, act: openFortune, busy: false },
+  ];
+
+  const chatHasSelection = chatTab === 'direct' ? Boolean(activeConv) : Boolean(activeGroup);
+  const previewMessage = fortuneView && fortuneView !== 'mine'
+    ? groupMessages.find(message => message.id === fortuneView && message.msg_type === 'fortune_card' && !message.is_recalled)
+    : undefined;
+  const sharedFortune = previewMessage ? readFortuneCard(previewMessage.content) : null;
+
   return (
-    <div className={isPro
+    <div className={`${isPro
       ? (isFullscreen
-          ? 'fixed inset-0 z-[120] w-screen h-screen max-w-none bg-wb-bg-surface p-0 flex flex-col overflow-hidden'
-          : 'w-full max-w-[1780px] mx-auto px-0 sm:px-2 md:px-4 py-0 sm:py-2 md:py-3')
-      : 'max-w-5xl mx-auto px-4 py-6'}>
+          ? 'fixed inset-0 z-[120] flex h-dvh w-full max-w-none flex-col overflow-hidden bg-wb-bg-surface p-0'
+          : 'mx-auto w-full max-w-[1780px] min-w-0 md:px-4 md:py-2')
+      : 'wb-layout-page max-w-6xl'}`}>
+      {matchPrompt}
+      {isActive && !motionProfile.reduced && !stealth && stealthTheme === 'normal' && cardMode !== 'plain' && levelFirework?.roomId === visibleGroupId && levelFirework?.userId === user?.id && (
+        <GroupLevelFireworks />
+      )}
       {/* 专业版专属工具行：横跨聊天卡片顶部，折叠左侧列表后依然可用，不压任何标题栏 */}
       {isPro && !isFullscreen && (
         <div className="hidden md:flex items-center gap-1.5 px-1 pb-2 shrink-0">
           <span className="text-3xs text-wb-text-muted font-mono shrink-0 mr-0.5">PRO</span>
           <button
             type="button"
+            aria-controls="wb-chat-sidebar"
+            aria-expanded={!(sidebarCollapsed && chatHasSelection)}
+            disabled={!chatHasSelection}
             onClick={() => setSidebarCollapsed((v) => !v)}
             title={sidebarCollapsed ? '展开左侧会话列表' : '收起左侧会话列表'}
             aria-label={sidebarCollapsed ? '展开左侧会话列表' : '收起左侧会话列表'}
-            className={`inline-flex items-center justify-center w-7 h-7 rounded-md border transition-all shrink-0 ${
+            className={`hidden items-center justify-center w-7 h-7 rounded-md border transition-all shrink-0 lg:inline-flex ${
               sidebarCollapsed
                 ? 'bg-wb-brand/10 text-wb-brand border-wb-brand/30'
                 : 'bg-wb-bg-subtle text-wb-text-secondary border-wb-border-subtle hover:text-wb-text-primary'
@@ -3269,6 +4613,7 @@ export const Chat: React.FC<Props> = ({
           >
             <Terminal className="w-3.5 h-3.5" /> {stealth ? '气泡视图' : '摸鱼终端'}
           </button>
+          {cardModePicker}
           <div className="flex-1" />
           <ProChatControls
             compact
@@ -3280,28 +4625,35 @@ export const Chat: React.FC<Props> = ({
         </div>
       )}
       <div
+        data-tools={isPro && !isFullscreen}
+        data-classic={!isPro}
+        data-immersive={isPro && chatHasSelection}
+        data-expanded={isPro && isFullscreen}
         className={isPro
           ? (isFullscreen
-              ? 'flex-1 rounded-none border-0 overflow-hidden flex flex-col md:flex-row relative w-full h-full bg-wb-bg-surface'
-              : 'h-[calc(100dvh-104px)] md:h-[calc(100dvh-115px)] rounded-none md:rounded-2xl bg-wb-bg-surface border-0 md:border border-wb-border-subtle shadow-none md:shadow-xs overflow-hidden flex flex-col md:flex-row relative w-full')
-          : 'h-[calc(100dvh-190px)] md:h-[calc(100dvh-120px)] rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-card overflow-hidden flex flex-col md:flex-row relative'}
+              ? 'wb-chat-frame relative flex w-full min-w-0 flex-1 flex-col overflow-hidden rounded-none border-0 bg-wb-bg-surface lg:flex-row'
+              : 'wb-chat-frame relative flex w-full min-w-0 flex-col overflow-hidden rounded-none border-0 border-wb-border-subtle bg-wb-bg-surface md:rounded-2xl md:border md:shadow-xs lg:flex-row')
+          : 'wb-chat-frame relative flex min-w-0 flex-col overflow-hidden rounded-2xl border border-wb-border-subtle bg-wb-bg-surface shadow-card sm:rounded-3xl lg:flex-row'}
         style={
           // 仅在软键盘把可视区压矮时收缩（留出容器顶部与页面边距），桌面端保持原布局
-          vvHeight !== null && vvHeight < window.innerHeight - 120 && window.innerWidth < 768
-            ? { height: `${Math.max(280, vvHeight - 100)}px` }
+          vvHeight !== null && vvHeight < window.innerHeight - 120 && window.innerWidth < 1024
+            ? { blockSize: `${Math.max(150, vvHeight - (isPro && isFullscreen ? 0 : 68))}px` }
             : undefined
         }
       >
         {/* 专业版：摸鱼终端 / 群成员看板开关（不占布局，absolute 悬浮） */}
         {/* 左侧会话/群聊列表抽屉 (移动端若打开了聊天则隐藏列表，仅在目标会话真实存在时隐藏，防止白屏) */}
         <aside
-          className={`w-full md:w-80 border-r border-wb-border-subtle flex-col bg-wb-bg-subtle/30 ${
-            isPro && sidebarCollapsed
-              ? 'hidden'
-              : (chatTab === 'direct' && activeConv) || (chatTab === 'group' && activeGroup)
-                ? 'hidden md:flex'
-                : 'flex'
+          className={`wb-chat-sidebar flex min-h-0 min-w-0 shrink-0 lg:border-r border-wb-border-subtle flex-col bg-wb-bg-subtle/30 overflow-hidden ${
+            isPro && sidebarCollapsed && chatHasSelection
+              ? 'opacity-0 pointer-events-none border-r-0'
+              : chatHasSelection
+                ? 'max-lg:hidden w-full lg:w-[clamp(13rem,24vw,20rem)] opacity-100'
+                : 'w-full lg:w-[clamp(13rem,24vw,20rem)] opacity-100'
           }`}
+          id="wb-chat-sidebar"
+          inert={isPro && sidebarCollapsed && chatHasSelection}
+          data-collapsed={isPro && sidebarCollapsed && chatHasSelection ? 'true' : 'false'}
         >
           {/* 顶栏：私聊 / 群聊 双 Tab 切换器 */}
           <div className="p-3 border-b border-wb-border-subtle flex items-center justify-between gap-2">
@@ -3321,14 +4673,14 @@ export const Chat: React.FC<Props> = ({
                 {chatTab === 'direct' && (
                   <motion.div
                     layoutId="chat-tab-pill"
-                    transition={{ type: 'spring', stiffness: 480, damping: 36 }}
-                    className="absolute inset-0 bg-wb-text-primary rounded-xl shadow-sm -z-10"
+                    transition={motionProfile.spring({ type: 'spring', stiffness: 480, damping: 36 })}
+                    className="wb-lens wb-lens-ink absolute inset-0 bg-wb-text-primary rounded-xl shadow-sm -z-10"
                   />
                 )}
                 <MessageSquare className="w-3.5 h-3.5" />
                 <span>私聊</span>
                 {conversations.some((c) => (c.unread_count || 0) > 0) && (
-                  <span className="w-2 h-2 rounded-full bg-wb-danger animate-pulse" />
+                  <span className="w-2 h-2 rounded-full bg-wb-danger" />
                 )}
               </button>
               <button
@@ -3346,8 +4698,8 @@ export const Chat: React.FC<Props> = ({
                 {chatTab === 'group' && (
                   <motion.div
                     layoutId="chat-tab-pill"
-                    transition={{ type: 'spring', stiffness: 480, damping: 36 }}
-                    className="absolute inset-0 bg-wb-text-primary rounded-xl shadow-sm -z-10"
+                    transition={motionProfile.spring({ type: 'spring', stiffness: 480, damping: 36 })}
+                    className="wb-lens wb-lens-ink absolute inset-0 bg-wb-text-primary rounded-xl shadow-sm -z-10"
                   />
                 )}
                 <Users className="w-3.5 h-3.5" />
@@ -3473,8 +4825,8 @@ export const Chat: React.FC<Props> = ({
                               </span>
                             )}
                             {conv.unread_count && conv.unread_count > 0 && activeConvId !== conv.id ? (
-                              <span className="px-1.5 py-0.2 rounded-full text-3xs font-bold bg-wb-danger text-white min-w-[17px] text-center leading-tight animate-pulse">
-                                {conv.unread_count > 99 ? '99+' : conv.unread_count}
+                              <span className="px-1.5 py-0.2 rounded-full text-3xs font-bold bg-wb-danger text-white min-w-[17px] text-center leading-tight">
+                                <AnimatedCount value={conv.unread_count} limit={99} />
                               </span>
                             ) : null}
                           </div>
@@ -3544,8 +4896,8 @@ export const Chat: React.FC<Props> = ({
                     {groupFilter === 'all' && (
                       <motion.div
                         layoutId="chat-group-filter-pill"
-                        transition={{ type: 'spring', stiffness: 480, damping: 36 }}
-                        className="absolute inset-0 bg-wb-bg-subtle rounded-xl shadow-xs -z-10"
+                        transition={motionProfile.spring({ type: 'spring', stiffness: 480, damping: 36 })}
+                        className="wb-lens absolute inset-0 bg-wb-bg-subtle rounded-xl shadow-xs -z-10"
                       />
                     )}
                     <Layers className="w-3 h-3 text-wb-text-muted" />
@@ -3563,8 +4915,8 @@ export const Chat: React.FC<Props> = ({
                     {groupFilter === 'public' && (
                       <motion.div
                         layoutId="chat-group-filter-pill"
-                        transition={{ type: 'spring', stiffness: 480, damping: 36 }}
-                        className="absolute inset-0 bg-wb-bg-subtle rounded-xl shadow-xs -z-10"
+                        transition={motionProfile.spring({ type: 'spring', stiffness: 480, damping: 36 })}
+                        className="wb-lens absolute inset-0 bg-wb-bg-subtle rounded-xl shadow-xs -z-10"
                       />
                     )}
                     <Globe className="w-3 h-3 text-wb-brand" />
@@ -3582,8 +4934,8 @@ export const Chat: React.FC<Props> = ({
                     {groupFilter === 'private' && (
                       <motion.div
                         layoutId="chat-group-filter-pill"
-                        transition={{ type: 'spring', stiffness: 480, damping: 36 }}
-                        className="absolute inset-0 bg-wb-bg-subtle rounded-xl shadow-xs -z-10"
+                        transition={motionProfile.spring({ type: 'spring', stiffness: 480, damping: 36 })}
+                        className="wb-lens absolute inset-0 bg-wb-bg-subtle rounded-xl shadow-xs -z-10"
                       />
                     )}
                     <Lock className="w-3 h-3 text-wb-warn" />
@@ -3642,16 +4994,7 @@ export const Chat: React.FC<Props> = ({
                             activeGroupId === group.id ? 'bg-wb-bg-subtle font-medium' : 'hover:bg-wb-bg-subtle/50'
                           }`}
                         >
-                          <SafeImage
-                            compatiblePreview src={groupAvatarUrl(group) || undefined}
-                            alt={group.name}
-                            className="w-9 h-9 rounded-2xl object-cover border border-wb-border-subtle flex-shrink-0"
-                            fallback={
-                              <div className="w-9 h-9 rounded-2xl bg-gradient-to-br from-wb-info/10 to-purple-500/20 border border-wb-border-subtle flex items-center justify-center text-wb-text-primary flex-shrink-0 relative">
-                                {group.is_public ? <Globe className="w-4 h-4 text-wb-brand" /> : <Lock className="w-4 h-4 text-wb-warn" />}
-                              </div>
-                            }
-                          />
+                          <RoomAvatar group={group} />
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center justify-between gap-1">
                               <div className="flex items-center gap-1.5 min-w-0">
@@ -3725,8 +5068,8 @@ export const Chat: React.FC<Props> = ({
                                       title="免打扰：有新消息但不提醒"
                                     />
                                   ) : (
-                                    <span className="px-1.5 py-0.2 rounded-full text-3xs font-bold bg-wb-danger text-white min-w-[17px] text-center leading-tight animate-pulse">
-                                      {(group.unread_count || 0) > 99 ? '99+' : group.unread_count}
+                                    <span className="px-1.5 py-0.2 rounded-full text-3xs font-bold bg-wb-danger text-white min-w-[17px] text-center leading-tight">
+                                      <AnimatedCount value={group.unread_count || 0} limit={99} />
                                     </span>
                                   )
                                 )}
@@ -3750,9 +5093,10 @@ export const Chat: React.FC<Props> = ({
 
         {/* 右侧聊天窗口 (移动端未选择会话时隐藏) */}
         <main
-          className={`relative flex-1 flex-col bg-wb-bg-surface overflow-hidden ${
-            (chatTab === 'direct' && !activeConv) || (chatTab === 'group' && !activeGroup)
-              ? 'hidden md:flex'
+          ref={conversationPanel}
+          className={`relative min-h-0 min-w-0 flex-1 flex-col bg-wb-bg-surface overflow-hidden ${
+            !chatHasSelection
+              ? 'hidden lg:flex'
               : 'flex'
           }`}
         >
@@ -3766,7 +5110,7 @@ export const Chat: React.FC<Props> = ({
                     <button
                       type="button"
                       onClick={() => setActiveConvId(null)}
-                      className="md:hidden p-1.5 -ml-1 text-wb-text-secondary hover:text-wb-text-primary rounded-xl hover:bg-wb-bg-subtle transition-colors"
+                      className="wb-control wb-control-sm wb-control-icon lg:hidden -ml-1 text-wb-text-secondary hover:text-wb-text-primary rounded-xl hover:bg-wb-bg-subtle transition-colors"
                       title="返回会话列表"
                     >
                       <ArrowLeft className="w-4 h-4" />
@@ -3824,7 +5168,7 @@ export const Chat: React.FC<Props> = ({
                     <button
                       type="button"
                       onClick={() => setShowActionMenu(!showActionMenu)}
-                      className="p-2 rounded-xl text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors"
+                      className="wb-control wb-control-sm wb-control-icon rounded-xl text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors"
                       title="会话管理设置"
                     >
                       <MoreVertical className="w-4 h-4" />
@@ -3898,31 +5242,39 @@ export const Chat: React.FC<Props> = ({
                 </div>
 
                 {/* 私聊消息滚动视窗 */}
-                <div
-                  ref={convScrollRef}
-                  data-stealth={stealth ? 'true' : undefined}
-                  className={stealth
-                    ? 'wb-msg-viewport wb-msg-list flex-1 overflow-y-auto p-3 space-y-1 bg-zinc-50/70 dark:bg-zinc-950/60 font-mono text-xs'
-                    : 'wb-msg-viewport wb-msg-list flex-1 overflow-y-auto p-4 md:p-6 space-y-4'}
-                  onScroll={handleMsgScroll}
-                >
-                  {messages.length === 0 ? (
+                {messageLoadError && <button type="button" onClick={() => activeConvId && void loadConversationMessages(activeConvId, true)}
+                  className="mx-auto my-2 shrink-0 rounded-lg border border-wb-border-subtle px-3 py-2 text-xs text-wb-text-secondary hover:bg-wb-bg-subtle">消息加载失败，点击重试</button>}
+                {displayedMessages.length === 0 ? (
                     // 加载中不显示"暂无消息记录"，否则先空状态再出列表会有明显闪动
-                    loadingMessages ? (
-                      <div className="py-20 text-center text-2xs text-wb-text-muted">正在加载消息…</div>
+                    messageLoadError ? <div className="flex-1" /> : loadingMessages ? (
+                      <div className="flex-1 py-20 text-center text-2xs text-wb-text-muted">正在加载消息…</div>
                     ) : (
-                      <div className="py-20 text-center text-xs text-wb-text-muted space-y-2">
+                      <div className="flex-1 py-20 text-center text-xs text-wb-text-muted space-y-2">
                         <Sparkles className="w-6 h-6 mx-auto opacity-40 text-wb-warn" />
                         <p>暂无消息记录</p>
                         <p className="text-2xs opacity-75">发送一条问候，开启交流吧！</p>
                       </div>
                     )
                   ) : (
-                    messages.map((msg) => {
+                    <Virtuoso key={activeConvId || 'direct'} ref={directVirtuosoRef} scrollerRef={bindDirectTimeline}
+                      data-stealth={stealth ? 'true' : undefined}
+                      className={stealth
+                        ? 'group-scroll min-h-0 flex-1 bg-zinc-50/70 dark:bg-zinc-950/60 font-mono text-xs'
+                        : 'group-scroll min-h-0 flex-1'}
+                      style={{ overflowAnchor: 'none', overscrollBehaviorY: 'contain' }}
+                      tabIndex={0} aria-label="私聊消息" {...directTimelineEvents} totalListHeightChanged={directHeightChanged}
+                      data={displayedMessages} firstItemIndex={directFirstItemIndex}
+                      initialTopMostItemIndex={readingAnchor.current?.key === draftKey
+                        ? { index: readingAnchor.current.index, align: 'start' } : { index: 'LAST', align: 'end' }}
+                      computeItemKey={(_, msg) => messageRowKey(msg, user?.id)} defaultItemHeight={80}
+                      increaseViewportBy={{ top: 300, bottom: 300 }}
+                      context={{ canLoad: hasMoreDirect, loading: loadingDirectHistory, load: loadMoreDirectHistory }}
+                      components={DIRECT_LIST_COMPONENTS}
+                      itemContent={(_, msg) => <div ref={directAnchor.observeRow} className={stealth ? 'px-3 py-0.5' : 'px-4 py-2 md:px-6'}>{(() => {
                       const isMe = msg.sender_id === user?.id;
                       if (msg.is_recalled) {
                         return (
-                          <div key={msg.id} className="flex justify-center my-2 select-none">
+                          <div key={msg.id} data-msg-id={msg.id} ref={enterMessage} data-entry={'recall-' + msg.id} className="flex justify-center my-2 px-4 md:px-6 select-none">
                             <div className="inline-flex items-center gap-1.5">
                               <span className="inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full bg-wb-bg-subtle/80 border border-wb-border-subtle/50 text-2xs text-wb-text-muted">
                                 {isMe ? '你撤回了一条消息' : '对方撤回了一条消息'}
@@ -3945,7 +5297,7 @@ export const Chat: React.FC<Props> = ({
                       }
                       return (
                         <div
-                          key={msg.id}
+                          key={messageRowKey(msg, user?.id)}
                           data-msg-id={msg.id}
                           data-stealth-row={stealth ? 'true' : undefined}
                           onClick={() => setActiveMsgId((prev) => (prev === msg.id ? null : msg.id))}
@@ -3959,7 +5311,7 @@ export const Chat: React.FC<Props> = ({
                             size="sm"
                           />
 
-                          <div className={`max-w-[78%] md:max-w-[65%] flex flex-col space-y-1 ${isMe ? 'items-end' : 'items-start'}`}>
+                          <div data-log-content className={`max-w-[78%] md:max-w-[65%] flex flex-col space-y-1 ${isMe ? 'items-end' : 'items-start'}`}>
                             {/* 头部行与群聊一致：昵称 + 时间 */}
                             <div className={`flex items-center gap-1.5 text-3xs text-wb-text-muted flex-wrap ${isMe ? 'flex-row-reverse justify-start' : 'justify-start'}`}>
                               <span
@@ -3973,8 +5325,11 @@ export const Chat: React.FC<Props> = ({
                               <span>{formatChatTime(msg.created_at)}</span>
                             </div>
                             <div
+                              ref={enterMessage}
+                              data-entry={msg.id} data-side={isMe ? 'end' : 'start'}
+                              data-delivery={outgoing[msg.id]?.status}
                               className={`w-fit max-w-full text-xs md:text-sm leading-relaxed break-words relative ${
-                                STICKER_URL_RE.test((msg.content || '').trim())
+                                STICKER_URL_RE.test((msg.content || '').trim()) || isSingleHttpLink(msg.content || '')
                                   ? 'bg-transparent p-0 shadow-none'
                                   : `rounded-2xl px-3.5 py-2.5 shadow-sm ${
                                       isMe
@@ -3996,18 +5351,25 @@ export const Chat: React.FC<Props> = ({
                                   <div className="text-3xs opacity-80 truncate">{formatPreview((msg as any).reply_snippet)}</div>
                                 </div>
                               )}
-                              {renderMessageContent(msg.content, user?.username)}
+                              <CardStyle.Provider value={stealth ? 'terminal' : null}>
+                                {renderMessageContent(msg.content, user?.username)}
+                              </CardStyle.Provider>
                             </div>
                             {/* 已读状态已下线：is_read 仅作为未读计数的内部水位，不再对外展示 */}
 
                           </div>
                             <MessageActions
+                              holdTimeline={holdTimeline}
                               isMe={isMe}
                               active={activeMsgId === msg.id}
-                              compensateHeader
-                              canRecall={isMe && (Date.now() - new Date(msg.created_at).getTime() < 120000 || user?.role === 'admin' || user?.role === 'super_admin')}
+                              compensateHeader={!stealth}
+                              sending={outgoing[msg.id]?.status}
+                              sendError={outgoing[msg.id]?.error}
+                              onRetry={() => { if (outgoing[msg.id]) void deliverMessage(outgoing[msg.id]); }}
+                              onCancelSend={() => clearOutgoing(msg.id)}
+                              canRecall={mayRecallDirect(msg)}
                               onRecall={() => handleRecall(msg.id)}
-                              onReply={() => setReplyTarget({
+                              onReply={() => beginReply({
                                 id: msg.id,
                                 sender: isMe
                                   ? (user?.nickname || user?.username || '')
@@ -4019,12 +5381,11 @@ export const Chat: React.FC<Props> = ({
                             />
                         </div>
                       );
-                    })
+                    })()}</div>} />
                   )}
-                  <div ref={messagesEndRef} />
-                </div>
 
                 {/* 私聊底部输入框 */}
+                {latestMessageButton && <div className="flex shrink-0 justify-end border-t border-wb-border-subtle px-2 py-1">{latestMessageButton}</div>}
                 {activeConv.is_blocked ? (
                   <div className="p-4 bg-wb-danger/5 border-t border-wb-danger/20 text-center text-xs text-wb-danger flex items-center justify-center gap-2">
                     <ShieldAlert className="w-4 h-4" />
@@ -4048,7 +5409,7 @@ export const Chat: React.FC<Props> = ({
                     )}
                     {/* 引用条：单独占一行，位于输入框上方，不再挤占输入框宽度 */}
                     {replyTarget && (
-                      <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-wb-bg-subtle border-l-2 border-wb-info text-2xs">
+                      <div className="relative z-10 flex items-center gap-2 px-3 py-1.5 rounded-xl bg-wb-bg-subtle border-l-2 border-wb-info text-2xs">
                         <Reply className="w-3 h-3 text-wb-info shrink-0" />
                         <span className="font-semibold text-wb-info shrink-0 max-w-[10rem] truncate">
                           回复 {replyTarget.sender}
@@ -4057,7 +5418,7 @@ export const Chat: React.FC<Props> = ({
                         <button
                           type="button"
                           onClick={() => setReplyTarget(null)}
-                          className="p-0.5 rounded-full text-wb-text-muted hover:text-wb-danger shrink-0"
+                          className="relative z-10 grid min-h-7 min-w-7 place-items-center rounded-full text-wb-text-muted hover:bg-wb-danger/10 hover:text-wb-danger shrink-0 pointer-events-auto"
                           title="取消引用"
                         >
                           <X className="w-3 h-3" />
@@ -4065,7 +5426,7 @@ export const Chat: React.FC<Props> = ({
                       </div>
                     )}
 
-                    <div className="flex items-center gap-1.5 md:gap-2 w-full">
+                    <div className="wb-composer-actions flex items-center gap-1.5 md:gap-2 w-full">
                     {/* 表情选择器浮层 */}
                     <EmojiStickerPanel
                       isOpen={showEmojiPicker}
@@ -4124,7 +5485,7 @@ export const Chat: React.FC<Props> = ({
                       <Smile className="w-4 h-4 md:w-5 md:h-5" />
                     </button>
 
-                    <div className="relative flex-1 min-w-0">
+                    <div className="relative grid flex-1 min-w-0">
                       {pendingImageUrl && (
                         <div className="absolute bottom-full left-0 right-0 mb-2 z-20 flex items-center gap-2 p-2 rounded-xl bg-wb-bg-surface border border-wb-border-subtle shadow-lg">
                           <img src={pendingImageUrl} alt="待发送图片" className="w-10 h-10 object-cover rounded-lg shrink-0" />
@@ -4136,13 +5497,32 @@ export const Chat: React.FC<Props> = ({
                           </button>
                         </div>
                       )}
+                      <div aria-hidden="true" className={`${COMPOSER_TEXT_STYLE} pointer-events-none invisible col-start-1 row-start-1 max-h-[120px] overflow-hidden whitespace-pre-wrap border-transparent`}>
+                        {inputText}{'\u200b'}
+                      </div>
                       <textarea
                         ref={inputRef}
+                        enterKeyHint="enter"
                         rows={1}
                         value={inputText}
                         onChange={handleInputChange}
-                        onKeyDown={handleInputKeyDown}
+                        onKeyDown={(event) => handleInputKeyDown(event)}
                         onPaste={(e) => {
+                          if (e.clipboardData.files.length === 0) {
+                            const pastedText = e.clipboardData.getData('text/plain');
+                            if (pastedText) {
+                              e.preventDefault();
+                              const target = e.currentTarget;
+                              const start = target.selectionStart;
+                              const end = target.selectionEnd;
+                              const next = inputText.slice(0, start) + pastedText + inputText.slice(end);
+                              setInputText(next);
+                              requestAnimationFrame(() => {
+                                target.selectionStart = target.selectionEnd = start + pastedText.length;
+                              });
+                            }
+                            return;
+                          }
                           const file = Array.from(e.clipboardData.files).find((f) =>
                             f.type.startsWith('image/')
                           );
@@ -4151,7 +5531,7 @@ export const Chat: React.FC<Props> = ({
                           uploadPendingImage(file);
                         }}
                         placeholder={stealth ? '> 输入控制台日志... (Enter 发送)' : (isNarrow ? '发消息…' : '发一条私信... (Enter 发送，Shift+Enter 换行，可直接粘贴图片)')}
-                        className="w-full px-4 py-2 pr-11 text-xs md:text-sm bg-wb-bg-subtle border border-wb-border-subtle rounded-2xl focus:outline-none focus:border-wb-border-strong text-wb-text-primary placeholder:text-wb-text-muted resize-none leading-relaxed max-h-[120px] overflow-y-auto no-scrollbar"
+                        className={`${COMPOSER_TEXT_STYLE} absolute inset-0 h-full rounded-2xl border-wb-border-subtle bg-wb-bg-subtle text-wb-text-primary placeholder:text-wb-text-muted focus:border-wb-border-strong focus:outline-none resize-none overflow-y-auto no-scrollbar`}
                       />
                       {/* 展开编辑：固定在输入框右上角，多行时也不会被文字压住 */}
                       <button
@@ -4166,7 +5546,8 @@ export const Chat: React.FC<Props> = ({
 
                     <button
                       type="submit"
-                      disabled={(!inputText.trim() && !pendingImageUrl) || pendingImageUploading || isSending}
+                      aria-label="发送消息"
+                      disabled={(!inputText.trim() && !pendingImageUrl) || pendingImageUploading}
                       className="wb-pressable p-2.5 rounded-capsule bg-wb-text-primary text-wb-bg-page hover:opacity-90 disabled:opacity-40 flex items-center justify-center shrink-0"
                     >
                       <Send className="w-4 h-4" />
@@ -4184,14 +5565,16 @@ export const Chat: React.FC<Props> = ({
           ) : (
             // ==================== 群聊聊天窗口 ====================
             activeGroup ? (
-              <>
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col lg:flex-row">
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
                 {/* 群聊顶部标题栏 */}
-                <div className="px-3 md:px-5 py-2.5 md:py-3 border-b border-wb-border-subtle flex items-center justify-between gap-2 bg-wb-bg-surface/80 backdrop-blur-sm relative z-20">
-                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                <div className="wb-match-header-shell">
+                <div className="wb-match-chat-header px-3 md:px-5 py-2.5 md:py-3 border-b border-wb-border-subtle flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 bg-wb-bg-surface/80 backdrop-blur-sm relative z-20">
+                  <div className="wb-match-header-title flex items-center gap-2 min-w-0 w-full sm:w-auto sm:flex-1">
                     <button
                       type="button"
                       onClick={() => setActiveGroupId(null)}
-                      className="md:hidden p-1.5 -ml-1 text-wb-text-secondary hover:text-wb-text-primary rounded-xl hover:bg-wb-bg-subtle transition-colors shrink-0"
+                      className="lg:hidden p-1.5 -ml-1 text-wb-text-secondary hover:text-wb-text-primary rounded-xl hover:bg-wb-bg-subtle transition-colors shrink-0"
                       title="返回群聊列表"
                     >
                       <ArrowLeft className="w-4 h-4" />
@@ -4274,8 +5657,10 @@ export const Chat: React.FC<Props> = ({
                     </div>
                   </div>
 
-                  {/* 右侧：申请加入 / 审批中状态 / 群成员管理按钮 */}
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  {activeGroup.is_member && <UndercoverMatchCapsule roomId={activeGroup.id} match={match} onOpen={openMatchDetails} />}
+                  {/* 窄屏操作独占一行，给群名留出空间 */}
+                  <div className="wb-match-header-controls flex items-center gap-1.5 shrink-0 w-full flex-wrap justify-end sm:w-auto sm:flex-nowrap">
+                    {cardModePicker && <div className={`mr-auto sm:mr-0 ${isPro && !isFullscreen ? 'md:hidden' : ''}`}>{cardModePicker}</div>}
                     {!activeGroup.is_member && (
                       activeGroup.has_pending_apply ? (
                         <div
@@ -4340,6 +5725,7 @@ export const Chat: React.FC<Props> = ({
                   </div>
                 </div>
 
+                </div>
                 {/* 顶部置顶群公告：只展示本人尚未确认已读的最新一条；读完自动沉入公告历史 */}
                 {(() => {
                   const canManageAnnouncement =
@@ -4450,17 +5836,12 @@ export const Chat: React.FC<Props> = ({
                   );
                 })()}
 
+                {activeGroup.is_member && <UndercoverReminders key={activeGroup.id} roomId={activeGroup.id}
+                  viewedGameId={activityKind === 'undercover' ? viewedUndercoverId : null} onOpen={id => openDockGame('undercover', id)} />}
                 {/* 群聊消息滚动视窗 */}
-                <div
-                  ref={groupScrollRef}
-                  data-stealth={stealth ? 'true' : undefined}
-                  className={stealth
-                    ? 'wb-msg-viewport flex-1 overflow-y-auto p-3 space-y-1 bg-zinc-50/70 dark:bg-zinc-950/60 font-mono text-xs'
-                    : 'wb-msg-viewport flex-1 overflow-y-auto p-4 md:p-6 space-y-4'}
-                  onScroll={handleMsgScroll}
-                >
+                <div className="relative flex min-h-0 flex-1 flex-col">
                   {unreadAtEntry > 0 && (
-                    <div className="sticky top-0 z-20 flex justify-center items-center gap-1 pointer-events-none -mt-1 mb-1">
+                    <div className="flex justify-center items-center gap-1 px-4 pt-2 pb-1">
                       <button
                         type="button"
                         onClick={jumpToUnread}
@@ -4475,7 +5856,6 @@ export const Chat: React.FC<Props> = ({
                         aria-label="关闭未读提示"
                         title="不再提示"
                         onClick={() => {
-                          unreadAtEntryRef.current = 0;
                           setUnreadAtEntry(0);
                         }}
                         className="pointer-events-auto w-7 h-7 rounded-full bg-wb-bg-surface/90 border border-wb-border-subtle text-wb-text-muted hover:text-wb-text-primary flex items-center justify-center shadow"
@@ -4484,265 +5864,63 @@ export const Chat: React.FC<Props> = ({
                       </button>
                     </div>
                   )}
-                  {hasMoreGroupHistory && groupMessages.length > 0 && (
-                    <div className="flex justify-center">
-                      <button
-                        type="button"
-                        onClick={loadMoreGroupHistory}
-                        disabled={loadingGroupHistory}
-                        className="px-3 py-1.5 rounded-full text-2xs font-medium text-wb-text-secondary bg-wb-bg-subtle border border-wb-border-subtle hover:text-wb-text-primary hover:border-wb-border-strong transition-colors disabled:opacity-50"
-                      >
-                        {loadingGroupHistory ? '正在加载...' : '加载更早的消息'}
-                      </button>
-                    </div>
-                  )}
-                  {groupMessages.length === 0 ? (
-                    loadingMessages ? (
-                      <div className="py-20 text-center text-2xs text-wb-text-muted">正在加载消息…</div>
+                  {messageLoadError && <button type="button" onClick={() => activeGroupId && void loadGroupMessages(activeGroupId)}
+                    className="mx-auto my-2 shrink-0 rounded-lg border border-wb-border-subtle px-3 py-2 text-xs text-wb-text-secondary hover:bg-wb-bg-subtle">消息加载失败，点击重试</button>}
+                  {displayedGroupMessages.length === 0 ? (
+                    messageLoadError ? null : loadingMessages ? (
+                      <div className="flex-1 flex items-center justify-center text-2xs text-wb-text-muted">正在加载消息…</div>
                     ) : (
-                      <div className="py-20 text-center text-xs text-wb-text-muted space-y-2">
-                        <Users className="w-6 h-6 mx-auto opacity-40 text-wb-brand" />
+                      <div className="flex-1 flex flex-col items-center justify-center text-xs text-wb-text-muted space-y-2">
+                        <Users className="w-6 h-6 opacity-40 text-wb-brand" />
                         <p>群聊刚刚建立，欢迎发送第一条消息！</p>
                       </div>
                     )
                   ) : (
-                    groupMessages.map((msg) => {
-                      const isMe = msg.sender_id === user?.id;
-                      if (msg.is_recalled) {
-                        return (
-                          <div key={msg.id} className="flex justify-center my-2 select-none">
-                            <div className="inline-flex items-center gap-1.5">
-                              <span className="inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full bg-wb-bg-subtle/80 border border-wb-border-subtle/50 text-2xs text-wb-text-muted">
-                                {isMe
-                                  ? '你撤回了一条消息'
-                                  : `${msg.sender_nickname || msg.sender_username} 撤回了一条消息`}
-                              </span>
-                              {isMe && (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleReeditRecalled(msg.id, 'group')}
-                                  title="把撤回前的原文填回输入框"
-                                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-2xs font-semibold text-wb-info bg-wb-info/10 border border-wb-info/25 hover:bg-wb-info/20 transition-colors"
-                                >
-                                  <Edit3 className="w-3 h-3" />
-                                  重新编辑
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      }
-                      const senderMember = memberByUsername.get(msg.sender_username);
-                      const isOwner = senderMember?.role === 'owner';
-                      const isAdmin = senderMember?.role === 'admin';
-                      const myRole = myGroupRole || activeGroup.my_role;
-                      const isGroupAdmin = myRole === 'owner' || myRole === 'admin' || user?.role === 'super_admin' || user?.role === 'admin';
-                      const within2Min = Date.now() - new Date(msg.created_at).getTime() < 120000;
-                      const canRecallGroup = isGroupAdmin || (isMe && within2Min);
-
-                      return (
-                        <div
-                          key={msg.id}
-                          data-msg-id={msg.id}
-                          data-stealth-row={stealth ? 'true' : undefined}
-                          onClick={() => setActiveMsgId((prev) => (prev === msg.id ? null : msg.id))}
-                          className={`flex gap-2.5 items-start group rounded-2xl transition-colors ${
-                            isMe ? 'flex-row-reverse' : 'flex-row'
-                          } ${highlightMsgId === msg.id ? 'bg-wb-warn/15 ring-2 ring-wb-warn/40' : ''}`}
-                        >
-                          <div
-                            className="cursor-pointer shrink-0"
-                            onClick={() => onSelectUser?.(msg.sender_username)}
-                            title={`查看 @${msg.sender_username} 的个人主页`}
-                          >
-                            <UserAvatar
-                              username={msg.sender_username}
-                              avatarUrl={msg.sender_avatar}
-                              size="sm"
-                            />
-                          </div>
-
-                          <div className={`max-w-[78%] md:max-w-[65%] flex flex-col space-y-1 ${isMe ? 'items-end' : 'items-start'}`}>
-                            {/* 发送人昵称、角色徽章、等级与快捷 @ 提及 */}
-                            <div className={`flex items-center gap-1.5 text-3xs text-wb-text-muted flex-wrap ${isMe ? 'flex-row-reverse justify-start' : 'justify-start'}`}>
-                              <span
-                                className="font-semibold text-wb-text-secondary cursor-pointer hover:underline"
-                                onClick={() => onSelectUser?.(msg.sender_username)}
-                              >
-                                {msg.sender_nickname || msg.sender_username}
-                              </span>
-
-                              {/* 群主 / 管理员角标 */}
-                              {isOwner ? (
-                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full text-3xs font-bold bg-wb-warn/15 text-wb-warn border border-wb-warn/25">
-                                  <Crown className="w-2.5 h-2.5 fill-current" />
-                                  <span>群主</span>
-                                </span>
-                              ) : isAdmin ? (
-                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full text-3xs font-semibold bg-wb-info/15 text-wb-info border border-wb-info/25">
-                                  <Shield className="w-2.5 h-2.5" />
-                                  <span>管理员</span>
-                                </span>
-                              ) : null}
-
-                              <GroupBadge
-                                level={senderMember?.group_level || 1}
-                                name={senderMember?.badge_name}
-                                badgeId={senderMember?.group_level || 1}
-                                showLevel={senderMember?.badge_kind !== 'special'}
-                              />
-                              <span>
-                                {formatChatTime(msg.created_at)}
-                              </span>
-
-                              {/* 快捷 @ 提及按钮 */}
-                              {!isMe && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleQuickMention(msg.sender_username)}
-                                  className={`opacity-0 group-hover:opacity-100 hover:text-wb-brand transition-opacity ml-0.5 ${activeMsgId === msg.id ? 'max-sm:opacity-100' : 'max-sm:opacity-0'}`}
-                                  title={`@提及 ${msg.sender_nickname || msg.sender_username}`}
-                                >
-                                  <AtSign className="w-3 h-3" />
-                                </button>
-                              )}
-
-                              {/* 群消息撤回按钮 */}
-                              {canRecallGroup && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleRecallGroupMessage(msg.id)}
-                                  className={`opacity-0 group-hover:opacity-100 hover:text-wb-danger transition-opacity ml-1 ${activeMsgId === msg.id ? 'max-sm:opacity-100' : 'max-sm:opacity-0'}`}
-                                  title="撤回该群消息"
-                                >
-                                  撤回
-                                </button>
-                              )}
-                            </div>
-
-                            {/* 消息气泡：使用 w-fit max-w-full，短文本紧贴文字绝不被顶栏过长信息撑开 */}
-                            <div
-                              className={`w-fit max-w-full text-xs md:text-sm leading-relaxed break-words relative ${
-                                STICKER_URL_RE.test((msg.content || '').trim())
-                                  ? // 表情包：裸图，不加气泡，不加内边距
-                                    'bg-transparent p-0 shadow-none self-start'
-                                  : `rounded-2xl px-3.5 py-2.5 shadow-sm ${
-                                      isMe
-                                        ? 'bg-wb-text-primary text-wb-bg-page rounded-tr-xs self-end'
-                                        : 'bg-wb-bg-subtle text-wb-text-primary rounded-tl-xs border border-wb-border-subtle self-start'
-                                    }`
-                              }`}
-                            >
-                              {/* 引用块：只占两行高度，能看清"回复的是谁、说了什么" */}
-                              {msg.reply_snippet && (
-                                <div
-                                  onClick={() => jumpToMessage(msg.reply_to_id)}
-                                  title="点击跳到原消息"
-                                  className="mb-1.5 max-w-full px-2 py-1 rounded-lg bg-black/10 border-l-2 border-current/40 overflow-hidden cursor-pointer hover:bg-black/20 transition-colors"
-                                >
-                                  <div className="text-3xs font-semibold opacity-80 truncate">
-                                    {msg.reply_sender}
-                                  </div>
-                                  <div className="text-3xs opacity-80 truncate">{formatPreview(msg.reply_snippet)}</div>
-                                </div>
-                              )}
-                              {msg.msg_type === 'dice' ? (
-                                <div className="inline-flex p-1.5 rounded-2xl">
-                                  <DiceCube
-                                    value={(() => { try { return JSON.parse(msg.content).points; } catch { return 1; } })()}
-                                    animate={Boolean(msg.created_at && Date.now() - new Date(msg.created_at).getTime() < 120000)}
-                                  />
-                                </div>
-                              ) : (msg.msg_type === 'chain' || msg.msg_type === 'poll' || msg.msg_type === 'fortune' || msg.msg_type === 'feihua') ? (
-                                (() => {
-                                  let d: any = {};
-                                  try { d = JSON.parse(msg.content) || {}; } catch { d = {}; }
-                                  const isChainEnd = msg.msg_type === 'chain' && d.kind === 'end';
-                                  const isFeihua = msg.msg_type === 'feihua';
-                                  const isFeihuaEnd = isFeihua && d.kind === 'end';
-                                  const isGood = isChainEnd || (isFeihua && d.kind === 'accept');
-                                  const title = isChainEnd ? '接龙战报'
-                                    : isFeihuaEnd ? '飞花令战报'
-                                    : isFeihua
-                                      ? (d.kind === 'start' ? '飞花令 · 开局' : d.kind === 'accept' ? '飞花令 · 答对' : '飞花令 · 提示')
-                                      : '群互动 · 接龙裁判';
-                                  return (
-                                    <div className={`inline-flex items-start gap-2 px-3 py-2 rounded-2xl max-w-full border ${
-                                      isFeihua
-                                        ? (isGood ? 'bg-wb-success/10 border-wb-success/30' : 'bg-wb-info/10 border-wb-info/30')
-                                        : (isChainEnd ? 'bg-wb-success/10 border-wb-success/30' : 'bg-wb-info/10 border-wb-info/30')
-                                    }`}>
-                                      <span className="text-base leading-none">
-                                        {isFeihua ? (isFeihuaEnd ? '🏁' : '🏮') : (isChainEnd ? '🏁' : '🤖')}
-                                      </span>
-                                      <div className="min-w-0">
-                                        <div className="text-2xs font-bold text-wb-text-primary">{title}</div>
-                                        {d.user && d.user_word ? (
-                                          <div className={`mt-0.5 mb-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-capsule text-3xs font-semibold ${d.kind === 'wrong' ? 'bg-wb-danger/15 text-wb-danger' : 'bg-wb-success/15 text-wb-success'}`}>
-                                            {d.kind === 'wrong' ? '✕' : '✓'} {d.user} 接「{d.user_word}」
-                                          </div>
-                                        ) : null}
-                                        <div className="text-2xs text-wb-text-secondary leading-relaxed break-words whitespace-pre-line">
-                                          {d.text || ''}
-                                        </div>
-                                        {msg.msg_type === 'chain' && (
-                                          <button
-                                            type="button"
-                                            onClick={() => { setShowToolbox(false); openActivity('chain'); }}
-                                            className="mt-1 inline-flex items-center gap-1 px-2.5 py-1 rounded-capsule bg-wb-brand text-white text-3xs font-bold hover:brightness-110 transition-all"
-                                            title="直接打开接龙面板，输入成语接龙"
-                                          >
-                                            接
-                                          </button>
-                                        )}
-                                        {isFeihua && !isFeihuaEnd && (
-                                          <button
-                                            type="button"
-                                            onClick={() => { setShowToolbox(false); openActivity('feihua'); }}
-                                            className="mt-1 inline-flex items-center gap-1 px-2.5 py-1 rounded-capsule bg-wb-brand text-white text-3xs font-bold hover:brightness-110 transition-all"
-                                            title="打开飞花令面板，输入含令字的诗句"
-                                          >
-                                            对诗
-                                          </button>
-                                        )}
-                                      </div>
-                                    </div>
-                                  );
-                                })()
-                              ) : msg.msg_type === 'checkin' ? (
-                                <div className="wb-checkin-card inline-flex items-center gap-2 px-3 py-2 rounded-2xl">
-                                  <span className="text-lg leading-none">✅</span>
-                                  <div>
-                                    <div className="text-xs font-bold">每日签到 · {msg.content}</div>
-                                    <div className="text-3xs font-mono wb-checkin-sub">群等级经验已到账</div>
-                                  </div>
-                                </div>
-                              ) : renderMessageContent(msg.content, user?.username, groupMemberNameSet, groupMemberNickMap, groupMemberNickToUsername)}
-                            </div>
-                          </div>
-                          <MessageActions
-                            isMe={isMe}
-                            active={activeMsgId === msg.id}
-                            compensateHeader
-                            onReply={() => {
-                              setReplyTarget({
-                                id: msg.id,
-                                sender: msg.sender_nickname || msg.sender_username,
-                                snippet: STICKER_URL_RE.test((msg.content || '').trim())
-                                  ? '[图片]'
-                                  : formatPreview(msg.content || '').slice(0, 60),
-                              });
-                              handleQuickMention(msg.sender_username);
-                            }}
-                          />
-                        </div>
-                      );
-                    })
+                    <Virtuoso
+                      key={activeGroupId || 'group'}
+                      ref={groupVirtuosoRef}
+                      scrollerRef={bindGroupScroller}
+                      data-compact-cards={!stealth && cardMode === 'compact' || undefined}
+                      data-stealth={stealth || undefined}
+                      className={stealth ? 'group-scroll min-h-0 flex-1 bg-zinc-50/70 dark:bg-zinc-950/60 font-mono text-xs' : 'group-scroll min-h-0 flex-1'}
+                      style={{ overflowAnchor: 'none', overscrollBehaviorY: 'contain' }}
+                      tabIndex={0}
+                      aria-label="群聊消息"
+                      {...groupEvents}
+                      totalListHeightChanged={syncGroupBottom}
+                      data={displayedGroupMessages}
+                      firstItemIndex={groupFirstItemIndex}
+                      initialTopMostItemIndex={readingAnchor.current?.key === draftKey
+                        ? { index: readingAnchor.current.index, align: 'start' }
+                        : { index: 'LAST', align: 'end' }}
+                      computeItemKey={(_index, msg) => messageRowKey(msg, user?.id)}
+                      defaultItemHeight={80}
+                      increaseViewportBy={{ top: 300, bottom: 300 }}
+                      context={{ canLoad: hasMoreGroupHistory, loading: loadingGroupHistory, load: loadMoreGroupHistory }}
+                      components={GROUP_LIST_COMPONENTS}
+                      itemContent={(_, msg) => <GroupRow message={msg} render={renderGroupRow} />}
+                    />
                   )}
-                  <div ref={messagesEndRef} />
+
                 </div>
 
                 {/* 群聊底部输入栏或未加入提示 */}
+                {isActive && activeGroup.is_member && (
+                  <div className="wb-chat-rail flex shrink-0 items-center justify-between gap-1 border-t border-wb-border-subtle px-2 py-1 sm:px-3">
+                    <div className="flex min-w-0 items-center gap-1 overflow-x-auto no-scrollbar">
+                        {quickGroupActions.map(({ label, icon: Icon, act, busy }) => (
+                          <button key={label} type="button" className="wb-chat-rail-button" onClick={act} title={label} aria-label={label} disabled={busy}>
+                            <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                            <span className="hidden min-[375px]:inline">{label}</span>
+                          </button>
+                        ))}
+                    </div>
+                    <div className="ml-auto flex shrink-0 items-center gap-1">
+                      {latestMessageButton}
+                      <GameDock key={activeGroup.id} roomId={activeGroup.id} connected={isWsConnected} onOpenGame={openDockGame} />
+                    </div>
+                  </div>
+                )}
                 {!activeGroup.is_member ? (
                   <div className="p-4 border-t border-wb-border-subtle bg-wb-bg-surface/90 flex flex-col sm:flex-row items-center justify-between gap-3 text-center sm:text-left">
                     <div className="flex items-center gap-2 text-xs text-wb-text-secondary">
@@ -4796,7 +5974,7 @@ export const Chat: React.FC<Props> = ({
                     )}
                     {/* 引用条：单独占一行，位于输入框上方，不再挤占输入框宽度 */}
                     {replyTarget && (
-                      <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-wb-bg-subtle border-l-2 border-wb-info text-2xs">
+                      <div className="relative z-10 flex items-center gap-2 px-3 py-1.5 rounded-xl bg-wb-bg-subtle border-l-2 border-wb-info text-2xs">
                         <Reply className="w-3 h-3 text-wb-info shrink-0" />
                         <span className="font-semibold text-wb-info shrink-0 max-w-[10rem] truncate">
                           回复 {replyTarget.sender}
@@ -4805,7 +5983,7 @@ export const Chat: React.FC<Props> = ({
                         <button
                           type="button"
                           onClick={() => setReplyTarget(null)}
-                          className="p-0.5 rounded-full text-wb-text-muted hover:text-wb-danger shrink-0"
+                          className="relative z-10 grid min-h-7 min-w-7 place-items-center rounded-full text-wb-text-muted hover:bg-wb-danger/10 hover:text-wb-danger shrink-0 pointer-events-auto"
                           title="取消引用"
                         >
                           <X className="w-3 h-3" />
@@ -4813,13 +5991,19 @@ export const Chat: React.FC<Props> = ({
                       </div>
                     )}
 
-                    <div className="flex items-center gap-1.5 md:gap-2 w-full">
+                    <div className="wb-composer-actions flex items-center gap-1.5 md:gap-2 w-full">
                   {showToolbox && (
                     <div
                       ref={toolboxRef}
-                      className="absolute bottom-full left-4 mb-2 w-60 max-w-[calc(100vw-2rem)] rounded-2xl frost-panel border border-wb-border-subtle shadow-2xl p-1.5 z-50 space-y-0.5"
+                      className="wb-toolbox-panel absolute bottom-full left-4 mb-2 w-[min(26rem,calc(100vw-2rem))] max-h-[min(76vh,42rem)] overflow-y-auto rounded-3xl frost-panel border border-wb-border-subtle shadow-2xl p-2 z-50 space-y-1"
                     >
-                      <p className="px-2 py-1 text-3xs font-semibold text-wb-text-muted">群互动工具箱</p>
+                      <div className="sticky top-0 z-10 flex items-center justify-between px-3 py-2 rounded-2xl bg-wb-bg-surface/95 backdrop-blur">
+                        <div>
+                          <p className="text-xs font-bold text-wb-text-primary">群活动中心</p>
+                          <p className="text-3xs text-wb-text-muted mt-0.5">游戏、互动与群工具</p>
+                        </div>
+                        <button type="button" onClick={() => setShowToolbox(false)} className="p-1.5 rounded-xl text-wb-text-muted hover:bg-wb-bg-subtle" aria-label="关闭群活动中心"><X className="w-4 h-4" /></button>
+                      </div>
                       {toolboxActions.map((act) => (
                         <button
                           key={act.key}
@@ -5003,7 +6187,7 @@ export const Chat: React.FC<Props> = ({
                     </button>
 
                     {/* 引用条：告诉用户即将回复哪一条，可随时取消 */}
-                    <div className="relative flex-1 min-w-0">
+                    <div className="relative grid flex-1 min-w-0">
                       {pendingImageUrl && (
                         <div className="absolute bottom-full left-0 right-0 mb-2 z-20 flex items-center gap-2 p-2 rounded-xl bg-wb-bg-surface border border-wb-border-subtle shadow-lg">
                           <img src={pendingImageUrl} alt="待发送图片" className="w-10 h-10 object-cover rounded-lg shrink-0" />
@@ -5015,13 +6199,32 @@ export const Chat: React.FC<Props> = ({
                           </button>
                         </div>
                       )}
+                      <div aria-hidden="true" className={`${COMPOSER_TEXT_STYLE} pointer-events-none invisible col-start-1 row-start-1 max-h-[120px] overflow-hidden whitespace-pre-wrap border-transparent`}>
+                        {inputText}{'\u200b'}
+                      </div>
                       <textarea
                         ref={inputRef}
+                        enterKeyHint="enter"
                         rows={1}
                         value={inputText}
                         onChange={handleInputChange}
-                        onKeyDown={handleInputKeyDown}
+                        onKeyDown={(event) => handleInputKeyDown(event)}
                         onPaste={(e) => {
+                          if (e.clipboardData.files.length === 0) {
+                            const pastedText = e.clipboardData.getData('text/plain');
+                            if (pastedText) {
+                              e.preventDefault();
+                              const target = e.currentTarget;
+                              const start = target.selectionStart;
+                              const end = target.selectionEnd;
+                              const next = inputText.slice(0, start) + pastedText + inputText.slice(end);
+                              setInputText(next);
+                              requestAnimationFrame(() => {
+                                target.selectionStart = target.selectionEnd = start + pastedText.length;
+                              });
+                            }
+                            return;
+                          }
                           const file = Array.from(e.clipboardData.files).find((f) =>
                             f.type.startsWith('image/')
                           );
@@ -5029,8 +6232,8 @@ export const Chat: React.FC<Props> = ({
                           e.preventDefault();
                           uploadPendingImage(file);
                         }}
-                        placeholder={stealth ? '> 输入控制台日志... (Enter 发送)' : (isNarrow ? '发消息…' : `在 #${activeGroup.name} 中发言，输入 @ 提及群友，可粘贴图片...`)}
-                        className="w-full px-4 py-2 pr-11 text-xs md:text-sm bg-wb-bg-subtle border border-wb-border-subtle rounded-2xl focus:outline-none focus:border-wb-border-strong text-wb-text-primary placeholder:text-wb-text-muted resize-none leading-relaxed max-h-[120px] overflow-y-auto no-scrollbar"
+                        placeholder={stealth ? '> 输入控制台日志... (Enter 发送)' : (isNarrow ? '发消息…' : `在 #${activeGroup.name} 中发言，输入 @ 提及群友，Shift+Enter 换行，可粘贴图片...`)}
+                        className={`${COMPOSER_TEXT_STYLE} absolute inset-0 h-full rounded-2xl border-wb-border-subtle bg-wb-bg-subtle text-wb-text-primary placeholder:text-wb-text-muted focus:border-wb-border-strong focus:outline-none resize-none overflow-y-auto no-scrollbar`}
                       />
                       {/* 展开编辑：固定在输入框右上角，多行时也不会被文字压住 */}
                       <button
@@ -5045,7 +6248,8 @@ export const Chat: React.FC<Props> = ({
 
                     <button
                       type="submit"
-                      disabled={(!inputText.trim() && !pendingImageUrl) || pendingImageUploading || isSending}
+                      aria-label="发送消息"
+                      disabled={(!inputText.trim() && !pendingImageUrl) || pendingImageUploading}
                       className="wb-pressable p-2.5 rounded-capsule bg-wb-text-primary text-wb-bg-page hover:opacity-90 disabled:opacity-40 flex items-center justify-center shrink-0"
                     >
                       <Send className="w-4 h-4" />
@@ -5053,7 +6257,46 @@ export const Chat: React.FC<Props> = ({
                     </div>
                   </form>
                 )}
-              </>
+                </div>
+                {isActive && pendingPoll && !pollPromptHidden && (
+                  <div className="fixed bottom-24 left-1/2 z-[96] flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-2 rounded-2xl border border-wb-border-strong bg-wb-bg-surface px-3 py-2 shadow-xl">
+                    <BarChart3 className="h-3.5 w-3.5 shrink-0 text-wb-brand" />
+                    <span className="min-w-0 truncate text-2xs text-wb-text-primary">群投票：{pendingPoll.title}</span>
+                    <button type="button" onClick={() => { setPollPromptHidden(true); openActivity('poll'); }}
+                      className="shrink-0 rounded-capsule bg-wb-text-primary px-2 py-1 text-3xs font-semibold text-wb-bg-page">去投票</button>
+                    <button type="button" aria-label="关闭投票提示" onClick={() => setPollPromptHidden(true)}
+                      className="shrink-0 rounded-lg p-1 text-wb-text-muted hover:text-wb-text-primary"><X className="h-3.5 w-3.5" /></button>
+                  </div>
+                )}
+                <AnimatePresence>
+                {activityKind && <motion.div
+                  key={activityKind}
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.18, ease: 'easeOut' }}
+                >
+                    <GroupActivitiesModal
+                      key={activityKind === 'undercover' ? undercoverOpenSeq : activityKind}
+                      roomId={activeGroup.id}
+                      kind={activityKind}
+                      refreshKey={activityKind === 'feihua' ? feihuaTick : chainTick}
+                      canManage={Boolean(myGroupRole === 'owner' || myGroupRole === 'admin' || ['super_admin', 'admin'].includes(user?.role || ''))}
+                      toast={toast}
+                      initialGameId={activityTargetId}
+                      onUndercoverGameViewed={setViewedUndercoverId}
+                      undercoverMatchSection={activityKind === 'undercover' && activeGroup.is_member
+                        ? <UndercoverMatchSection match={match} onEnter={id => openDockGame('undercover', id)}
+                            onHang={() => setActivityKind(current => current === 'undercover' ? null : current)}
+                            viewingGameId={activityTargetId} />
+                        : undefined}
+                      onClose={() => { setActivityKind(null); setActivityTargetId(null); }}
+                      onShareToGroup={text => { void handleSendMessage(undefined, text); }}
+                      docked
+                    />
+                </motion.div>}
+                </AnimatePresence>
+              </div>
             ) : (
               <div className="flex-1 flex flex-col items-center justify-center text-wb-text-muted text-xs p-8 gap-2">
                 <Users className="w-8 h-8 opacity-40" />
@@ -5064,38 +6307,13 @@ export const Chat: React.FC<Props> = ({
                     setActiveGroupId(null);
                     localStorage.removeItem('geek_chat_active_group_id');
                   }}
-                  className="md:hidden mt-2 px-3 py-1.5 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle text-wb-text-primary text-xs hover:border-wb-border-strong transition-colors"
+                  className="lg:hidden mt-2 px-3 py-1.5 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle text-wb-text-primary text-xs hover:border-wb-border-strong transition-colors"
                 >
                   返回群聊列表
                 </button>
               </div>
             )
           )}
-      {/* QQ 式回到最新：贴在聊天窗口内侧；爬楼期间新到的消息以角标计数 */}
-      {showBackToBottom && (activeGroup || activeConv) && (
-        <button
-          type="button"
-          onClick={scrollToLatest}
-          aria-label={
-            newMessagesWhileAway > 0
-              ? `回到最新消息（${newMessagesWhileAway} 条新消息）`
-              : '回到最新消息'
-          }
-          title={
-            newMessagesWhileAway > 0
-              ? `${newMessagesWhileAway} 条新消息`
-              : '回到最新消息'
-          }
-          className="absolute bottom-24 right-4 z-30 w-10 h-10 rounded-full bg-wb-bg-surface border border-wb-border-subtle shadow-lg flex items-center justify-center text-wb-text-primary hover:bg-wb-bg-subtle active:scale-95 transition-transform"
-        >
-          <ArrowDown className="w-4 h-4" />
-          {newMessagesWhileAway > 0 && (
-            <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-wb-danger text-white text-3xs font-bold flex items-center justify-center ring-2 ring-wb-bg-surface">
-              {newMessagesWhileAway > 99 ? '99+' : newMessagesWhileAway}
-            </span>
-          )}
-        </button>
-      )}
         </main>
       </div>
 
@@ -5173,7 +6391,7 @@ export const Chat: React.FC<Props> = ({
           role="dialog"
           aria-modal="true"
           aria-label="发起私聊对话"
-          className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150"
+          className="wb-modal-mask fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
         >
           <div className="w-full max-w-md bg-wb-bg-surface border border-wb-border-subtle shadow-2xl rounded-3xl p-5 md:p-6 space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-wb-border-subtle">
@@ -5183,8 +6401,8 @@ export const Chat: React.FC<Props> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setIsNewChatModalOpen(false)}
-                className="p-1 rounded-xl text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
+                aria-label="关闭发起私聊" onClick={() => setIsNewChatModalOpen(false)}
+                className="wb-icon-action rounded-xl text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -5245,8 +6463,8 @@ export const Chat: React.FC<Props> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setIsGroupModalOpen(false)}
-                className="p-1 rounded-xl text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
+                aria-label="关闭创建群聊" onClick={() => setIsGroupModalOpen(false)}
+                className="wb-icon-action rounded-xl text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -5394,15 +6612,15 @@ export const Chat: React.FC<Props> = ({
         );
         const isSelfDialog = String(memberAction.member?.user_id || '') === String(user?.id || '');
         return createPortal(
-        <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/40 backdrop-blur-sm p-4"
+        <div className="wb-modal-mask fixed inset-0 z-[150] flex items-center justify-center bg-black/40 backdrop-blur-sm p-4"
              onClick={() => setMemberAction(null)}>
-          <div className="w-full max-w-md rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-2xl p-5 space-y-4"
+          <div ref={memberActionDialogRef} role="dialog" aria-modal="true" aria-label={memberAction.type === 'mute' ? '禁言成员' : '铭牌管理'} tabIndex={-1} className="w-full max-w-md rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-2xl p-5 space-y-4"
                onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-wb-text-primary">
                 {memberAction.type === 'mute' ? '禁言成员' : '铭牌管理'}
               </h3>
-              <button type="button" onClick={() => setMemberAction(null)} className="p-1 rounded-lg text-wb-text-muted hover:bg-wb-bg-subtle">
+              <button type="button" aria-label="关闭成员管理" onClick={() => setMemberAction(null)} className="wb-icon-action rounded-lg text-wb-text-muted hover:bg-wb-bg-subtle">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -5432,8 +6650,6 @@ export const Chat: React.FC<Props> = ({
                     <span className="text-2xs font-semibold text-wb-text-primary">等级铭牌</span>
                     <GroupBadge
                       level={badgeLevel}
-                      name={GROUP_BADGE_NAMES[badgeLevel - 1]}
-                      badgeId={badgeLevel}
                     />
                   </div>
                   <p className="text-3xs text-wb-text-muted leading-relaxed">
@@ -5460,7 +6676,7 @@ export const Chat: React.FC<Props> = ({
                       return (
                         <div key={b.id}
                           className={`flex items-center gap-1.5 px-2 py-1.5 rounded-xl border transition-colors ${worn ? 'bg-wb-brand/10 border-wb-brand/30' : 'bg-wb-bg-subtle/40 border-transparent hover:bg-wb-bg-subtle'}`}>
-                          <GroupBadge level={badgeLevel} name={b.name} badgeId={badgeLevel} showLevel={false} />
+                          <GroupBadge level={badgeLevel} specialName={b.name} showLevel={false} />
                           {worn && <span className="text-3xs text-wb-brand font-semibold">佩戴中</span>}
                           <div className="ml-auto flex items-center gap-1">
                             {!worn && isSelfDialog && (
@@ -5525,11 +6741,11 @@ export const Chat: React.FC<Props> = ({
       {showLevelBoard && createPortal(
         <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/40 backdrop-blur-sm p-4"
              onClick={() => setShowLevelBoard(false)}>
-          <div className="w-full max-w-sm rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-2xl p-5 space-y-3"
+          <div ref={levelBoardDialogRef} role="dialog" aria-modal="true" aria-label="群等级榜" tabIndex={-1} className="wb-modal-panel w-[min(92vw,24rem)] min-w-0 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-2xl p-5 space-y-3"
                onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-wb-text-primary">群等级榜</h3>
-              <button type="button" onClick={() => setShowLevelBoard(false)} className="p-1 rounded-lg text-wb-text-muted hover:bg-wb-bg-subtle">
+              <button type="button" aria-label="关闭群等级榜" onClick={() => setShowLevelBoard(false)} className="wb-icon-action rounded-lg text-wb-text-muted hover:bg-wb-bg-subtle">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -5550,12 +6766,12 @@ export const Chat: React.FC<Props> = ({
                 <div key={r.user_id} className="flex items-center gap-1.5 rounded-lg px-1.5 py-1 hover:bg-wb-bg-subtle">
                   <span className={`w-4 shrink-0 text-center font-mono text-2xs font-bold ${r.rank <= 3 ? 'text-wb-brand' : 'text-wb-text-muted'}`}>{r.rank}</span>
                   <span className="min-w-0 flex-1 truncate text-2xs text-wb-text-primary" title={r.nickname}>{r.nickname}</span>
-                  <div className="hidden shrink-0 sm:block"><GroupBadge level={r.group_level} name={r.badge_name} badgeId={r.badge_id} showLevel={false} /></div>
+                  <div className="hidden shrink-0 sm:block"><GroupBadge level={r.group_level} specialName={r.badge_kind === 'special' ? r.badge_name : null} showLevel={false} /></div>
                   <span className="shrink-0 text-3xs text-wb-text-muted">Lv.{r.group_level}</span>
                   <span className="shrink-0 text-3xs text-wb-text-muted">{r.group_exp} EXP</span>
                   {r.progress?.need > 0 ? (
                     <progress className="h-[3px] w-8 shrink-0 accent-current text-wb-brand" aria-label={`${r.nickname} 的升级进度`} title={`距下一级还差 ${r.progress.need - r.progress.in_level} EXP`} max={r.progress.need} value={r.progress.in_level} />
-                  ) : <span className="w-8 shrink-0 text-right text-3xs text-wb-text-muted">满级</span>}
+                  ) : <span className="shrink-0 text-right text-3xs text-wb-text-muted">{r.group_level === 50 ? '满级' : '等级上限'}</span>}
                 </div>
               ))}
             </div>
@@ -5563,22 +6779,6 @@ export const Chat: React.FC<Props> = ({
         </div>, document.body
       )}
 
-      {chatTab === 'group' && activeGroupId && (
-        <GameDock roomId={activeGroupId} onOpenGame={openDockGame} />
-      )}
-
-      {activityKind && activeGroupId && (
-        <GroupActivitiesModal
-          roomId={activeGroupId}
-          kind={activityKind}
-          refreshKey={activityKind === 'feihua' ? feihuaTick : chainTick}
-          canManage={Boolean(myGroupRole === 'owner' || myGroupRole === 'admin' || (activeGroup && (activeGroup as any).my_role === 'owner') || ['super_admin', 'admin'].includes(user?.role || ''))}
-          toast={toast}
-          initialGameId={activityTargetId}
-          onClose={() => { setActivityKind(null); setActivityTargetId(null); }}
-          onShareToGroup={(text) => { void handleSendMessage(undefined, text); }}
-        />
-      )}
       {showLunchWheel && activeGroupId && (
         <LunchWheel
           groupId={activeGroupId}
@@ -5592,7 +6792,7 @@ export const Chat: React.FC<Props> = ({
         />
       )}
 
-      {lunchBanner && (
+      {lunchBanner && !stealth && stealthTheme === 'normal' && cardMode !== 'plain' && (
         <button
           type="button"
           onClick={() => { setLunchBanner(false); setShowLunchWheel(true); }}
@@ -5602,12 +6802,29 @@ export const Chat: React.FC<Props> = ({
         </button>
       )}
 
-      <FortuneOverlay data={fortune} onClose={() => setFortune(null)} />
+      {visibleGroupId && activeGroup && (fortuneView === 'mine' || (previewMessage && sharedFortune)) && (
+        <DailyFortune
+          key={`${visibleGroupId}:${fortuneView}`}
+          roomId={visibleGroupId}
+          roomName={activeGroup.name}
+          canDraw={Boolean(activeGroup.is_member)}
+          shared={previewMessage && sharedFortune ? { card: sharedFortune, author: previewMessage.sender_nickname || previewMessage.sender_username } : undefined}
+          onClose={() => setFortuneView(null)}
+          onDrawn={result => reportGroupExp(toast, result)}
+          onShared={message => {
+            if (!message || groupRequestRef.current?.id !== visibleGroupId) return;
+            setGroupMessages(current => mergeMessages(current, [message]));
+            setGroups(current => current.map(group => group.id === message.room_id && (!group.last_message_at || Date.parse(message.created_at) >= Date.parse(group.last_message_at))
+              ? { ...group, last_message_at: message.created_at, last_message_preview: `${message.sender_nickname || message.sender_username}: ${formatPreview(message.content)}` }
+              : group));
+          }}
+        />
+      )}
 
       {showCheckinConfig && createPortal(
         <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/40 backdrop-blur-sm p-4"
              onClick={() => setShowCheckinConfig(false)}>
-          <div className="w-full max-w-sm rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-2xl p-5 space-y-4"
+          <div ref={checkinConfigDialogRef} role="dialog" aria-modal="true" aria-label="群签到设置" tabIndex={-1} className="w-full max-w-sm rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-2xl p-5 space-y-4"
                onClick={(e) => e.stopPropagation()}>
             <h3 className="text-sm font-bold text-wb-text-primary">群签到设置</h3>
             <p className="text-3xs text-wb-text-muted">成员在群里发送签到语即可获得群等级经验，按北京时间每日限次。</p>
@@ -5711,7 +6928,7 @@ export const Chat: React.FC<Props> = ({
           aria-label="群成员管理"
           className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150"
         >
-          <div className="w-full max-w-lg bg-wb-bg-surface border border-wb-border-subtle shadow-2xl rounded-3xl p-5 md:p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+          <div className="wb-modal-panel w-[min(92vw,32rem)] min-w-0 h-[min(90vh,34rem)] bg-wb-bg-surface border border-wb-border-subtle shadow-2xl rounded-3xl p-5 md:p-6 space-y-4 overflow-y-auto">
             {/* 顶栏 */}
             <div className="flex items-center justify-between pb-3 border-b border-wb-border-subtle">
               <div className="flex items-center gap-2.5">
@@ -5751,8 +6968,8 @@ export const Chat: React.FC<Props> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setIsMembersModalOpen(false)}
-                className="p-1 rounded-xl text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
+                aria-label="关闭群成员列表" onClick={() => setIsMembersModalOpen(false)}
+                className="wb-icon-action rounded-xl text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -5933,11 +7150,9 @@ export const Chat: React.FC<Props> = ({
                                 onSelectUser?.(member.username);
                               }}
                             >
-                              <UserAvatar
-                                username={member.username}
-                                avatarUrl={member.avatar_url}
-                                size="sm"
-                              />
+                              <div className="shrink-0">
+                                <UserAvatar username={member.username} avatarUrl={member.avatar_url} size="sm" />
+                              </div>
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5">
                                   <span className="text-xs font-semibold text-wb-text-primary truncate hover:underline">
@@ -5945,8 +7160,7 @@ export const Chat: React.FC<Props> = ({
                                   </span>
                                   <GroupBadge
                                     level={member.group_level || 1}
-                                    name={member.badge_name}
-                                    badgeId={member.group_level || 1}
+                                    specialName={member.badge_kind === 'special' ? member.badge_name : null}
                                     showLevel={member.badge_kind !== 'special'}
                                   />
                                   {member.muted_until && (
@@ -6301,6 +7515,17 @@ export const Chat: React.FC<Props> = ({
                         {item.content}
                       </p>
                       <div className="flex items-center gap-3 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAnnouncementHistoryOpen(false);
+                            setInputText(`关于公告：${formatPreview(item.content)} `);
+                          }}
+                          className="text-2xs text-wb-brand font-semibold hover:underline inline-flex items-center gap-1"
+                        >
+                          <MessageSquare className="w-3 h-3" />
+                          回复讨论
+                        </button>
                         {!item.is_read && (
                           <button
                             type="button"
@@ -6382,8 +7607,8 @@ export const Chat: React.FC<Props> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setIsEditGroupModalOpen(false)}
-                className="p-1 rounded-xl text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
+                aria-label="关闭群信息编辑" onClick={() => setIsEditGroupModalOpen(false)}
+                className="wb-icon-action rounded-xl text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -6530,8 +7755,8 @@ export const Chat: React.FC<Props> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setIsApplyModalOpen(false)}
-                className="p-1 rounded-xl text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
+                aria-label="关闭入群申请" onClick={() => setIsApplyModalOpen(false)}
+                className="wb-icon-action rounded-xl text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -6606,13 +7831,7 @@ export const Chat: React.FC<Props> = ({
               autoFocus
               value={inputText}
               onChange={handleInputChange}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  setComposerExpanded(false);
-                  handleSendMessage();
-                }
-              }}
+              onKeyDown={(event) => handleInputKeyDown(event, true)}
               placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"
               className="w-full h-64 p-5 bg-transparent resize-none focus:outline-none text-sm text-wb-text-primary placeholder:text-wb-text-muted leading-relaxed"
             />
@@ -6629,7 +7848,7 @@ export const Chat: React.FC<Props> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={(!inputText.trim() && !pendingImageUrl) || pendingImageUploading || isSending}
+                  disabled={(!inputText.trim() && !pendingImageUrl) || pendingImageUploading}
                   onClick={() => {
                     setComposerExpanded(false);
                     handleSendMessage();
@@ -6648,63 +7867,102 @@ export const Chat: React.FC<Props> = ({
         src={lightboxImg}
         onClose={() => setLightboxImg(null)}
         index={lightboxIndex}
-        total={chatImages.length}
-        onPrev={chatImages.length > 1 ? () => {
+        total={lightboxIndex >= 0 ? chatImages.length : 0}
+        onPrev={lightboxIndex >= 0 && chatImages.length > 1 ? () => {
           const i = (lightboxIndex - 1 + chatImages.length) % chatImages.length;
           setLightboxImg(chatImages[i].url);
         } : undefined}
-        onNext={chatImages.length > 1 ? () => {
+        onNext={lightboxIndex >= 0 && chatImages.length > 1 ? () => {
           const i = (lightboxIndex + 1) % chatImages.length;
           setLightboxImg(chatImages[i].url);
         } : undefined}
         onLocate={chatImages[lightboxIndex] ? () => {
           const target = chatImages[lightboxIndex];
           setLightboxImg(null);
-          jumpToMessage(target.msgId);
+          if (stealthTheme !== 'normal') {
+            document.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(target.msgId)}"]`)?.scrollIntoView({ block: 'center' });
+          } else jumpToMessage(target.msgId);
         } : undefined}
       />
 
-      {/* 会话内消息搜索 */}
-      {searchOpen && (
-        <div
-          className="fixed inset-0 z-[130] flex items-start justify-center pt-20 sm:pt-28 px-4 bg-black/55 backdrop-blur-xs"
-          onClick={() => setSearchOpen(false)}
-        >
-          <div
-            className="w-full max-w-lg rounded-3xl bg-wb-bg-elevated border border-wb-border-subtle shadow-2xl p-4 space-y-3"
-            onClick={(e) => e.stopPropagation()}
-          >
+      <Modal open={isActive && !!historyWindow} onClose={closeHistory} zIndex={145} ariaLabel="消息上下文">
+        {historyWindow && <section className="p-4 text-sm text-wb-text-primary">
+            <button className="mb-2 rounded-lg px-2 py-2 font-medium" onClick={closeHistory}>← 返回{mentionsOpen ? '@我' : '搜索结果'}</button>
+            {!historyWindow.rows.length && <p role="status">正在定位原消息…</p>}
+            <ol className="max-h-[60vh] overflow-auto overscroll-contain">
+              {historyWindow.rows.map(row => <li key={row.id} ref={row.id === historyWindow.id ? historyAnchor : undefined}
+                className={`rounded-xl p-3 ${row.id === historyWindow.id ? 'bg-wb-brand/15 border border-wb-brand' : ''}`}>
+                <p className="text-xs text-wb-text-secondary">{row.sender_nickname || row.sender_username} · {formatChatTime(row.created_at)}</p>
+                <p className="whitespace-pre-wrap break-all">{row.msg_type === 'image' ? '[图片]' : row.content}</p>
+              </li>)}
+            </ol>
+        </section>}
+      </Modal>
+
+      {/* 保留结果和滚动位置，上层上下文关闭后回到原按钮。 */}
+      <Modal open={isActive && searchOpen} onClose={closeSearch} zIndex={130} ariaLabel="搜索本会话消息">
+          <div className="p-4 space-y-3">
             <div className="flex items-center gap-2">
               <Search className="w-4 h-4 text-wb-text-muted shrink-0" />
               <input
-                autoFocus
+                data-initial-focus
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') runSearch();
-                  if (e.key === 'Escape') setSearchOpen(false);
+                maxLength={50}
+                onChange={(e) => {
+                  resetSearch();
+                  setSearchQuery(e.target.value);
                 }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) void runSearch();
+                }}
+                aria-label="搜索关键词"
                 placeholder={chatTab === 'group' ? '搜索本群消息…' : '搜索本会话消息…'}
-                className="flex-1 h-9 px-3 text-xs bg-wb-bg-subtle border border-wb-border-subtle rounded-xl focus:outline-none focus:border-wb-border-strong text-wb-text-primary"
+                className="min-w-0 flex-1 h-9 px-3 text-xs bg-wb-bg-subtle border border-wb-border-subtle rounded-xl focus:outline-none focus:border-wb-border-strong text-wb-text-primary"
               />
               <button
                 type="button"
-                onClick={runSearch}
-                disabled={searchLoading}
+                onClick={() => void runSearch()}
+                disabled={searchLoading || invalidDates || (!searchQuery.trim() && !hasFilter)}
                 className="h-9 px-3 rounded-xl bg-wb-text-primary text-wb-bg-page text-xs font-semibold disabled:opacity-50"
               >
                 {searchLoading ? '搜索中' : '搜索'}
               </button>
+              <button type="button" aria-label="关闭搜索" className="rounded-lg p-2" onClick={closeSearch}>
+                <X className="h-4 w-4" />
+              </button>
             </div>
 
-            <div className="max-h-[52vh] overflow-y-auto thin-scrollbar space-y-1">
-              {!searchResults.length && !searchLoading && searchQuery && (
-                <p className="py-6 text-center text-2xs text-wb-text-muted">没有找到包含该关键词的消息</p>
-              )}
+            {grouped && <fieldset className="grid min-w-0 grid-cols-2 gap-2 text-xs text-wb-text-secondary">
+              <legend className="sr-only">群消息筛选</legend>
+              <input className="min-w-0 rounded-xl border border-wb-border-subtle bg-wb-bg-subtle px-2 text-wb-text-primary"
+                aria-label="发送人" placeholder="昵称或 @账号" value={sender} maxLength={64}
+                onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void runSearch(); }}
+                onChange={e => { setSender(e.target.value); resetSearch(); }} />
+              <CustomDropdown value={searchKind} ariaLabel="消息类型" onChange={kind => { setSearchKind(kind); resetSearch(); }}
+                options={[{ value: 'all', label: '全部类型' }, { value: 'image', label: '图片' }, { value: 'link', label: '链接与分享' }]} />
+              <label className="min-w-0">开始日期<input type="date" value={dayFrom} max={dayUntil || undefined}
+                className="mt-1 block h-10 w-full min-w-0 rounded-xl border border-wb-border-subtle bg-wb-bg-subtle px-1 text-wb-text-primary"
+                onChange={e => { setDayFrom(e.target.value); resetSearch(); }} /></label>
+              <label className="min-w-0">结束日期<input type="date" value={dayUntil} min={dayFrom || undefined}
+                className="mt-1 block h-10 w-full min-w-0 rounded-xl border border-wb-border-subtle bg-wb-bg-subtle px-1 text-wb-text-primary"
+                onChange={e => { setDayUntil(e.target.value); resetSearch(); }} /></label>
+              <div className="col-span-2 flex items-center justify-between gap-2 text-wb-text-muted">
+                <span>北京时间，含首尾两天</span>
+                <button type="button" className="min-h-9 text-wb-brand disabled:opacity-50" disabled={!hasFilter} onClick={clearSearchFilters}>清除筛选</button>
+              </div>
+            </fieldset>}
+            <div ref={searchList} className="max-h-[min(48dvh,24rem)] overflow-y-auto thin-scrollbar space-y-1">
+              <div role="status" className="break-words py-2 text-center text-xs text-wb-text-muted">
+                {invalidDates ? '开始日期不能晚于结束日期' : searchLoading ? '正在查找消息…' : !searchOutcome ?
+                  (grouped ? '输入关键词或设置筛选条件，再点搜索' : '输入关键词，按回车或点击搜索') :
+                  searchOutcome.error ? <button className="min-h-9 underline" onClick={() => void runSearch(retryPage.current)}>{searchOutcome.error}</button> :
+                  searchResults.length ? '第 ' + (searchPage + 1) + ' 页 · ' + searchResults.length + ' 条结果' : '未找到符合条件的消息'}
+              </div>
               {searchResults.map((r) => (
                 <button
                   key={r.id}
                   type="button"
+                  disabled={searchLoading}
                   onClick={() => jumpToSearchResult(r.room_id || '', r.id)}
                   className="w-full text-left p-2.5 rounded-xl hover:bg-wb-bg-subtle transition-colors space-y-1"
                 >
@@ -6714,24 +7972,19 @@ export const Chat: React.FC<Props> = ({
                     </span>
                     <span className="font-mono shrink-0">{formatChatTime(r.created_at)}</span>
                   </div>
-                  <p className="text-2xs text-wb-text-primary line-clamp-2 break-all">{r.content}</p>
+                  <p className="text-2xs text-wb-text-primary line-clamp-2 break-all">{r.msg_type === 'image' ? '[图片]' : formatPreview(r.content, searchOutcome?.query)}</p>
                 </button>
               ))}
             </div>
+            {(searchPage > 0 || hasOlder) && <div className="flex items-center justify-between gap-2 text-xs text-wb-brand">
+              <button type="button" className="min-h-9 disabled:opacity-50" disabled={searchLoading || !searchPage} onClick={() => void runSearch(searchPage - 1)}>较新结果</button>
+              <button type="button" className="min-h-9 disabled:opacity-50" disabled={searchLoading || !hasOlder} onClick={() => void runSearch(searchPage + 1)}>更早结果</button>
+            </div>}
           </div>
-        </div>
-      )}
+      </Modal>
 
-      {/* @我 的消息 */}
-      {mentionsOpen && (
-        <div
-          className="fixed inset-0 z-[130] flex items-start justify-center pt-20 sm:pt-28 px-4 bg-black/55 backdrop-blur-xs"
-          onClick={() => setMentionsOpen(false)}
-        >
-          <div
-            className="w-full max-w-lg rounded-3xl bg-wb-bg-elevated border border-wb-border-subtle shadow-2xl p-4 space-y-3"
-            onClick={(e) => e.stopPropagation()}
-          >
+      <Modal open={isActive && mentionsOpen} onClose={() => setMentionsOpen(false)} zIndex={130} ariaLabel="@我 的消息">
+          <div className="p-4 space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-wb-text-primary flex items-center gap-1.5">
                 <AtSign className="w-4 h-4 text-wb-brand" />
@@ -6772,8 +8025,7 @@ export const Chat: React.FC<Props> = ({
               ))}
             </div>
           </div>
-        </div>
-      )}
+      </Modal>
 
       <AvatarPreview
         src={avatarPreview?.src ?? null}
@@ -6783,10 +8035,11 @@ export const Chat: React.FC<Props> = ({
 
       {/* 专业版专属：六大工作软件摸鱼伪装层。数据全部取自当前聊天界面，
           发送走现有 handleSendMessage，切换会话走现有 state，经典版不渲染。 */}
-      {isPro && stealthTheme !== 'normal' && (
+      {isActive && isPro && stealthTheme !== 'normal' && (
         <StealthWorkspaceCamouflage
           theme={stealthTheme}
           onThemeChange={setStealthTheme}
+          onViewImage={setLightboxImg}
           activeTitle={
             chatTab === 'group'
               ? activeGroup?.name || '技术研讨群'
@@ -6796,12 +8049,12 @@ export const Chat: React.FC<Props> = ({
             chatTab === 'group'
               ? groups.map((g) => ({
                   id: g.id, name: g.name, isGroup: true,
-                  unreadCount: g.unread_count, lastMessage: g.last_message_preview,
+                  unreadCount: g.unread_count, lastMessage: formatPreview(g.last_message_preview),
                 }))
               : conversations.map((c) => ({
                   id: c.id, name: c.peer_nickname || c.peer_username || '未知',
                   isGroup: false, unreadCount: c.unread_count,
-                  lastMessage: c.last_message_preview,
+                  lastMessage: formatPreview(c.last_message_preview),
                 }))
           }
           groups={groups.filter((group) => group.is_member).map((group) => ({ id: group.id, name: group.name, unreadCount: group.unread_count }))}
@@ -6814,34 +8067,35 @@ export const Chat: React.FC<Props> = ({
           }}
           onOpenGroupAction={(action) => {
             if (action === 'levels') setShowLevelBoard(true);
-            if (action === 'members') setIsMembersModalOpen(true);
+            if (action === 'members') handleOpenMembersModal();
             if (action === 'checkinCfg') toolboxActions.find((item) => item.key === action)?.run();
           }}
           activityRefreshKey={{ chain: chainTick, feihua: feihuaTick }}
           mentionMembers={groupMembers}
           messages={
             chatTab === 'group'
-              ? groupMessages.map((gm) => ({
+              ? displayedGroupMessages.map((gm) => ({
                   id: gm.id,
+                  sending: outgoing[gm.id]?.status, sendError: outgoing[gm.id]?.error,
                   senderName: gm.sender_nickname || gm.sender_username,
                   content: gm.content,
                   timeStr: formatChatTime(gm.created_at),
                   isMe: gm.sender_id === user?.id,
-                  msgType: gm.msg_type,
+                  renderCard: isGroupPostcard(gm.msg_type) ? open => renderGroupCard(gm, open, true) : undefined,
                   recalled: gm.is_recalled,
-                  reply: gm.reply_snippet ? { id: gm.reply_to_id, sender: gm.reply_sender || '', snippet: gm.reply_snippet } : undefined,
+                  reply: gm.reply_snippet ? { id: gm.reply_to_id, sender: gm.reply_sender || '', snippet: formatPreview(gm.reply_snippet) } : undefined,
                 }))
-              : messages.map((m) => ({
+              : displayedMessages.map((m) => ({
                   id: m.id,
+                  sending: outgoing[m.id]?.status, sendError: outgoing[m.id]?.error,
                   senderName: m.sender_id === user?.id
                     ? user?.nickname || user?.username || '我'
                     : activeConv?.peer_nickname || activeConv?.peer_username || '对方',
                   content: m.content,
                   timeStr: formatChatTime(m.created_at),
                   isMe: m.sender_id === user?.id,
-                  msgType: 'text',
                   recalled: m.is_recalled,
-                  reply: m.reply_snippet ? { id: m.reply_to_id, sender: m.reply_sender || '', snippet: m.reply_snippet } : undefined,
+                  reply: m.reply_snippet ? { id: m.reply_to_id, sender: m.reply_sender || '', snippet: formatPreview(m.reply_snippet) } : undefined,
                 }))
           }
           inputText={inputText}
@@ -6852,33 +8106,28 @@ export const Chat: React.FC<Props> = ({
           isUploadingImage={pendingImageUploading}
           uploadPercent={uploadPercent}
           onRemoveImage={() => setPendingImageUrl(null)}
-          isSending={isSending}
           onUploadImage={uploadPendingImage}
           onToolAction={(key) => { toolboxActions.find((a) => a.key === key)?.run(); }}
-          onReply={(m) => setReplyTarget({ id: m.id, sender: m.senderName, snippet: (m.content || '').slice(0, 40) })}
+          onReply={(m) => beginReply(
+            { id: m.id, sender: m.senderName, snippet: formatPreview(m.content).slice(0, 40) },
+            chatTab === 'group' ? groupMessagesRef.current.find((message) => message.id === m.id)?.sender_username : undefined,
+          )}
           onCancelReply={() => setReplyTarget(null)}
+          onRetrySend={(id) => { if (outgoing[id]) void deliverMessage(outgoing[id]); }}
+          onCancelSend={clearOutgoing}
           replyTo={replyTarget ? { sender: replyTarget.sender, snippet: replyTarget.snippet } : null}
           onRecall={(id) => {
             if (chatTab === 'group') void handleRecallGroupMessage(id);
             else void handleRecall(id);
           }}
-          onLoadMoreHistory={chatTab === 'group' ? loadMoreGroupHistory : undefined}
-          hasMoreHistory={chatTab === 'group' ? hasMoreGroupHistory : false}
-          loadingHistory={chatTab === 'group' ? loadingGroupHistory : false}
+          onLoadMoreHistory={chatTab === 'group' ? loadMoreGroupHistory : loadMoreDirectHistory}
+          hasMoreHistory={chatTab === 'group' ? hasMoreGroupHistory : hasMoreDirect}
+          loadingHistory={chatTab === 'group' ? loadingGroupHistory : loadingDirectHistory}
           groupRoomId={chatTab === 'group' ? activeGroupId || '' : ''}
           canManageGroup={myGroupRole === 'owner' || myGroupRole === 'admin'}
           groupToast={toast}
           onShareToGroup={(text) => { void handleSendMessage(undefined, text); }}
-          onDrawFortune={async () => {
-            if (!activeGroupId) return null;
-            try {
-              const res = await apiClient.post(`/chat/groups/${activeGroupId}/fortune`);
-              return res.data;
-            } catch (err: any) {
-              toast.error(err?.response?.data?.detail || '求签失败');
-              return null;
-            }
-          }}
+          onOpenFortune={messageId => { if (messageId) setFortuneView(messageId); else openFortune(); }}
           onClose={() => setStealthTheme('normal')}
         />
       )}

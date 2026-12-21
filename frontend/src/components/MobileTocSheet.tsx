@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useLayoutEffect, useMemo, useRef } from 'react';
 import { ListFilter, X, Hash, ChevronRight } from 'lucide-react';
 import { Modal } from './Modal';
 import { buildTocFromMarkdown } from '../utils/heading';
@@ -19,17 +19,24 @@ interface Props {
  */
 export const MobileTocSheet: React.FC<Props> = ({ open, onClose, contentMd }) => {
   const items = useMemo(() => buildTocFromMarkdown(contentMd || ''), [contentMd]);
-  const { scrollTo } = useTocSpy(items);
+  const { activeId, scrollTo } = useTocSpy(items, open);
+  const pending = useRef<{ id: string; text: string } | null>(null);
+  useLayoutEffect(() => {
+    if (open || !pending.current) return;
+    const target = pending.current;
+    pending.current = null;
+    const frame = window.requestAnimationFrame(() => scrollTo(target.id, target.text));
+    return () => window.cancelAnimationFrame(frame);
+  }, [open, scrollTo]);
 
-  const pick = (id: string) => {
+  const pick = (id: string, text: string) => {
+    pending.current = { id, text };
     onClose();
-    // 等关闭动画与滚动锁释放后再滚，避免被面板遮罩影响
-    window.setTimeout(() => scrollTo(id), 380);
   };
 
   return (
-    <Modal open={open} onClose={onClose} widthClass="max-w-md" labelledBy="mobile-toc-title">
-      <div className="rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-2xl flex flex-col max-h-[72vh]">
+    <Modal open={open} onClose={onClose} widthClass="max-w-md" phoneSheet labelledBy="mobile-toc-title">
+      <div className="rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-2xl flex flex-col max-h-[min(64dvh,36rem)]">
         <div className="flex items-center justify-between px-4 py-3 border-b border-wb-border-subtle shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <ListFilter className="w-4 h-4 text-wb-text-primary shrink-0" />
@@ -41,8 +48,8 @@ export const MobileTocSheet: React.FC<Props> = ({ open, onClose, contentMd }) =>
           <button
             type="button"
             onClick={onClose}
-            aria-label="关闭目录"
-            className="p-2 -mr-1 rounded-capsule text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
+            aria-label="关闭目录" data-initial-focus
+            className="grid size-11 place-items-center -mr-1 rounded-capsule text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
           >
             <X className="w-4 h-4" />
           </button>
@@ -56,8 +63,9 @@ export const MobileTocSheet: React.FC<Props> = ({ open, onClose, contentMd }) =>
             <button
               key={`${item.id}-${idx}`}
               type="button"
-              onClick={() => pick(item.id)}
-              className={`w-full min-h-[44px] text-left px-3 py-2 rounded-xl flex items-center gap-2 transition-colors hover:bg-wb-bg-subtle active:bg-wb-bg-subtle ${
+              onClick={() => pick(item.id, item.text)}
+              aria-current={item.id === activeId ? "location" : undefined}
+              className={`w-full min-h-[44px] text-left px-3 py-2 rounded-xl flex items-center gap-2 transition-colors hover:bg-wb-bg-subtle active:bg-wb-bg-subtle aria-[current=location]:bg-wb-bg-subtle ${
                 item.level === 3 ? 'pl-7 text-2xs text-wb-text-secondary' : 'text-xs font-medium text-wb-text-primary'
               }`}
             >

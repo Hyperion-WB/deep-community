@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 120" preserveAspectRatio="none" fill="none">
+<defs>
+ <g id="petal"><path d="M0 0Q-14-15-3-19L0-16L3-19Q14-15 0 0" fill="#ffd9d4"/><path d="M0 0l-3-11 3 4 3-4z" fill="#ec769e"/></g>
+ <g id="flower"><use href="#petal"/><use href="#petal" transform="rotate(72)"/><use href="#petal" transform="rotate(144)"/><use href="#petal" transform="rotate(216)"/><use href="#petal" transform="rotate(288)"/><circle r="3.5" fill="#ffe48e"/></g>
+</defs>
+<circle cx="303" cy="68" r="52" fill="#ffcebb" opacity=".18"/>
+<path d="M366 113Q334 90 325 61L302 41L289 7M334 79L305 64L277 68L257 58L222 62M304 42L271 33L243 16M328 68L345 38L342 19" stroke="#4c1934" stroke-width="4"/>
+<path d="M368 116L328 80L298 78L276 96M324 58L320 24L334-3M284 66L264 45L248 43M265 32L231 40" stroke="#e49287" stroke-width="2"/>
+<use href="#flower" transform="translate(302 42) rotate(-26) scale(1.3)"/><use href="#flower" transform="translate(280 69) scale(.8)"/>
+<use href="#flower" transform="translate(242 17) scale(.56)"/><use href="#flower" transform="translate(255 57) rotate(15) scale(.87)"/><use href="#flower" transform="translate(337 76) scale(1.12)"/>
+<use href="#flower" transform="translate(319 15) scale(.62)"/><use href="#flower" transform="translate(283 91) scale(.54)"/>
+<g fill="#ffbbcc"><path d="M188 40q1-12 13-10-1 9-13 10m38 48q2-13 11-8 2 9-11 8m-53 5q-7-7-6-10 11-1 6 10m138 15q-8-8-5-13 11 2 5 13M222 10q-7 8-12 4 4-9 12-4"/></g>
+</svg>

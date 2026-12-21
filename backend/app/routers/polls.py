@@ -1,6 +1,6 @@
 from typing import Optional, List, Union
 from uuid import UUID
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, Body
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,9 +9,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from app.core.database import get_db
 from app.models.poll import Poll, PollOption, PollVote
+from app.services.polls import build_poll_detail_response, poll_window
 from app.models.post import Post
 from app.models.user import User
-from app.schemas.interaction import PollCreateRequest, PollDetailResponse, PollOptionResponse
+from app.schemas.interaction import PollCreateRequest, PollDetailResponse
 from app.routers.deps import get_current_user, get_current_user_optional, is_admin_role
 
 router = APIRouter(prefix="/polls", tags=["投票系统"])
@@ -45,14 +46,14 @@ async def create_poll(
     if (await db.execute(exist_q)).scalar_one_or_none():
         raise HTTPException(status_code=400, detail="该帖子已存在投票")
 
-    expires_at = datetime.now(timezone.utc) + timedelta(days=req.expires_in_days)
+    window = poll_window(post.status, post.scheduled_at, req.expires_in_days, datetime.now(timezone.utc))
 
     poll = Poll(
         post_id=req.post_id,
         title=req.title,
         is_multiple=req.is_multiple,
         max_choices=req.max_choices if req.is_multiple else 1,
-        expires_at=expires_at
+        **window
     )
     db.add(poll)
     await db.flush()
@@ -63,19 +64,13 @@ async def create_poll(
         db.add(o)
         options.append(o)
 
+    await db.flush()
+    snapshot = await build_poll_detail_response(poll, user, db)
     await db.commit()
+    from app.core.cache import invalidate_cache_pattern
+    await invalidate_cache_pattern(f"cache:post:{post.id}:*")
+    return snapshot
 
-    return PollDetailResponse(
-        id=poll.id,
-        title=poll.title,
-        is_multiple=poll.is_multiple,
-        max_choices=poll.max_choices,
-        expires_at=poll.expires_at,
-        is_expired=False,
-        total_votes=0,
-        has_voted=False,
-        options=[PollOptionResponse(id=o.id, option_text=o.option_text, vote_count=0) for o in options]
-    )
 
 @router.get("/post/{post_id}", response_model=PollDetailResponse)
 async def get_post_poll(
@@ -90,41 +85,8 @@ async def get_post_poll(
 
     await _assert_poll_post_visible(db, poll, user)
 
-    now = datetime.now(timezone.utc)
-    exp = poll.expires_at if (poll.expires_at and poll.expires_at.tzinfo) else poll.expires_at.replace(tzinfo=timezone.utc)
-    is_expired = exp < now
+    return await build_poll_detail_response(poll, user, db)
 
-    user_voted_options = set()
-    has_voted = False
-    if user:
-        v_q = select(PollVote.option_id).where(PollVote.poll_id == poll.id, PollVote.user_id == user.id)
-        v_res = await db.execute(v_q)
-        user_voted_options = set(v_res.scalars().all())
-        has_voted = len(user_voted_options) > 0
-
-    total_votes = sum(o.vote_count for o in poll.options)
-    options_res = []
-    for o in poll.options:
-        pct = round((o.vote_count / total_votes * 100), 1) if total_votes > 0 else 0.0
-        options_res.append(PollOptionResponse(
-            id=o.id,
-            option_text=o.option_text,
-            vote_count=o.vote_count,
-            percentage=pct,
-            is_voted=(o.id in user_voted_options)
-        ))
-
-    return PollDetailResponse(
-        id=poll.id,
-        title=poll.title,
-        is_multiple=poll.is_multiple,
-        max_choices=poll.max_choices,
-        expires_at=poll.expires_at,
-        is_expired=is_expired,
-        total_votes=total_votes,
-        has_voted=has_voted,
-        options=options_res
-    )
 
 @router.post("/{poll_id}/vote")
 async def vote_poll(
@@ -152,51 +114,48 @@ async def vote_poll(
     # 去重：客户端重复提交同一选项会撞唯一约束并导致 500，也会让票数被重复累加
     option_ids = list(dict.fromkeys(option_ids))
 
-    query = select(Poll).options(selectinload(Poll.options)).where(Poll.id == poll_id)
+    # Lock the parent before reading choices: concurrent submissions see the winner's complete ballot.
+    query = select(Poll).where(Poll.id == poll_id).with_for_update().options(selectinload(Poll.options))
     poll = (await db.execute(query)).scalar_one_or_none()
     if not poll:
         raise HTTPException(status_code=404, detail="投票不存在")
 
     await _assert_poll_post_visible(db, poll, user)
 
-    exp = poll.expires_at if (poll.expires_at and poll.expires_at.tzinfo) else poll.expires_at.replace(tzinfo=timezone.utc)
-    if exp < datetime.now(timezone.utc):
+    async def receipt(duplicate: bool):
+        snapshot = await build_poll_detail_response(poll, user, db)
+        return {"message": "已投过，保留原选择" if duplicate else "投票成功",
+                "already_voted": duplicate, "poll": snapshot}
+
+    existing = select(PollVote.id).where(PollVote.poll_id == poll.id, PollVote.user_id == user.id).limit(1)
+    if await db.scalar(existing) is not None:
+        return await receipt(True)
+
+    if poll.pending_days is not None:
+        raise HTTPException(status_code=400, detail="投票将在帖子公开时开放")
+    exp = poll.expires_at if poll.expires_at.tzinfo else poll.expires_at.replace(tzinfo=timezone.utc)
+    if exp <= datetime.now(timezone.utc):
         raise HTTPException(status_code=400, detail="该投票已截止")
-
-    # 行锁：把「检查是否投过 → 写投票记录」串行化。
-    # 现有唯一约束是 (poll_id, option_id, user_id)，多选投票允许同一人投多个选项，
-    # 因此不能简单加 (poll_id, user_id) 唯一约束；锁 Poll 行才能让并发请求
-    # 依次执行重复检查，避免一人两票。
-    await db.execute(select(Poll.id).where(Poll.id == poll.id).with_for_update())
-
-    # 检查是否已投过
-    exist_q = select(PollVote).where(PollVote.poll_id == poll.id, PollVote.user_id == user.id)
-    if (await db.execute(exist_q)).scalar_one_or_none():
-        raise HTTPException(status_code=400, detail="你已经参与过该投票，不可重复提交")
 
     if not poll.is_multiple and len(option_ids) > 1:
         raise HTTPException(status_code=400, detail="单选投票仅允许选择一个选项")
     if poll.is_multiple and len(option_ids) > poll.max_choices:
         raise HTTPException(status_code=400, detail=f"最多仅允许选择 {poll.max_choices} 个选项")
 
-    valid_opts = {o.id: o for o in poll.options}
-    for opt_id in option_ids:
-        if opt_id not in valid_opts:
-            raise HTTPException(status_code=400, detail=f"无效的选项 ID: {opt_id}")
-
-        # 原子自增：此前的 ORM 读改写在同一选项被并发投票时会丢票
-        await db.execute(
-            update(PollOption)
-            .where(PollOption.id == opt_id)
-            .values(vote_count=PollOption.vote_count + 1)
-        )
-        vote_record = PollVote(poll_id=poll.id, option_id=opt_id, user_id=user.id)
-        db.add(vote_record)
-
+    if not set(option_ids).issubset({o.id for o in poll.options}):
+        raise HTTPException(status_code=400, detail="无效的投票选项")
     try:
-        await db.commit()
+        async with db.begin_nested():
+            await db.execute(update(PollOption).where(
+                PollOption.poll_id == poll.id, PollOption.id.in_(option_ids)
+            ).values(vote_count=PollOption.vote_count + 1))
+            db.add_all([PollVote(poll_id=poll.id, option_id=opt, user_id=user.id) for opt in option_ids])
+            await db.flush()
     except IntegrityError:
-        # 并发双击/多端同时提交时由唯一约束兜底，回滚后按"已投过"返回，避免 500
-        await db.rollback()
-        raise HTTPException(status_code=400, detail="你已经参与过该投票，不可重复提交")
-    return {"message": "投票成功"}
+        # A legacy writer may not take our lock. Roll back the whole ballot and its counters.
+        if await db.scalar(existing) is not None:
+            return await receipt(True)
+        raise
+    result = await receipt(False)
+    await db.commit()
+    return result

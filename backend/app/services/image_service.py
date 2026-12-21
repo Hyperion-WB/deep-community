@@ -81,6 +81,109 @@ def validate_image_header(file_bytes: bytes) -> str:
         raise HTTPException(status_code=400, detail="上传的文件不是有效的图像文件")
 
 
+def _keep_webp_pixels(data: bytes, img, max_width: int, max_height: int) -> bytes | None:
+    """Keep the verified static WebP pixel stream when it already fits the budget.
+
+    Canvas output may include an sRGB colour-profile chunk. Remove that and
+    other ancillary metadata by rebuilding a strictly allowed RIFF container,
+    without decoding and recompressing the picture. Unknown chunks, malformed
+    input, non-sRGB profiles, and oversized images use the normal encode path.
+    """
+    if img.format != "WEBP" or img.width > max_width or img.height > max_height:
+        return None
+    pixels = img.width * img.height
+    budget = min(MAX_FILE_BYTES, 900 * 1024, max(32768, int(pixels * 0.32)))
+    if len(data) > budget or len(data) < 20:
+        return None
+    if data[:4] != b"RIFF" or data[8:12] != b"WEBP" or int.from_bytes(data[4:8], "little") != len(data) - 8:
+        return None
+
+    offset = 12
+    chunks = {}
+    while offset + 8 <= len(data):
+        kind = data[offset:offset + 4]
+        size = int.from_bytes(data[offset + 4:offset + 8], "little")
+        end = offset + 8 + size
+        if kind not in (b"VP8X", b"ALPH", b"VP8 ", b"VP8L", b"ICCP", b"EXIF", b"XMP ") or kind in chunks or size == 0 or end > len(data):
+            return None
+        if kind == b"VP8X" and (size != 10 or (data[offset + 8] & ~0x3C) != 0):
+            return None  # reserved/animated flags are not part of the static path
+        chunks[kind] = data[offset + 8:end]
+        offset = end + (size & 1)
+
+    if offset != len(data):
+        return None
+    image_chunks = [kind for kind in chunks if kind in (b"VP8X", b"ALPH", b"VP8 ", b"VP8L")]
+    if image_chunks not in ([b"VP8 "], [b"VP8L"], [b"VP8X", b"VP8 "], [b"VP8X", b"VP8L"], [b"VP8X", b"ALPH", b"VP8 "]):
+        return None
+
+    if b"ICCP" in chunks:
+        # The default canvas colour space is sRGB. Other colour profiles are
+        # deliberately not copied through this fast path.
+        try:
+            from PIL import ImageCms
+            if len(chunks[b"ICCP"]) > 65536:
+                return None
+            profile = ImageCms.ImageCmsProfile(io.BytesIO(chunks[b"ICCP"]))
+            if "srgb" not in ImageCms.getProfileDescription(profile).lower().replace(" ", ""):
+                return None
+        except Exception:
+            return None
+    # EXIF orientation is applied by the normal path, not discarded here.
+    if (img.getexif() or {}).get(274, 1) != 1:
+        return None
+
+    img.load()  # validate the complete pixel stream
+    if not any(k in chunks for k in (b"ICCP", b"EXIF", b"XMP ")):
+        return data
+
+    # No ancillary metadata is retained. Keep VP8X only for a separate alpha
+    # plane; VP8 and VP8L carry their own dimensions and VP8L carries alpha.
+    body = bytearray(b"WEBP")
+    for kind in image_chunks:
+        value = chunks[kind]
+        if kind == b"VP8X":
+            if b"ALPH" not in chunks:
+                continue
+            value = bytes((0x10,)) + value[1:]
+        body.extend(kind + len(value).to_bytes(4, "little") + value)
+        if len(value) & 1:
+            body.append(0)
+    return b"RIFF" + len(body).to_bytes(4, "little") + bytes(body)
+
+
+def _encode_webp(img, original_size: int, quality: int) -> bytes:
+    """One normal pass. Avoid ringing on flat UI; retain a bounded legacy fallback."""
+    def encode(method, q, *, lossless=False):
+        output = io.BytesIO()
+        img.save(output, format="WEBP", quality=q, method=method, lossless=lossless)
+        return output.getvalue()
+
+    pixels = img.width * img.height
+    if quality != 80 or pixels < 4096:
+        return encode(4, quality)
+    # A small nearest-neighbour sample preserves exact colour frequencies and
+    # does not smooth text into the background or materialise a full histogram.
+    sample = img.resize((64, 64), Image.Resampling.NEAREST)
+    palette = sorted(sample.getcolors(4096), reverse=True)
+    flat = sum(count for count, _ in palette[:8]) >= 3687 and len(palette) <= 512
+    if flat:
+        data = encode(1, 80, lossless=True)
+        # Mixed screenshots with an embedded photo can fool the sample.
+        budget = min(MAX_FILE_BYTES, max(4096, int(original_size * 1.25)), max(4096, pixels // 8))
+    elif img.mode == "RGBA":
+        return encode(4, quality + 2)  # complex alpha: avoid changing alpha compression effort
+    else:
+        # Smaller photos and scanned text favour fidelity. High-resolution
+        # continuous-tone inputs benefit most from the faster search.
+        method = 2 if pixels >= 256_000 and len(palette) > 512 else 3
+        data = encode(method, quality + 3)
+        budget = min(MAX_FILE_BYTES, max(16384, int(original_size * 1.25)), max(32768, pixels // 2))
+    if len(data) > budget:
+        return min(data, encode(4, quality), key=len)
+    return data
+
+
 def process_and_compress_image(
     file_bytes: bytes,
     max_width: int = 1920,
@@ -89,13 +192,8 @@ def process_and_compress_image(
     is_avatar: bool = False
 ) -> bytes:
     """
-    高保真视觉无损图片处理与压缩流水线:
-    1. 保持动图 GIF 原貌，不破坏动态帧
-    2. 依据 EXIF 元数据自动校正手机拍摄旋转角度 (exif_transpose)
-    3. 保留 RGBA 透明通道 (解决透明 PNG 变黑底问题)
-    4. 内存友好：零内存解包，彻底避免 140MB 物理内存限制下的 OOM 宕机
-    5. 尺寸优化：帖子图等比缩放至 1920 以内，头像智能居中适配为 512x512 方图
-    6. 转码 WebP (method=6 高压缩率深度计算，quality=82 视觉无损高保真，体积缩减 70%~85%)
+    对新上传的静态图纠正方向、限制尺寸，再按画面类型选择 WebP 方案。
+    动图仍走原有处理，不改写历史文件。
     """
     started = time.perf_counter()
     original_size = len(file_bytes)
@@ -109,6 +207,12 @@ def process_and_compress_image(
             return file_bytes
         if getattr(img, "is_animated", False):
             return file_bytes
+
+        # Skip the second lossy generation only for verified, bounded WebP.
+        if not is_avatar and quality == 80:
+            kept = _keep_webp_pixels(file_bytes, img, max_width, max_height)
+            if kept is not None:
+                return kept
 
         # JPEG 先用 draft 让解码器直接按目标尺寸解码（大图可快 2~3 倍）
         if img.format == "JPEG":
@@ -137,11 +241,9 @@ def process_and_compress_image(
         else:
             img.thumbnail((max_width, max_height), Image.Resampling.LANCZOS)
 
-        # method=4 相比 method=6 编码快约 2~3 倍，体积仅增加几个百分点；
-        # optimize=True 会额外做多轮熵优化，首图上传体感明显更慢，这里关闭。
-        output = io.BytesIO()
-        img.save(output, format="WEBP", quality=quality, method=4, optimize=False)
-        data = output.getvalue()
+        data = _encode_webp(img, original_size, quality)
+        if len(data) > MAX_FILE_BYTES:
+            raise HTTPException(status_code=413, detail="处理后的图片超过限制，请缩小尺寸后再试")
 
     elapsed_ms = (time.perf_counter() - started) * 1000
     print(
@@ -462,7 +564,10 @@ async def save_upload_image(file: UploadFile, uploader_id: str, is_avatar: bool 
 
     import asyncio
     # Pillow 解码/缩放是纯 CPU 操作，放到线程池避免阻塞事件循环（单 worker 下尤其关键）
-    compressed_bytes = await asyncio.to_thread(process_and_compress_image, content, is_avatar=is_avatar)
+    try:
+        compressed_bytes = await asyncio.to_thread(process_and_compress_image, content, is_avatar=is_avatar)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        raise HTTPException(status_code=400, detail="图片损坏或尺寸过大，无法处理")
 
     from app.core.timezone import utc_now
     now = utc_now()

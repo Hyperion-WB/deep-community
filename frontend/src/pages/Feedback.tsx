@@ -1,3 +1,6 @@
+import { PageStepper } from '../components/PageStepper';
+import { motionScroll, useMotionProfile } from '../utils/motion';
+import { createPortal } from 'react-dom';
 import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import {
@@ -28,6 +31,7 @@ import {
   MailCheck,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import { MarkdownImage } from '../components/MarkdownImage';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
 import { apiClient, UPLOAD_TIMEOUT } from '../api/client';
@@ -43,6 +47,10 @@ import { precompressImage, validateUploadFile } from '../utils/imageCompress';
 import { useConfirm } from '../components/ConfirmModal';
 import { formatEast8Date } from '../utils/format';
 import type { UserProfile } from '../types';
+import { FeedbackDiscussion, FeedbackDuplicate, priorityOptions, type Priority } from '../components/FeedbackDiscussion';
+
+interface FeedbackColumn { id: number; name: string; owner_id: string | null; priority: Priority }
+const columnLabel = (name: string) => name === 'other' ? '其他' : name;
 
 export interface FeedbackItem {
   id: string;
@@ -70,6 +78,8 @@ export interface FeedbackItem {
   created_at: string;
   updated_at: string;
   category?: string;
+  priority?: Priority | null;
+  duplicate_of?: string | null;
   is_draft?: boolean;
   withdrawn_at?: string | null;
 }
@@ -81,7 +91,7 @@ interface Props {
 }
 
 const BUG_STATUS_MAP: Record<string, { label: string; color: string; icon: any }> = {
-  open: { label: '待处理', color: 'bg-wb-warn/10 text-wb-warn border-wb-warn/20', icon: AlertCircle },
+  open: { label: '未评估', color: 'bg-wb-warn/10 text-wb-warn border-wb-warn/20', icon: AlertCircle },
   investigating: { label: '排查中', color: 'bg-wb-info/10 text-wb-info border-wb-info/20', icon: Clock },
   fixed: { label: '已修复', color: 'bg-wb-success/10 text-wb-success border-wb-success/20', icon: CheckCircle2 },
   wontfix: { label: '无法复现 / 关闭', color: 'bg-zinc-500/10 text-zinc-400 border-zinc-500/20', icon: XCircle },
@@ -89,33 +99,60 @@ const BUG_STATUS_MAP: Record<string, { label: string; color: string; icon: any }
 };
 
 const FEATURE_STATUS_MAP: Record<string, { label: string; color: string; icon: any }> = {
-  pending: { label: '待评估', color: 'bg-zinc-500/10 text-zinc-400 border-zinc-500/20', icon: Clock },
+  pending: { label: '未评估', color: 'bg-zinc-500/10 text-zinc-400 border-zinc-500/20', icon: Clock },
   under_consideration: { label: '考虑中', color: 'bg-purple-500/10 text-purple-400 border-purple-500/20', icon: HelpCircle },
-  accepted: { label: '已采纳', color: 'bg-wb-info/10 text-wb-info border-wb-info/20', icon: CheckCircle2 },
   completed: { label: '已完成', color: 'bg-wb-success/10 text-wb-success border-wb-success/20', icon: Sparkles },
-  declined: { label: '暂不考虑', color: 'bg-wb-danger/10 text-wb-danger border-wb-danger/20', icon: XCircle },
+  cancelled: { label: '已取消', color: 'bg-wb-danger/10 text-wb-danger border-wb-danger/20', icon: XCircle },
 };
 
+type FeedbackTrail = { page: number; cursors: string[]; offsets: number[] };
+type FeedbackView = {
+  owner: string; type: 'all' | 'feature' | 'bug'; status: string; sort: 'hot' | 'latest';
+  category: string; day: string; box: 'all' | 'draft' | 'sent' | 'withdrawn'; term: string; trail: FeedbackTrail;
+};
+// 仅保留当前账号离开时的检索位置，不缓存反馈正文或写入浏览器存储。
+let lastView: FeedbackView | undefined;
+
 export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser }) => {
+  const motionProfile = useMotionProfile();
   const toast = useToast();
   const confirm = useConfirm();
+  const owner = user?.id || 'guest';
+  const [saved] = useState(() => lastView?.owner === owner ? lastView : undefined);
+  const initial = useRef(saved?.trail);
+  const trails = useRef(new Map<string, FeedbackTrail>());
+  const listTop = useRef<HTMLDivElement>(null);
+  const controller = useRef<AbortController | null>(null);
+  const [retryPage, setRetryPage] = useState<number>();
   const [feedbacks, setFeedbacks] = useState<FeedbackItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [focusId, setFocusId] = useState(() => {
+    const id = new URLSearchParams(window.location.search).get('feedback');
+    return id && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ? id : null;
+  });
 
   // 筛选与排序状态
-  const [activeType, setActiveType] = useState<'all' | 'feature' | 'bug'>('all');
+  const [activeType, setActiveType] = useState<'all' | 'feature' | 'bug'>(saved?.type ?? 'all');
   // 默认只看到未被结案的反馈：提新问题前先在这一档里查重，避免和管理员已结案的旧帖重复
-  const [activeStatus, setActiveStatus] = useState<string>('unresolved');
-  const [sortBy, setSortBy] = useState<'hot' | 'latest'>('hot');
+  const [activeStatus, setActiveStatus] = useState<string>(saved?.status ?? 'unresolved');
+  const [sortBy, setSortBy] = useState<'hot' | 'latest'>(saved?.sort ?? 'hot');
   // v2：数据驱动子分区 / 按日期定位 / 草稿箱
   const [categories, setCategories] = useState<Record<string, string[]>>({ feature: [], bug: [] });
-  const [activeCategory, setActiveCategory] = useState('all');
-  const [formCategory, setFormCategory] = useState('其他');
-  const [singleDate, setSingleDate] = useState('');
-  const [box, setBox] = useState<'all' | 'draft' | 'sent' | 'withdrawn'>('all');
+  const [activeCategory, setActiveCategory] = useState(saved?.category ?? 'all');
+  const [formCategory, setFormCategory] = useState('other');
+  const [columns, setColumns] = useState<FeedbackColumn[]>([]);
+  const [columnForm, setColumnForm] = useState(false);
+  const [columnName, setColumnName] = useState('');
+  const [columnPriority, setColumnPriority] = useState<Priority>('medium');
+  const [columnBusy, setColumnBusy] = useState(false);
+  const columnLock = useRef(false);
+  const listRequest = useRef(0);
+  const [singleDate, setSingleDate] = useState(saved?.day ?? '');
+  const [box, setBox] = useState<'all' | 'draft' | 'sent' | 'withdrawn'>(saved?.box ?? 'all');
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchTerm, setSearchTerm] = useState('');
+  const [revision, setRevision] = useState(false);
+  const [searchQuery, setSearchQuery] = useState(saved?.term ?? '');
+  const [searchTerm, setSearchTerm] = useState(saved?.term ?? '');
   // 分页：此前一次只能看到最新 30 条，更早的反馈与历史处理进度实际不可达
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(false);
@@ -127,6 +164,7 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submitLock = useRef(false);
 
   // 管理员状态处理弹窗
   const [adminModalItem, setAdminModalItem] = useState<FeedbackItem | null>(null);
@@ -195,7 +233,52 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
 
   const FEEDBACK_PAGE_SIZE = 20;
 
+  const setColumn = (column: FeedbackColumn) => {
+    setColumns(previous => previous.some(item => item.id === column.id)
+      ? previous.map(item => item.id === column.id ? column : item) : [...previous, column]);
+  };
+  const selectedColumn = columns.find(column => column.name === activeCategory);
+  const canManageColumn = (column?: FeedbackColumn) => Boolean(user && (isAdmin || column?.owner_id === user.id));
+
+  const saveColumn = async (priority: Priority, existing?: FeedbackColumn) => {
+    if (!user) { onRequireAuth(); return; }
+    if (columnLock.current || (!existing && columnName.trim().length < 2)) return;
+    columnLock.current = true;
+    setColumnBusy(true);
+    try {
+      const { data } = existing
+        ? await apiClient.put<FeedbackColumn>(`/feedbacks/columns/${existing.id}/priority`, { priority })
+        : await apiClient.post<FeedbackColumn>('/feedbacks/columns', { name: columnName.trim(), priority });
+      setColumn(data);
+      if (!existing) {
+        setCategories(previous => ({ ...previous, feature: [...new Set([...previous.feature, data.name])] }));
+        setActiveType('feature');
+        setActiveStatus('unresolved');
+        setActiveCategory(data.name);
+        setFormCategory(data.name);
+        setColumnName('');
+        setColumnForm(false);
+        toast.success('建议专栏已创建');
+      }
+    } catch (error: any) {
+      toast.error(error.response?.data?.detail || '保存专栏失败');
+    } finally {
+      columnLock.current = false;
+      setColumnBusy(false);
+    }
+  };
+
+  const updateItemPriority = async (item: FeedbackItem, priority: Priority) => {
+    try {
+      await apiClient.put(`/feedbacks/${item.id}/priority`, { priority });
+      setFeedbacks(previous => previous.map(entry => entry.id === item.id ? { ...entry, priority } : entry));
+    } catch (error: any) { toast.error(error.response?.data?.detail || '更新优先级失败'); }
+  };
+
   useEffect(() => {
+    apiClient.get<FeedbackColumn[]>('/feedbacks/columns').then(({ data }) => {
+      if (Array.isArray(data)) setColumns(data);
+    }).catch(() => undefined);
     apiClient.get('/feedbacks/categories')
       .then((res) => {
         if (res.data && typeof res.data === 'object') setCategories(res.data);
@@ -203,51 +286,83 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
       .catch(() => undefined);
   }, []);
 
-  const fetchFeedbacks = async (pageToLoad = 1, append = false) => {
-    if (append) setLoadingMore(true);
-    else setLoading(true);
+  const filterKey = JSON.stringify([owner, activeType, activeStatus, sortBy, searchTerm, activeCategory, singleDate, box, focusId]);
+  const trail = () => {
+    let value = trails.current.get(filterKey);
+    if (!value) {
+      value = !focusId && initial.current ? initial.current : { page: 1, cursors: [], offsets: [] };
+      if (!focusId) initial.current = undefined;
+      if (trails.current.size >= 12) trails.current.delete(trails.current.keys().next().value!);
+      trails.current.set(filterKey, value);
+    }
+    return value;
+  };
+  const fetchFeedbacks = async (pageToLoad = 1, paging = false, returning = false) => {
+    const request = ++listRequest.current;
+    controller.current?.abort();
+    const task = new AbortController();
+    controller.current = task;
+    const memo = trail();
+    if (paging) {
+      memo.offsets[memo.page] = window.scrollY;
+      setLoadingMore(true);
+    } else setLoading(true);
+    setRetryPage(undefined);
     try {
-      const params: any = {
-        feedback_type: activeType,
-        status: activeStatus,
-        sort_by: sortBy,
-        category: activeCategory,
-        box,
-        page: pageToLoad,
-        size: FEEDBACK_PAGE_SIZE,
+      const params = {
+        feedback_type: activeType, status: activeStatus, sort_by: sortBy, category: activeCategory,
+        box, page: pageToLoad, size: FEEDBACK_PAGE_SIZE, q: searchTerm || undefined,
+        date_on: singleDate || undefined, before_id: sortBy === 'latest' ? memo.cursors[pageToLoad - 2] : undefined,
       };
-      // 关键词交给服务端检索，才能覆盖 30 条以外的历史反馈
-      if (searchTerm) params.q = searchTerm;
-      if (singleDate) params.date_on = singleDate;
-      const res = await apiClient.get('/feedbacks', { params });
-      const data: FeedbackItem[] = Array.isArray(res.data) ? res.data : [];
-      setHasMore(data.length >= FEEDBACK_PAGE_SIZE);
+      const res = await apiClient.get('/feedbacks', { params: focusId ? { feedback_id: focusId } : params, signal: task.signal });
+      if (request !== listRequest.current || task.signal.aborted) return;
+      const data: FeedbackItem[] = res.data;
+      if (!Array.isArray(data)) throw new Error('Invalid feedback page');
+      if (!data.length && pageToLoad > 1) {
+        void fetchFeedbacks(1, false, true);
+        return;
+      }
+      memo.cursors.length = pageToLoad - 1;
+      if (data.length) memo.cursors.push(data[data.length - 1].id);
+      memo.page = pageToLoad;
+      setHasMore(!focusId && (res.headers?.['x-has-more'] === '1' ||
+        (res.headers?.['x-has-more'] === undefined && data.length >= FEEDBACK_PAGE_SIZE)));
       setPage(pageToLoad);
-      if (append) {
-        setFeedbacks((prev) => {
-          const seen = new Set(prev.map((f) => f.id));
-          return [...prev, ...data.filter((f) => !seen.has(f.id))];
-        });
-      } else {
-        setFeedbacks(data);
-      }
-    } catch {
-      if (!append) {
-        setFeedbacks([]);
-        setHasMore(false);
-      }
+      setFeedbacks(data);
+      if (paging || returning) requestAnimationFrame(() => {
+        if (request !== listRequest.current || task.signal.aborted) return;
+        const offset = memo.offsets[pageToLoad];
+        if (offset !== undefined) window.scrollTo({ top: offset, behavior: 'instant' });
+        else listTop.current?.scrollIntoView({ block: 'start', behavior: 'instant' });
+      });
+    } catch (err: any) {
+      if (request !== listRequest.current || task.signal.aborted) return;
+      if (!paging) { setFeedbacks([]); setHasMore(false); }
+      setRetryPage(err.response?.status === 409 ? 1 : pageToLoad);
     } finally {
-      setLoading(false);
-      setLoadingMore(false);
+      if (request === listRequest.current) {
+        setLoading(false);
+        setLoadingMore(false);
+      }
     }
   };
 
-  // 筛选 / 排序 / 关键词变化：重置回第一页
-  useEffect(() => {
-    setPage(1);
-    fetchFeedbacks(1, false);
+  React.useLayoutEffect(() => {
+    const memo = trail();
+    const resume = memo.offsets[memo.page] !== undefined;
+    setPage(memo.page);
+    void fetchFeedbacks(memo.page, false, resume);
+    return () => {
+      listRequest.current++;
+      controller.current?.abort();
+      if (!focusId) {
+        memo.offsets[memo.page] = window.scrollY;
+        lastView = { owner, type: activeType, status: activeStatus, sort: sortBy, category: activeCategory,
+          day: singleDate, box, term: searchTerm, trail: memo };
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeType, activeStatus, sortBy, searchTerm, activeCategory, singleDate, box]);
+  }, [filterKey]);
 
   // 搜索防抖：停止输入 350ms 后再请求，避免逐字打接口
   useEffect(() => {
@@ -351,6 +466,7 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return onRequireAuth();
+    if (submitLock.current || imageUploading) return;
     if (!title.trim() || title.trim().length < 2) {
       toast.warning('标题至少需要 2 个字符');
       return;
@@ -360,9 +476,13 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
       return;
     }
 
+    submitLock.current = true;
     setSubmitting(true);
     try {
-      if (editingId) {
+      if (editingId && revision) {
+        await apiClient.put(`/feedbacks/${editingId}/revision`, { title: title.trim(), content: content.trim(), image_urls: imageUrls });
+        toast.success('反馈已更新，重新进入评估');
+      } else if (editingId) {
         // 先落库改动，再直接发布：已撤回 / 草稿的「立即提交」都应真正发出，
         // 而不是又存回草稿（此前只调 /draft，用户以为发了其实还在草稿箱）
         await apiClient.put(`/feedbacks/${editingId}/draft`, {
@@ -393,12 +513,14 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
       setContent('');
       setImageUrls([]);
       setEditingId(null);
+      setRevision(false);
       setFormOpen(false);
       // 重新拉取第一页：本地强插会无视当前筛选/排序条件，出现"列表与筛选矛盾"
       fetchFeedbacks(1, false);
     } catch (err: any) {
       toast.error(err.response?.data?.detail || '提交失败');
     } finally {
+      submitLock.current = false;
       setSubmitting(false);
     }
   };
@@ -503,14 +625,15 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
 
   const handleEditDraft = (item: FeedbackItem) => {
     setEditingId(item.id);
+    setRevision(!item.is_draft && !item.withdrawn_at);
     setFormType(item.feedback_type);
     setTitle(item.title);
     setContent(item.content);
-    setFormCategory(item.category || '其他');
+    setFormCategory(item.category || 'other');
     setImageUrls(item.image_urls?.length ? item.image_urls.slice(0, FEEDBACK_IMAGE_LIMIT)
       : item.image_url ? [item.image_url] : []);
     setFormOpen(true);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: motionScroll() });
   };
 
   const handleDelete = async (item: FeedbackItem) => {
@@ -524,7 +647,7 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
     try {
       await apiClient.delete(`/feedbacks/${item.id}`);
       toast.success('反馈已删除');
-      setFeedbacks((prev) => prev.filter((f) => f.id !== item.id));
+      void fetchFeedbacks(page, false, true);
     } catch (err: any) {
       toast.error(err.response?.data?.detail || '删除失败');
     }
@@ -538,19 +661,20 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
     { value: 'all', label: '所有状态' },
     // 「未完成」跨类型通用：只要管理员还没给出结案结论（未修复 / 未完成 / 未关闭 / 未拒绝）都算，
     // 提新问题前在这一档里查有没有同款即可
-    { value: 'unresolved', label: '未完成 · 待跟进' },
+    { value: 'unresolved', label: '未评估 / 考虑中' },
+    { value: 'resolved', label: '已完成 / 已取消' },
     // 「已完成」作为跨类型的通用筛选，任何 tab 下都能查
     ...(activeType === 'all'
-      ? [{ value: 'completed', label: '已完成' }]
-      : Object.entries(activeType === 'feature' ? FEATURE_STATUS_MAP : BUG_STATUS_MAP).map(([k, v]) => ({
+      ? []
+      : Object.entries(activeType === 'feature' ? FEATURE_STATUS_MAP : BUG_STATUS_MAP).filter(([key]) => activeType !== 'feature' || !['completed', 'cancelled'].includes(key)).map(([k, v]) => ({
           value: k,
           label: v.label,
         }))),
   ];
 
   return (
-    <div className="mx-auto w-full max-w-5xl space-y-4 px-3 py-4 sm:space-y-5 sm:px-6 sm:py-6">
-      <header className="flex flex-col items-start justify-between gap-4 rounded-2xl border border-wb-brand/20 bg-wb-bg-surface p-4 sm:flex-row sm:items-center sm:p-6">
+    <div className="wb-layout-page max-w-7xl space-y-4 sm:space-y-5">
+      <header className="flex flex-col items-start justify-between gap-3 rounded-2xl border border-wb-brand/20 bg-wb-bg-surface px-4 py-3 sm:flex-row sm:items-center sm:px-6 sm:py-4">
         <div className="flex min-w-0 items-start gap-3 sm:gap-4">
           <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-wb-brand/10 text-wb-brand sm:h-12 sm:w-12">
             <Lightbulb className="h-5 w-5" aria-hidden="true" />
@@ -567,6 +691,14 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
           aria-controls={formOpen ? 'feedback-form' : undefined}
           onClick={() => {
             if (!user) return onRequireAuth();
+            if (!formOpen) {
+              setRevision(false);
+              setEditingId(null);
+              if (activeType === 'feature') {
+                setFormType('feature');
+                setFormCategory(activeCategory === 'all' ? 'other' : activeCategory);
+              }
+            }
             setFormOpen((prev) => !prev);
           }}
           className="wb-pressable inline-flex min-h-11 w-full shrink-0 items-center justify-center gap-2 rounded-xl bg-wb-text-primary px-4 text-sm font-semibold text-wb-bg-page transition-opacity hover:opacity-90 sm:w-auto"
@@ -576,6 +708,22 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
         </button>
       </header>
 
+      <section aria-label="管理建议专栏" className="wb-action-row rounded-xl border border-wb-border-subtle bg-wb-bg-surface p-3">
+        <button type="button" className="rounded-lg border border-wb-border-subtle px-3 py-2 text-xs font-semibold" aria-expanded={columnForm}
+          onClick={() => { if (user) setColumnForm(open => !open); else onRequireAuth(); }}>{columnForm ? '收起新建专栏' : '新建专栏'}</button>
+        {selectedColumn && activeType === 'feature' && <>
+          <span className="text-sm font-semibold">{columnLabel(selectedColumn.name)}</span>
+          {canManageColumn(selectedColumn) && <CustomDropdown size="sm" ariaLabel="专栏默认优先级" disabled={columnBusy}
+            value={selectedColumn.priority} onChange={value => void saveColumn(value as Priority, selectedColumn)}
+            options={priorityOptions.map(([key, label]) => ({ value: key, label }))} />}
+        </>}
+        {columnForm && <form className="flex w-full flex-wrap items-end gap-2 border-t border-wb-border-subtle pt-3" onSubmit={event => { event.preventDefault(); void saveColumn(columnPriority); }}>
+          <label className="grid gap-1 text-xs text-wb-text-secondary">专栏名称<input aria-label="专栏名称" className="rounded-lg border border-wb-border-subtle bg-wb-bg-subtle p-2 text-sm" maxLength={32} required value={columnName} onChange={event => setColumnName(event.target.value)} /></label>
+          <label className="grid gap-1 text-xs text-wb-text-secondary">默认优先级<CustomDropdown size="sm" ariaLabel="新建专栏默认优先级" value={columnPriority} onChange={value => setColumnPriority(value as Priority)} options={priorityOptions.map(([key, label]) => ({ value: key, label }))} /></label>
+          <button type="submit" disabled={columnBusy || columnName.trim().length < 2} className="rounded-lg bg-wb-brand px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">创建专栏</button>
+        </form>}
+      </section>
+
       {/* 快速提报表单 (极简直观，绝不繁琐) */}
       {formOpen && (
         <form
@@ -584,9 +732,9 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
           className="space-y-5 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-4 sm:p-6"
         >
           <div className="flex flex-col justify-between gap-3 border-b border-wb-border-subtle pb-4 sm:flex-row sm:items-center">
-            <h2 className="text-base font-bold text-wb-text-primary">{editingId ? '编辑反馈草稿' : '新建反馈'}</h2>
+            <h2 className="text-base font-bold text-wb-text-primary">{revision ? '更新已发布反馈' : editingId ? '编辑反馈草稿' : '新建反馈'}</h2>
             {/* 反馈类型切换 */}
-            <div className="inline-flex items-center p-1 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle gap-1 self-start sm:self-auto">
+            {!revision && <div className="inline-flex items-center p-1 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle gap-1 self-start sm:self-auto">
               <button
                 type="button"
                 onClick={() => {
@@ -619,14 +767,14 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
                 <Bug className="w-3.5 h-3.5" />
                 <span>Bug 缺陷</span>
               </button>
-            </div>
+            </div>}
           </div>
 
           {editingId && (
             <div className="flex items-start gap-2 p-2.5 rounded-xl bg-wb-info/10 border border-wb-info/25">
               <span className="text-2xs font-semibold text-wb-info shrink-0">正在编辑</span>
               <p className="text-3xs text-wb-text-secondary leading-relaxed">
-                修改后点「立即发布」会直接发出去（自带 +1 UP）；点「存草稿」才会继续留在草稿箱。
+                {revision ? '更新会保留讨论，清除原有 UP 和重复关联，并重新进入评估。' : '修改后可立即发布，也可继续留在草稿箱。'}
               </p>
             </div>
           )}
@@ -648,6 +796,7 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
               </label>
               <input
                 type="text"
+                aria-label="反馈标题"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder={
@@ -667,6 +816,7 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
               </label>
               <textarea
                 ref={contentRef}
+                aria-label="反馈详细说明"
                 value={content}
                 onChange={(e) => setContent(e.target.value)}
                 onPaste={handlePasteScreenshot}
@@ -718,11 +868,11 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
             </div>
           </div>
 
-          <div className="pt-1 space-y-1.5">
-            <span className="text-2xs text-wb-text-muted font-semibold">子分区</span>
+          {!revision && <div className="pt-1 space-y-1.5">
+            <span className="text-2xs text-wb-text-muted font-semibold">{formType === 'feature' ? '建议专栏' : '子分区'}</span>
             {/* 并行选择：所有分区平铺成一行，点一下就切换，不再藏在下拉里 */}
             <div className="flex items-center gap-1.5 flex-wrap">
-              {(categories[formType]?.length ? categories[formType] : ['其他']).map((c) => (
+              {(categories[formType]?.length ? categories[formType] : ['other']).map((c) => (
                 <button
                   key={c}
                   type="button"
@@ -734,52 +884,62 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
                       : 'bg-wb-bg-surface border-wb-border-subtle text-wb-text-secondary hover:text-wb-text-primary hover:border-wb-border-strong'
                   }`}
                 >
-                  {c}
+                  {columnLabel(c)}
                 </button>
               ))}
             </div>
-          </div>
+          </div>}
 
           <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2">
             <span className="text-2xs text-wb-text-muted font-mono text-center sm:text-left">
-              ✓ 提交后自动自带您的 +1 UP 支持票数
+              {!revision && '提交后自动自带您的 +1 UP 支持票数'}
             </span>
-            <div className="flex items-center justify-end gap-3">
-              <button
+            <div className="wb-action-row wb-action-row--capsule justify-end">
+              {!revision && <button
                 type="button"
                 onClick={() => void handleSaveDraft()}
                 disabled={submitting}
                 className="flex-1 sm:flex-initial px-4 py-2 rounded-capsule border border-wb-border-subtle text-xs text-wb-text-secondary hover:text-wb-text-primary disabled:opacity-50 text-center"
               >
                 存草稿
-              </button>
+              </button>}
               <button
                 type="button"
-                onClick={() => { setFormOpen(false); setEditingId(null); }}
+                onClick={() => { setFormOpen(false); setEditingId(null); setRevision(false); }}
                 className="flex-1 sm:flex-initial px-4 py-2 rounded-capsule border border-wb-border-subtle text-xs text-wb-text-secondary hover:text-wb-text-primary text-center"
               >
                 取消
               </button>
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || imageUploading}
                 className="wb-pressable flex-1 sm:flex-initial px-6 py-2 rounded-capsule bg-wb-text-primary text-wb-bg-page text-xs font-semibold shadow-sm hover:opacity-90 disabled:opacity-50 text-center"
               >
-                {submitting ? '提交中...' : (editingId ? '立即发布' : '立即提交 (+5 经验)')}
+                {submitting ? '提交中...' : (revision ? '保存更新' : editingId ? '立即发布' : '立即提交 (+5 经验)')}
               </button>
             </div>
           </div>
         </form>
       )}
 
-      <section aria-label="反馈筛选与排序" className="rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-3 sm:p-4">
+      {focusId && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-wb-border-subtle bg-wb-bg-surface p-3 text-sm">
+        <span>正在查看关联反馈</span>
+        <button type="button" className="font-semibold text-wb-brand hover:underline" onClick={() => {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('feedback');
+          window.history.replaceState(window.history.state, '', url);
+          setFocusId(null);
+        }}>返回反馈列表</button>
+      </div>}
+      <section hidden={Boolean(focusId)} aria-label="反馈筛选与排序" className="rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-3 sm:p-4">
         <div className="flex flex-col items-stretch gap-3">
           <div role="group" aria-label="反馈类型" className="relative grid grid-cols-[0.8fr_1fr_1fr] gap-1 rounded-xl border border-wb-border-subtle bg-wb-bg-subtle p-0.5 sm:flex sm:w-fit">
             <button
               type="button"
               onClick={() => {
                 setActiveType('all');
-                setActiveStatus('all');
+                setActiveStatus('unresolved');
+                setActiveCategory('all');
               }}
               aria-pressed={activeType === 'all'}
               className={`relative z-10 min-h-9 whitespace-nowrap rounded-lg px-2 text-center text-xs font-semibold transition-colors sm:px-4 ${
@@ -791,8 +951,8 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
               {activeType === 'all' && (
                 <motion.div
                   layoutId="feedback-type-pill"
-                  transition={{ type: 'spring', stiffness: 480, damping: 36 }}
-                  className="absolute inset-0 -z-10 rounded-lg bg-wb-text-primary shadow-sm"
+                  transition={motionProfile.spring({ type: 'spring', stiffness: 480, damping: 36 })}
+                  className="wb-lens wb-lens-ink absolute inset-0 -z-10 rounded-lg bg-wb-text-primary shadow-sm"
                 />
               )}
               <span>全部</span>
@@ -801,7 +961,8 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
               type="button"
               onClick={() => {
                 setActiveType('feature');
-                setActiveStatus('all');
+                setActiveStatus('unresolved');
+                setActiveCategory('all');
               }}
               aria-pressed={activeType === 'feature'}
               className={`relative z-10 inline-flex min-h-9 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 text-xs font-semibold transition-colors sm:px-4 ${
@@ -813,8 +974,8 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
               {activeType === 'feature' && (
                 <motion.div
                   layoutId="feedback-type-pill"
-                  transition={{ type: 'spring', stiffness: 480, damping: 36 }}
-                  className="absolute inset-0 -z-10 rounded-lg bg-wb-text-primary shadow-sm"
+                  transition={motionProfile.spring({ type: 'spring', stiffness: 480, damping: 36 })}
+                  className="wb-lens wb-lens-ink absolute inset-0 -z-10 rounded-lg bg-wb-text-primary shadow-sm"
                 />
               )}
               <Lightbulb className="w-3.5 h-3.5" />
@@ -824,7 +985,8 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
               type="button"
               onClick={() => {
                 setActiveType('bug');
-                setActiveStatus('all');
+                setActiveStatus('unresolved');
+                setActiveCategory('all');
               }}
               aria-pressed={activeType === 'bug'}
               className={`relative z-10 inline-flex min-h-9 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 text-xs font-semibold transition-colors sm:px-4 ${
@@ -836,8 +998,8 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
               {activeType === 'bug' && (
                 <motion.div
                   layoutId="feedback-type-pill"
-                  transition={{ type: 'spring', stiffness: 480, damping: 36 }}
-                  className="absolute inset-0 -z-10 rounded-lg bg-wb-text-primary shadow-sm"
+                  transition={motionProfile.spring({ type: 'spring', stiffness: 480, damping: 36 })}
+                  className="wb-lens wb-lens-ink absolute inset-0 -z-10 rounded-lg bg-wb-text-primary shadow-sm"
                 />
               )}
               <Bug className="w-3.5 h-3.5" />
@@ -847,7 +1009,7 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
 
           <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-end">
             <CustomDropdown
-              label="分区"
+              label={activeType === 'feature' ? '专栏' : '分区'}
               value={activeCategory}
               onChange={(val) => setActiveCategory(val)}
               options={[
@@ -855,7 +1017,7 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
                 ...(activeType === 'all'
                   ? [...new Set([...(categories.feature || []), ...(categories.bug || [])])]
                   : (categories[activeType] || [])
-                ).map((c) => ({ value: c, label: c })),
+                ).map((c) => ({ value: c, label: columnLabel(c) })),
               ]}
               className="min-w-0 sm:!w-36"
               triggerClassName="!h-10 !rounded-lg"
@@ -931,8 +1093,8 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
                 {sortBy === 'hot' && (
                   <motion.div
                     layoutId="feedback-sort-pill"
-                    transition={{ type: 'spring', stiffness: 480, damping: 36 }}
-                    className="absolute inset-0 -z-10 rounded-lg bg-wb-text-primary shadow-sm"
+                    transition={motionProfile.spring({ type: 'spring', stiffness: 480, damping: 36 })}
+                    className="wb-lens wb-lens-ink absolute inset-0 -z-10 rounded-lg bg-wb-text-primary shadow-sm"
                   />
                 )}
                 <Flame className="w-3.5 h-3.5 text-wb-warn" />
@@ -951,8 +1113,8 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
                 {sortBy === 'latest' && (
                   <motion.div
                     layoutId="feedback-sort-pill"
-                    transition={{ type: 'spring', stiffness: 480, damping: 36 }}
-                    className="absolute inset-0 -z-10 rounded-lg bg-wb-text-primary shadow-sm"
+                    transition={motionProfile.spring({ type: 'spring', stiffness: 480, damping: 36 })}
+                    className="wb-lens wb-lens-ink absolute inset-0 -z-10 rounded-lg bg-wb-text-primary shadow-sm"
                   />
                 )}
                 <span>最新提交</span>
@@ -963,12 +1125,14 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
       </section>
 
       {/* 反馈列表 */}
+      <div ref={listTop} className="scroll-mt-20" />
+      {retryPage && <button className="min-h-10 text-sm text-wb-brand" onClick={() => void fetchFeedbacks(retryPage, true)}>列表加载失败，重试第 {retryPage} 页</button>}
       {loading ? (
         <div role="status" className="space-y-3 py-16 text-center">
           <div className="mx-auto h-6 w-6 animate-spin rounded-full border-2 border-wb-brand border-t-transparent" aria-hidden="true" />
           <p className="text-sm text-wb-text-secondary">正在加载反馈…</p>
         </div>
-      ) : displayedList.length === 0 ? (
+      ) : retryPage && !displayedList.length ? null : displayedList.length === 0 ? (
         <div className="space-y-3 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface px-4 py-10 text-center sm:p-12">
           <div className="w-12 h-12 rounded-2xl bg-wb-bg-subtle border border-wb-border-subtle flex items-center justify-center mx-auto text-wb-text-muted">
             <Inbox className="w-6 h-6" />
@@ -1000,16 +1164,21 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
                 ? BUG_STATUS_MAP[item.status] || BUG_STATUS_MAP.open
                 : FEATURE_STATUS_MAP[item.status] || FEATURE_STATUS_MAP.pending;
             const StatusIcon = statusConfig.icon;
+            const published = !item.is_draft && !item.withdrawn_at;
+            const column = item.feedback_type === 'feature' ? columns.find(value => value.name === (item.category || 'other')) : undefined;
+            const priority = item.priority || column?.priority || 'medium';
 
             return (
               <div
                 key={item.id}
-                className="flex items-start gap-3 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-3 transition-colors hover:border-wb-border-strong sm:gap-5 sm:p-5"
+                id={`feedback-${item.id}`}
+                className="scroll-mt-20 flex items-start gap-3 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-3 transition-colors hover:border-wb-border-strong sm:gap-5 sm:p-5"
               >
                 {/* 左侧：一键 UP 胶囊按钮 (移动端与桌面端均保持侧边对齐，绝不换行断裂) */}
                 <button
                   type="button"
                   onClick={() => handleToggleUpvote(item)}
+                  disabled={!published}
                   aria-label={`${item.title}，支持数 ${item.upvotes_count}`}
                   aria-pressed={item.has_upvoted}
                   title={item.has_upvoted ? '取消支持' : '支持反馈'}
@@ -1042,7 +1211,7 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
                       ) : (
                         <>
                           <Lightbulb className="w-3 h-3" />
-                          <span>功能建议</span>
+                          <span>{columnLabel(item.category || 'other')}</span>
                         </>
                       )}
                     </span>
@@ -1055,6 +1224,12 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
                       <span>{statusConfig.label}</span>
                     </span>
 
+                    {item.feedback_type === 'feature' && (published && canManageColumn(column)
+                      ? <CustomDropdown size="xs" ariaLabel="建议优先级" value={priority}
+                          onChange={value => void updateItemPriority(item, value as Priority)}
+                          options={priorityOptions.map(([key, label]) => ({ value: key, label }))} />
+                      : <span className="text-xs text-wb-text-secondary">优先级 {priorityOptions.find(([key]) => key === priority)?.[1]?.slice(0, 1)}</span>)}
+                    {item.duplicate_of && <a className="text-xs text-wb-brand hover:underline" href={`/?tab=feedback&feedback=${item.duplicate_of}`}>关联重复建议</a>}
                     <time dateTime={item.created_at} className="text-xs tabular-nums text-wb-text-muted sm:ml-auto">
                       {formatEast8Date(item.created_at)}
                     </time>
@@ -1103,7 +1278,7 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
                       <div className="text-xs text-wb-text-secondary leading-relaxed pl-2 sm:pl-5 font-sans break-words">
                         <ReactMarkdown
                           remarkPlugins={[remarkGfm, remarkBreaks]}
-                          components={{
+                          components={{ img: MarkdownImage,
                             a: ({ node, ...props }) => (
                               <a {...props} target="_blank" rel="noopener noreferrer" className="text-wb-info hover:underline" />
                             ),
@@ -1241,9 +1416,7 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
 
                     <div className="flex items-center gap-1.5 sm:gap-2 ml-auto shrink-0">
                       {/* 热度等级：最热排序下直接体现开发优先级 */}
-                      {item.upvotes_count >= 10 && (
-                        <span className="text-3xs font-semibold text-wb-danger bg-wb-danger/10 border border-wb-danger/20 px-1.5 py-0.5 rounded-md">高优先级</span>
-                      )}
+                      {item.upvotes_count >= 10 && <span className="text-3xs font-semibold text-wb-danger">热门反馈</span>}
                       {item.upvotes_count >= 5 && item.upvotes_count < 10 && (
                         <span className="text-3xs font-semibold text-wb-warn bg-wb-warn/10 border border-wb-warn/20 px-1.5 py-0.5 rounded-md">受关注</span>
                       )}
@@ -1255,8 +1428,9 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
                         if (box !== 'sent') ops.push(<button key="edit" type="button" onClick={() => handleEditDraft(item)} className="text-2xs px-2 py-1 rounded-capsule bg-wb-bg-subtle text-wb-text-secondary">编辑</button>);
                         return ops;
                       })()}
+                      {published && user?.id === item.author_id && <button type="button" onClick={() => handleEditDraft(item)} className="rounded-lg border border-wb-border-subtle px-2 py-1 text-xs">更新反馈</button>}
                       {/* 管理员状态变更按钮 */}
-                      {isAdmin && (
+                      {isAdmin && published && (
                         <button
                           type="button"
                           onClick={() => {
@@ -1285,6 +1459,11 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
                       )}
                     </div>
                   </div>
+                  {published && <FeedbackDiscussion id={item.id} loggedIn={Boolean(user)} onRequireAuth={onRequireAuth} />}
+                  {published && item.feedback_type === 'feature' && canManageColumn(column) &&
+                    <FeedbackDuplicate id={item.id} column={item.category || 'other'} duplicate={item.duplicate_of} onChange={duplicate_of => {
+                      setFeedbacks(previous => previous.map(entry => entry.id === item.id ? { ...entry, duplicate_of } : entry));
+                    }} />}
                 </div>
               </div>
             );
@@ -1292,37 +1471,23 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
         </div>
       )}
 
-      {/* 分页：加载更早的反馈（服务端 page/size） */}
-      {!loading && displayedList.length > 0 && hasMore && (
-        <div className="flex justify-center pt-1">
-          <button
-            type="button"
-            onClick={() => fetchFeedbacks(page + 1, true)}
-            disabled={loadingMore}
-            className="wb-pressable px-4 py-2 rounded-capsule bg-wb-bg-surface border border-wb-border-subtle text-xs font-semibold text-wb-text-secondary hover:text-wb-text-primary hover:border-wb-border-strong disabled:opacity-50"
-          >
-            {loadingMore ? '加载中...' : '加载更多历史反馈'}
-          </button>
-        </div>
-      )}
-      {!loading && displayedList.length > 0 && !hasMore && (
-        <p className="text-center text-2xs text-wb-text-muted font-mono pb-2">已展示全部反馈</p>
-      )}
+      {!loading && !focusId && <PageStepper name="反馈" page={page} more={hasMore} busy={loadingMore}
+        onPage={next => void fetchFeedbacks(next, true)} />}
 
       <ImageLightbox src={previewImage} onClose={() => setPreviewImage(null)} />
 
       {/* 管理员状态判定与附言弹窗 */}
-      {adminModalItem && (
+      {adminModalItem && createPortal(
         <div
           ref={adminDialogRef}
           role="dialog"
           aria-modal="true"
           aria-label="管理员处理反馈"
-          className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150"
+          className="wb-modal-mask fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
         >
           <form
             onSubmit={handleAdminUpdateStatus}
-            className="w-full max-w-lg p-6 rounded-3xl bg-wb-bg-surface border border-wb-border-strong shadow-2xl space-y-5"
+            className="wb-modal-panel w-[min(92vw,32rem)] max-h-[88vh] overflow-y-auto rounded-3xl border border-wb-border-strong bg-wb-bg-surface p-5 shadow-2xl space-y-5 sm:p-6"
           >
             <div className="flex items-center justify-between border-b border-wb-border-subtle pb-3">
               <div className="flex items-center gap-2">
@@ -1502,7 +1667,7 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
                     {adminReplyText.trim() ? (
                       <ReactMarkdown
                         remarkPlugins={[remarkGfm, remarkBreaks]}
-                        components={{
+                        components={{ img: MarkdownImage,
                           a: ({ node, ...props }) => (
                             <a {...props} target="_blank" rel="noopener noreferrer" className="text-wb-info hover:underline" />
                           ),
@@ -1555,7 +1720,8 @@ export const Feedback: React.FC<Props> = ({ user, onRequireAuth, onSelectUser })
               </button>
             </div>
           </form>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

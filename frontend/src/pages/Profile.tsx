@@ -1,4 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import { NotificationSettings } from '../components/NotificationSettings';
+import { useMotionProfile } from '../utils/motion';
+import { WornMedals } from '../components/MedalIcon';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { createPortal } from 'react-dom';
 import { AvatarPreview } from '../components/AvatarPreview';
@@ -33,7 +36,6 @@ import {
   Trash2,
   Archive,
   Edit3,
-  Sparkles,
   MapPin,
   Globe,
   Code2,
@@ -53,7 +55,7 @@ import { apiClient } from '../api/client';
 import type { UserProfile, PostSimple, BlockedUserItem } from '../types';
 import { MyReports } from '../components/MyReports';
 import { LevelBadge } from '../components/LevelBadge';
-import { DesktopPetBadge } from '../components/MedalIcon';
+import { MedalPicker } from '../components/MedalPicker';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { CustomDropdown } from '../components/CustomDropdown';
 import { UserAvatar } from '../components/UserAvatar';
@@ -86,7 +88,7 @@ interface Props {
   onStartChat?: (targetUserId: string, targetUsername: string) => void;
   onRequireAuth?: () => void;
   onSelectUser?: (username: string) => void;
-  desktopPetPreference?: { enabled: boolean; canEnable: boolean; onChange: (enabled: boolean) => void };
+  desktopPetPreference?: { open:()=>void; enabled: boolean; canEnable: boolean; onChange: (enabled: boolean) => void };
 }
 
 const PRESET_AVATARS = [
@@ -98,7 +100,7 @@ const PRESET_AVATARS = [
   { id: 'av-6', label: '微晶阵', bg: 'bg-zinc-100', text: 'text-zinc-800', symbol: '◈' },
 ];
 
-const PROFILE_PAGE = 'mx-auto w-full min-w-0 max-w-6xl space-y-4 px-3 py-4 sm:px-5 sm:py-5';
+const PROFILE_PAGE = 'wb-layout-page max-w-6xl space-y-4';
 const PROFILE_SURFACE = 'min-w-0 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface shadow-card';
 const PROFILE_INTRO = 'flex min-w-0 flex-wrap items-start justify-between gap-x-4 gap-y-3';
 const PROFILE_IDENTITY = 'flex min-w-0 flex-[1_1_20rem] items-start gap-3';
@@ -200,10 +202,9 @@ const ProfileIdentity = ({ profile, own = false, hideIpLocation = false, onPrevi
             </span>
           )}
           <LevelBadge level={profile.level} status={profile.status} role={profile.role} size="sm" />
-          <DesktopPetBadge level={profile.desktop_pet_badge} />
-          {profile.equipped_title && (
-            <span className="inline-flex min-w-0 items-center gap-1 rounded-capsule border border-wb-border-subtle bg-wb-bg-subtle px-2 py-0.5 text-xs font-semibold text-wb-text-primary">
-              <Sparkles className="h-3 w-3 shrink-0 text-wb-warn" aria-hidden="true" />
+          <WornMedals medals={profile.equipped_medals} showNames />
+          {profile.equipped_title && !profile.equipped_medals?.some((medal) => medal.name === profile.equipped_title) && (
+            <span className="inline-flex min-w-0 items-center rounded-capsule border border-wb-border-subtle bg-wb-bg-subtle px-2 py-0.5 text-xs font-semibold text-wb-text-primary">
               <span className="min-w-0 [overflow-wrap:anywhere]">{profile.equipped_title}</span>
             </span>
           )}
@@ -258,6 +259,7 @@ export const Profile: React.FC<Props> = ({
   onSelectUser,
   desktopPetPreference,
 }) => {
+  const motionProfile = useMotionProfile();
   const toast = useToast();
   const [portalMode, changePortalMode] = usePortalMode();
   const confirmModal = useConfirm();
@@ -343,7 +345,14 @@ export const Profile: React.FC<Props> = ({
     toast.info(msg);
   };
 
+  const [tabDirection, setTabDirection] = useState(1);
   const [activeSubTab, setActiveSubTab] = useState<'overview' | 'history' | 'edit_profile' | 'security' | 'my_posts' | 'my_favorites' | 'privacy' | 'my_reports'>('overview');
+  const changeProfileTab = (key: string) => {
+    const index = (value: string) => PROFILE_TABS.findIndex(item => item.key === value);
+    if (key === activeSubTab || index(key) < 0) return;
+    setTabDirection(index(key) > index(activeSubTab) ? 1 : -1);
+    setActiveSubTab(key as ProfileTab);
+  };
   const [historyList, setHistoryList] = useState<ReadingHistoryItem[]>([]);
   const [isFontModalOpen, setIsFontModalOpen] = useState(false);
   const [isPaletteModalOpen, setIsPaletteModalOpen] = useState(false);
@@ -470,19 +479,43 @@ export const Profile: React.FC<Props> = ({
   const [postsFilter, setPostsFilter] = useState<'published' | 'draft'>('published');
   const [myPosts, setMyPosts] = useState<PostSimple[]>([]);
   const [loadingPosts, setLoadingPosts] = useState(false);
+  const [myPostsPage, setMyPostsPage] = useState(1);
+  const [myPostsTotal, setMyPostsTotal] = useState(0);
+  const [failedPostsPage, setFailedPostsPage] = useState<number | null>(null);
+  const myPostsRequest = useRef<AbortController | null>(null);
+  const myPostsPageSize = 20;
+  const myPostsLastPage = Math.max(1, Math.ceil(myPostsTotal / myPostsPageSize));
+
+  useEffect(() => () => myPostsRequest.current?.abort(), []);
   const [myDrafts, setMyDrafts] = useState<any[]>([]);
   const [loadingDrafts, setLoadingDrafts] = useState(false);
 
-  const fetchMyPosts = async () => {
+  const fetchMyPosts = async (page = 1) => {
+    myPostsRequest.current?.abort();
+    const controller = new AbortController();
+    myPostsRequest.current = controller;
     setLoadingPosts(true);
+    setFailedPostsPage(null);
     try {
-      const res = await apiClient.get('/users/me/posts?status=published');
-      if (Array.isArray(res.data)) {
-        setMyPosts(res.data);
-      }
-    } catch {}
-    finally {
-      setLoadingPosts(false);
+      const res = await apiClient.get('/users/me/posts', {
+        params: { status: 'published', page, size: myPostsPageSize },
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      if (!Array.isArray(res.data)) throw new Error('Invalid post list');
+      const header = res.headers['x-total-count'];
+      const count = typeof header === 'string' && /^\d+$/.test(header) ? Number(header) : NaN;
+      const serverPaged = Number.isSafeInteger(count);
+      const total = serverPaged ? count : res.data.length;
+      const actualPage = Math.min(page, Math.max(1, Math.ceil(total / myPostsPageSize)));
+      if (serverPaged && actualPage < page) return await fetchMyPosts(actualPage);
+      setMyPosts(serverPaged ? res.data : res.data.slice((actualPage - 1) * myPostsPageSize, actualPage * myPostsPageSize));
+      setMyPostsPage(actualPage);
+      setMyPostsTotal(total);
+    } catch {
+      if (!controller.signal.aborted) setFailedPostsPage(page);
+    } finally {
+      if (!controller.signal.aborted) setLoadingPosts(false);
     }
   };
 
@@ -513,6 +546,8 @@ export const Profile: React.FC<Props> = ({
       removeReadingHistoryItem(postId);
       showToast('文章已成功下架并转存至草稿箱！');
       setMyPosts((prev) => prev.filter((p) => p.id !== postId));
+      setMyPostsTotal((total) => Math.max(0, total - 1));
+      void fetchMyPosts(myPostsPage);
       fetchMyDrafts();
     } catch (err: any) {
       showToast(err.response?.data?.detail || '下架失败');
@@ -533,11 +568,11 @@ export const Profile: React.FC<Props> = ({
       showToast('文章已成功重新上架发布！');
       setMyDrafts((prev) => prev.filter((d) => d.id !== draftId));
       try {
-        const raw = localStorage.getItem('geek_community_drafts_v1');
+        const raw = localStorage.getItem(`geek_community_drafts_v2:${user?.id || 'anon'}`);
         if (raw) {
           const list = JSON.parse(raw);
           if (Array.isArray(list)) {
-            localStorage.setItem('geek_community_drafts_v1', JSON.stringify(list.filter((item: any) => item.id !== draftId)));
+            localStorage.setItem(`geek_community_drafts_v2:${user?.id || 'anon'}`, JSON.stringify(list.filter((item: any) => item.id !== draftId)));
           }
         }
       } catch {}
@@ -563,11 +598,11 @@ export const Profile: React.FC<Props> = ({
       showToast('草稿已彻底删除');
       setMyDrafts((prev) => prev.filter((d) => d.id !== draftId));
       try {
-        const raw = localStorage.getItem('geek_community_drafts_v1');
+        const raw = localStorage.getItem(`geek_community_drafts_v2:${user?.id || 'anon'}`);
         if (raw) {
           const list = JSON.parse(raw);
           if (Array.isArray(list)) {
-            localStorage.setItem('geek_community_drafts_v1', JSON.stringify(list.filter((item: any) => item.id !== draftId)));
+            localStorage.setItem(`geek_community_drafts_v2:${user?.id || 'anon'}`, JSON.stringify(list.filter((item: any) => item.id !== draftId)));
           }
         }
       } catch {}
@@ -1198,7 +1233,6 @@ export const Profile: React.FC<Props> = ({
               {/* 极客荣誉成就勋章墙 */}
               <HonorWall userId={targetProfile.id} title={`荣誉墙 · @${targetProfile.username}`} />
               <TitleCard
-                userId={targetProfile.id}
                 currentTitle={targetProfile.equipped_title}
                 canEdit={false}
                 profile={targetProfile}
@@ -1342,7 +1376,7 @@ export const Profile: React.FC<Props> = ({
               </button>
             </div>
           </div>
-          <ProfileStats profile={user} posts={myPosts.length} onOpenFollows={handleOpenFollowModal} />
+          <ProfileStats profile={user} posts={myPostsTotal} onOpenFollows={handleOpenFollowModal} />
         </div>
 
         {checkinSuccess && (
@@ -1375,36 +1409,35 @@ export const Profile: React.FC<Props> = ({
 
       {/* 模块切换：窄屏下拉，宽屏分段 */}
       <nav aria-label="个人主页模块" className={`${PROFILE_SURFACE} px-3 py-2 sm:px-4`}>
-        <div className="sm:hidden">
+        <div className="md:hidden">
           <CustomDropdown
             ariaLabel="个人主页模块"
             value={activeSubTab}
-            onChange={(value: string) => setActiveSubTab(value as ProfileTab)}
+            onChange={changeProfileTab}
             placeholder="选择个人主页模块"
             options={PROFILE_TAB_OPTIONS}
             className="w-full"
           />
         </div>
-        <div className="hidden min-w-0 overflow-x-auto sm:flex" style={{ overflowY: 'hidden', scrollbarWidth: 'none' }}>
+        <div className="wb-scroll-table hidden min-w-0 md:flex">
           <SegmentedControl
             id="profile-tabs"
             items={PROFILE_TAB_ITEMS}
             activeKey={activeSubTab}
-            onChange={(key) => setActiveSubTab(key as ProfileTab)}
+            onChange={changeProfileTab}
           />
         </div>
       </nav>
 
       {/* 内容区域 */}
-      <AnimatePresence mode="wait">
+      <>
         {/* 1. 成长概览与等级特权表 */}
         {activeSubTab === 'overview' && (
           <motion.div
             key="overview"
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={{ duration: 0.18 }}
+            initial={{ opacity: 0, x: motionProfile.lively ? tabDirection * 16 : 0, y: 6 }}
+            animate={{ opacity: 1, x: 0, y: 0 }}
+            transition={motionProfile.switchTab}
             className="space-y-6"
           >
             {/* 经验等级推进 */}
@@ -1446,9 +1479,11 @@ export const Profile: React.FC<Props> = ({
             </div>
 
             {/* 极客荣誉与成就勋章墙 */}
-            <HonorWall userId={user.id} title="荣誉墙" />
+            <div className="space-y-2">
+              <div className="flex justify-end"><MedalPicker onSaved={(medals) => onUserUpdated?.({ ...user, equipped_medals: medals })} /></div>
+              <HonorWall userId={user.id} title="荣誉墙" />
+            </div>
             <TitleCard
-              userId={user.id}
               currentTitle={user.equipped_title}
               canEdit
               onUpdated={onUserUpdated}
@@ -1470,8 +1505,10 @@ export const Profile: React.FC<Props> = ({
               </div>
 
               <div
-                className="overflow-x-auto overflow-y-hidden no-scrollbar -mx-5 px-5 sm:mx-0 sm:px-0"
-                style={{ overflowY: 'hidden', scrollbarWidth: 'none' }}
+                className="wb-scroll-table"
+                tabIndex={0}
+                role="region"
+                aria-label="等级特权表"
               >
                 <table className="min-w-[540px] w-full text-left text-xs border-collapse font-sans">
                   <thead>
@@ -1590,10 +1627,9 @@ export const Profile: React.FC<Props> = ({
         {activeSubTab === 'history' && (
           <motion.div
             key="history"
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={{ duration: 0.18 }}
+            initial={{ opacity: 0, x: motionProfile.lively ? tabDirection * 16 : 0, y: 6 }}
+            animate={{ opacity: 1, x: 0, y: 0 }}
+            transition={motionProfile.switchTab}
             className="space-y-4"
           >
             <div className="flex items-center justify-between px-1">
@@ -1703,10 +1739,9 @@ export const Profile: React.FC<Props> = ({
         {activeSubTab === 'edit_profile' && (
           <motion.div
             key="edit_profile"
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={{ duration: 0.18 }}
+            initial={{ opacity: 0, x: motionProfile.lively ? tabDirection * 16 : 0, y: 6 }}
+            animate={{ opacity: 1, x: 0, y: 0 }}
+            transition={motionProfile.switchTab}
             className="p-5 md:p-7 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-card space-y-6"
           >
             <GiteeBindCard key={user?.id} bound={user?.gitee_bound} />
@@ -2112,10 +2147,9 @@ export const Profile: React.FC<Props> = ({
         {activeSubTab === 'security' && (
           <motion.div
             key="security"
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={{ duration: 0.18 }}
+            initial={{ opacity: 0, x: motionProfile.lively ? tabDirection * 16 : 0, y: 6 }}
+            animate={{ opacity: 1, x: 0, y: 0 }}
+            transition={motionProfile.switchTab}
             className="p-5 md:p-7 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-card space-y-6"
           >
             <div className="flex items-center gap-2">
@@ -2266,7 +2300,7 @@ export const Profile: React.FC<Props> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center justify-end gap-2.5 pt-1">
+                  <div className="wb-action-row wb-action-row--capsule justify-end pt-1">
                     <button
                       type="button"
                       onClick={() => setDeactivateModalOpen(false)}
@@ -2295,10 +2329,9 @@ export const Profile: React.FC<Props> = ({
         {activeSubTab === 'my_posts' && (
           <motion.div
             key="my_posts"
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={{ duration: 0.18 }}
+            initial={{ opacity: 0, x: motionProfile.lively ? tabDirection * 16 : 0, y: 6 }}
+            animate={{ opacity: 1, x: 0, y: 0 }}
+            transition={motionProfile.switchTab}
             className="space-y-3.5"
           >
             {/* 我的发布 / 草稿箱 二级分类切换 */}
@@ -2310,7 +2343,7 @@ export const Profile: React.FC<Props> = ({
                 items={[
                   {
                     key: 'published',
-                    label: `已发布 (${myPosts.length})`,
+                    label: `已发布 (${myPostsTotal})`,
                   },
                   {
                     key: 'draft',
@@ -2348,17 +2381,28 @@ export const Profile: React.FC<Props> = ({
                   initial={{ opacity: 0, y: 6 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: -6 }}
-                  transition={{ duration: 0.16 }}
-                  className="space-y-3.5"
+                  transition={motionProfile.menu}
+                  className="relative space-y-3.5"
                 >
                   {/* 已发布列表 */}
-                  {loadingPosts ? (
-                    <div className="p-8 text-center text-xs text-wb-text-muted">
+                  {failedPostsPage !== null && (
+                    <div role="alert" className="rounded-2xl bg-wb-bg-subtle p-3 text-sm text-wb-text-secondary">
+                      第 {failedPostsPage} 页加载失败。
+                      <button type="button" className="ml-2 text-wb-brand underline" onClick={() => void fetchMyPosts(failedPostsPage)}>重试</button>
+                    </div>
+                  )}
+                  {loadingPosts && myPosts.length === 0 ? (
+                    <div role="status" className="p-8 text-center text-xs text-wb-text-muted">
                       正在加载发表文章...
                     </div>
                   ) : myPosts.length > 0 ? (
-                    myPosts.map((p) => (
-                      <article
+                    <AnimatePresence initial={false} mode="popLayout">
+                      {myPosts.map((p) => (
+                      <motion.article
+                        layout={motionProfile.lively && myPosts.length <= 40 ? "position" : false}
+                        exit={motionProfile.lively ? { opacity: 0, x: -16, scale: 0.98 } : undefined}
+                        transition={{ ...motionProfile.dismiss, layout: motionProfile.layout }}
+                        data-post-id={p.id}
                         key={p.id}
                         onClick={() => onSelectPost && onSelectPost(p.id)}
                         className="wb-pressable cursor-pointer p-4 md:p-5 rounded-2xl bg-wb-bg-surface border border-wb-border-subtle shadow-card hover:border-wb-border-strong transition-all flex items-center justify-between gap-4 group"
@@ -2401,10 +2445,11 @@ export const Profile: React.FC<Props> = ({
                           </button>
                           <ChevronRight className="w-4 h-4 text-wb-text-muted group-hover:translate-x-0.5 transition-transform" />
                         </div>
-                      </article>
-                    ))
-                  ) : (
-                    <div className="p-10 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle text-center space-y-3">
+                      </motion.article>
+                      ))}
+                    </AnimatePresence>
+                  ) : failedPostsPage !== null ? null : (
+                    <div className="wb-empty p-10 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle text-center space-y-3">
                       <FileText className="w-8 h-8 text-wb-text-muted mx-auto stroke-1" />
                       <p className="text-xs text-wb-text-secondary">你尚未在社区发布过任何讨论或文章</p>
                       {onGoWrite && (
@@ -2419,6 +2464,13 @@ export const Profile: React.FC<Props> = ({
                       )}
                     </div>
                   )}
+                  {myPostsLastPage > 1 && (
+                    <nav aria-label="已发布文章分页" className="wb-action-row wb-action-row--compact wb-action-row--capsule justify-center rounded-2xl bg-wb-bg-subtle py-2 text-xs text-wb-text-secondary">
+                      <button type="button" className="wb-pressable rounded-full px-3 py-2 disabled:opacity-40" disabled={loadingPosts || myPostsPage <= 1} onClick={() => void fetchMyPosts(myPostsPage - 1)}>上一页</button>
+                      <span aria-live="polite">{loadingPosts ? '正在加载…' : `第 ${myPostsPage} / ${myPostsLastPage} 页`}</span>
+                      <button type="button" className="wb-pressable rounded-full px-3 py-2 disabled:opacity-40" disabled={loadingPosts || myPostsPage >= myPostsLastPage} onClick={() => void fetchMyPosts(myPostsPage + 1)}>下一页</button>
+                    </nav>
+                  )}
                 </motion.div>
               ) : (
                 <motion.div
@@ -2426,8 +2478,8 @@ export const Profile: React.FC<Props> = ({
                   initial={{ opacity: 0, y: 6 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: -6 }}
-                  transition={{ duration: 0.16 }}
-                  className="space-y-3.5"
+                  transition={motionProfile.menu}
+                  className="relative space-y-3.5"
                 >
                   {/* 草稿箱列表 */}
                   {loadingDrafts ? (
@@ -2435,8 +2487,12 @@ export const Profile: React.FC<Props> = ({
                       正在加载草稿箱...
                     </div>
                   ) : myDrafts.length > 0 ? (
-                    myDrafts.map((d) => (
-                      <div
+                    <AnimatePresence initial={false} mode="popLayout">
+                      {myDrafts.map((d) => (
+                      <motion.div
+                        layout={motionProfile.lively && myDrafts.length <= 40 ? "position" : false}
+                        exit={motionProfile.lively ? { opacity: 0, x: -16, scale: 0.98 } : undefined}
+                        transition={{ ...motionProfile.dismiss, layout: motionProfile.layout }}
                         key={d.id}
                         className="p-4 md:p-5 rounded-2xl bg-wb-bg-surface border border-wb-border-subtle shadow-card hover:border-wb-border-strong transition-all space-y-3"
                       >
@@ -2467,11 +2523,11 @@ export const Profile: React.FC<Props> = ({
                           )}
                         </div>
 
-                        <div className="flex items-center justify-end gap-2 pt-2 border-t border-wb-border-subtle flex-wrap">
+                        <div className="wb-action-row wb-action-row--capsule justify-end pt-2 border-t border-wb-border-subtle">
                           <button
                             type="button"
                             onClick={() => onEditDraft ? onEditDraft(d.id) : onGoWrite?.()}
-                            className="wb-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-capsule bg-wb-bg-subtle text-xs text-wb-text-primary hover:bg-wb-accent-subtle hover:text-wb-accent border border-wb-border-subtle transition-colors"
+                            className="wb-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-capsule bg-wb-bg-subtle text-xs text-wb-text-primary hover:bg-wb-brand/10 hover:text-wb-brand border border-wb-border-subtle transition-colors"
                           >
                             <Edit3 className="w-3.5 h-3.5" />
                             <span>编辑修改</span>
@@ -2496,10 +2552,11 @@ export const Profile: React.FC<Props> = ({
                             <span>彻底删除</span>
                           </button>
                         </div>
-                      </div>
-                    ))
+                      </motion.div>
+                      ))}
+                    </AnimatePresence>
                   ) : (
-                    <div className="p-10 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle text-center space-y-3">
+                    <div className="wb-empty p-10 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle text-center space-y-3">
                       <Archive className="w-8 h-8 text-wb-text-muted mx-auto stroke-1" />
                       <p className="text-xs text-wb-text-secondary">草稿箱空空如也</p>
                       <p className="text-2xs text-wb-text-muted max-w-sm mx-auto">
@@ -2529,10 +2586,9 @@ export const Profile: React.FC<Props> = ({
         {activeSubTab === 'my_favorites' && (
           <motion.div
             key="my_favorites"
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={{ duration: 0.18 }}
+            initial={{ opacity: 0, x: motionProfile.lively ? tabDirection * 16 : 0, y: 6 }}
+            animate={{ opacity: 1, x: 0, y: 0 }}
+            transition={motionProfile.switchTab}
             className="space-y-3.5"
           >
             {myFavorites.length > 0 && (
@@ -2571,13 +2627,16 @@ export const Profile: React.FC<Props> = ({
               </div>
             ) : shownFavorites.length > 0 ? (
               shownFavorites.map((p) => (
-                <article
+                <motion.article
+                  layout={motionProfile.lively && shownFavorites.length <= 40 ? 'position' : false}
+                  transition={{ layout: motionProfile.layout }}
+                  data-post-id={p.id}
                   key={p.id}
                   onClick={() => onSelectPost && onSelectPost(p.id)}
                   className="wb-pressable cursor-pointer p-4 md:p-5 rounded-2xl bg-wb-bg-surface border border-wb-border-subtle shadow-card hover:border-wb-border-strong transition-all flex items-center justify-between gap-4 group"
                 >
-                  <div className="space-y-1.5 flex-1">
-                    <div className="flex items-center gap-2 text-2xs text-wb-text-muted">
+                  <div className="min-w-0 space-y-1.5 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 text-2xs text-wb-text-muted">
                       <span className="font-semibold text-wb-text-primary">
                         {p.author_username}
                       </span>
@@ -2626,10 +2685,10 @@ export const Profile: React.FC<Props> = ({
                     </div>
                   </div>
                   <ChevronRight className="w-4 h-4 text-wb-text-muted transition-transform group-hover:translate-x-0.5" />
-                </article>
+                </motion.article>
               ))
             ) : (
-              <div className="p-10 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle text-center space-y-3">
+              <div className="wb-empty p-10 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle text-center space-y-3">
                 <Bookmark className="w-8 h-8 text-wb-text-muted mx-auto stroke-1" />
                 <p className="text-xs text-wb-text-secondary">你尚未收藏任何讨论或文章</p>
                 <p className="text-2xs text-wb-text-muted">
@@ -2644,10 +2703,9 @@ export const Profile: React.FC<Props> = ({
         {activeSubTab === 'my_reports' && (
           <motion.div
             key="my_reports"
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={{ duration: 0.18 }}
+            initial={{ opacity: 0, x: motionProfile.lively ? tabDirection * 16 : 0, y: 6 }}
+            animate={{ opacity: 1, x: 0, y: 0 }}
+            transition={motionProfile.switchTab}
           >
             <MyReports />
           </motion.div>
@@ -2656,12 +2714,12 @@ export const Profile: React.FC<Props> = ({
         {activeSubTab === 'privacy' && (
           <motion.div
             key="privacy"
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={{ duration: 0.18 }}
+            initial={{ opacity: 0, x: motionProfile.lively ? tabDirection * 16 : 0, y: 6 }}
+            animate={{ opacity: 1, x: 0, y: 0 }}
+            transition={motionProfile.switchTab}
             className="space-y-6"
           >
+            {!isOtherUser && user && onUserUpdated && <NotificationSettings key={user.id} user={user} onSaved={onUserUpdated} />}
             {/* 社区浏览偏好卡片 (仿照 linux.sb/profile) */}
             <div className="p-5 md:p-6 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-card space-y-4">
               <div className="flex items-center gap-2 pb-2 border-b border-wb-border-subtle">
@@ -2675,9 +2733,10 @@ export const Profile: React.FC<Props> = ({
                 <>
                   <div className="py-2 flex items-center justify-between gap-4">
                     <div className="min-w-0 space-y-0.5">
+                      <button type="button" className="mr-3 text-xs font-bold text-wb-brand" onClick={desktopPetPreference.open}>我的宠物 ↗</button>
                       <span id="profile-desktop-pet-label" className="block text-xs font-semibold text-wb-text-primary">桌面宠物</span>
                       <p id="profile-desktop-pet-description" className="text-2xs text-wb-text-muted leading-relaxed">
-                        {!desktopPetPreference.canEnable ? '桌宠仅在支持鼠标悬停和精确指针的桌面窗口中显示。' : '默认关闭。桌宠会使用本站已有的状态、动作与动画；普通账号通过活动赚取 DC 和购买食物，超级管理员保留测试特权。此偏好仅保存在当前浏览器。'}
+                        {!desktopPetPreference.canEnable ? '手机可打开「我的宠物」独立页面，悬浮显示仅适用于电脑。' : '默认关闭。桌宠会使用本站已有的状态、动作与动画；普通账号通过活动赚取 DC 和购买食物，超级管理员保留测试特权。此偏好仅保存在当前浏览器。'}
                       </p>
                     </div>
                     <button
@@ -3064,7 +3123,7 @@ export const Profile: React.FC<Props> = ({
             </div>
           </motion.div>
         )}
-      </AnimatePresence>
+      </>
 
       {/* 关注与粉丝名单弹窗 (本人与查看他人公用) */}
       <FollowListModal

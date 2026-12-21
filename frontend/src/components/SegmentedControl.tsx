@@ -1,3 +1,4 @@
+import { useMotionProfile } from '../utils/motion';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { UI_PREFS_CHANGE_EVENT } from '../utils/appearance';
@@ -38,12 +39,13 @@ export const SegmentedControl: React.FC<Props> = ({
   emphasizeActive = true,
   size = 'md',
 }) => {
+  const motionProfile = useMotionProfile();
   const sizeCls =
     size === 'xs'
-      ? { track: 'h-5 p-0', btn: 'h-5 px-1.5 text-3xs', thumb: 'top-0 bottom-0' }
+      ? { track: '', btn: 'px-1.5 text-3xs', thumb: '' }
       : size === 'sm'
-        ? { track: 'h-6 p-0.5', btn: 'h-5 px-2 text-2xs', thumb: 'top-0.5 bottom-0.5' }
-        : { track: 'h-9 p-1', btn: 'h-7 px-3.5 text-xs', thumb: 'top-1 bottom-1' };
+        ? { track: '', btn: 'px-2 text-2xs', thumb: '' }
+        : { track: '', btn: 'px-3.5 text-xs', thumb: '' };
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -77,6 +79,7 @@ export const SegmentedControl: React.FC<Props> = ({
     }
     const observer = new ResizeObserver(handle);
     if (containerRef.current) observer.observe(containerRef.current);
+    Object.values(itemRefs.current).forEach(el => { if (el) observer.observe(el); });
     return () => {
       window.removeEventListener('resize', handle);
       window.removeEventListener(UI_PREFS_CHANGE_EVENT, handle);
@@ -88,18 +91,21 @@ export const SegmentedControl: React.FC<Props> = ({
     <div
       ref={containerRef}
       data-segment-id={id}
+      data-control-size={size}
       onMouseLeave={() => onHoverItem?.(null)}
-      className={`relative inline-flex items-center bg-wb-capsule-track border border-wb-border-subtle rounded-capsule select-none flex-shrink-0 max-w-full overflow-y-hidden overflow-x-auto no-scrollbar ${sizeCls.track} ${className}`}
+      className={`wb-segment-control relative inline-flex items-center bg-wb-capsule-track border border-wb-border-subtle rounded-capsule select-none flex-shrink-0 max-w-full overflow-y-hidden overflow-x-auto no-scrollbar ${sizeCls.track} ${className}`}
       style={{ overflowY: 'hidden', scrollbarWidth: 'none' }}
     >
       {thumb && (
         <motion.div
           aria-hidden="true"
-          className={`absolute left-0 rounded-capsule bg-wb-capsule-thumb shadow-capsule pointer-events-none ${sizeCls.thumb}`}
+          className={`wb-segment-thumb wb-lens absolute left-0 rounded-capsule bg-wb-capsule-thumb shadow-capsule pointer-events-none ${sizeCls.thumb}`}
           initial={false}
           animate={{ x: thumb.x, width: thumb.width }}
-          transition={{ type: 'spring', stiffness: 480, damping: 38, mass: 0.9 }}
-        />
+          transition={motionProfile.spring({ type: 'spring', stiffness: 480, damping: 42, mass: 0.9, restDelta: 0.5 })}
+        >
+          {motionProfile.lively && <span key={activeKey} className="wb-glint" />}
+        </motion.div>
       )}
 
       {items.map((item) => {
@@ -116,9 +122,9 @@ export const SegmentedControl: React.FC<Props> = ({
             onMouseEnter={() => onHoverItem?.(item.key)}
             onFocus={() => onHoverItem?.(item.key)}
             onClick={() => onChange(item.key)}
-            className={`relative z-10 font-medium rounded-capsule transition-colors duration-180 flex items-center justify-center select-none whitespace-nowrap flex-shrink-0 ${sizeCls.btn} ${
+            className={`relative z-10 font-semibold rounded-capsule transition-colors duration-180 flex items-center justify-center select-none whitespace-nowrap flex-shrink-0 ${sizeCls.btn} ${
               isActive && emphasizeActive
-                ? 'text-wb-text-primary font-semibold'
+                ? 'text-wb-text-primary'
                 : 'text-wb-text-secondary hover:text-wb-text-primary'
             }`}
           >

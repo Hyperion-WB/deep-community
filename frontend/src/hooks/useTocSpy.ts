@@ -1,3 +1,4 @@
+import { motionScroll } from '../utils/motion';
 import { useCallback, useEffect, useState } from 'react';
 import { normalizeHeadingText, slugifyHeading, type TocHeading } from '../utils/heading';
 
@@ -85,10 +86,10 @@ export const useTocSpy = (items: TocHeading[], enabled = true) => {
     const OFFSET = 72;
     if (scroller && scroller !== document.body) {
       const top = target.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - OFFSET;
-      scroller.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+      scroller.scrollTo({ top: Math.max(0, top), behavior: motionScroll() });
     } else {
       const top = target.getBoundingClientRect().top + window.scrollY - OFFSET;
-      window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+      window.scrollTo({ top: Math.max(0, top), behavior: motionScroll() });
     }
     setActiveId(target.id || id);
   }, [resolveTarget]);

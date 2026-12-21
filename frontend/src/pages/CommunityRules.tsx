@@ -1,3 +1,4 @@
+import { motionScroll } from '../utils/motion';
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -9,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import { MarkdownImage } from '../components/MarkdownImage';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
 import { apiClient } from '../api/client';
@@ -104,7 +106,7 @@ export const CommunityRules: React.FC<Props> = ({
 
   useEffect(() => {
     fetchRules();
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: motionScroll() });
   }, []);
 
   // 保存公约 (管理员)
@@ -181,7 +183,7 @@ export const CommunityRules: React.FC<Props> = ({
   }
 
   return (
-    <div className="max-w-4xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-6">
+    <div className="wb-layout-page max-w-4xl space-y-5 sm:space-y-6">
       {/* 顶部导航与元信息条 */}
       <div className="flex items-center justify-between gap-3 pb-3 border-b border-wb-border-subtle">
         <div className="flex items-center gap-2.5">
@@ -473,9 +475,10 @@ export const CommunityRules: React.FC<Props> = ({
                   </h3>
                 </div>
                 <button
+                  aria-label="关闭承诺书"
                   type="button"
                   onClick={() => setShowPledgeModal(false)}
-                  className="p-1 rounded-capsule text-wb-text-muted hover:text-wb-text-primary transition-colors cursor-pointer"
+                  className="wb-icon-action p-1 rounded-capsule text-wb-text-muted hover:text-wb-text-primary transition-colors cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -558,6 +561,7 @@ export const CommunityRules: React.FC<Props> = ({
 
 // 严谨高质感纯黑白 Markdown 渲染组件映射 (零 Emoji，高工业质感)
 const markdownComponents = {
+  img: MarkdownImage,
   h1: ({ children }: any) => (
     <h1 className="text-xl sm:text-2xl font-bold text-wb-text-primary mt-6 mb-3 tracking-tight font-mono border-b border-wb-border-subtle pb-2">
       {children}
@@ -605,7 +609,7 @@ const markdownComponents = {
     </blockquote>
   ),
   table: ({ children }: any) => (
-    <div className="overflow-x-auto my-4 border border-wb-border-subtle rounded-2xl shadow-sm">
+    <div className="wb-scroll-table my-4 rounded-2xl border border-wb-border-subtle shadow-sm" tabIndex={0} role="region" aria-label="规则表格">
       <table className="min-w-full divide-y divide-wb-border-subtle text-xs text-left">
         {children}
       </table>

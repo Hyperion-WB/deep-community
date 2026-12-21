@@ -10,7 +10,10 @@ let fadeTimer: number | undefined;
 export const crossFadePageGradient = (apply: () => void): void => {
   const root = document.documentElement;
   try {
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    if (root.dataset.motion === 'off' || root.dataset.motion === 'soft' || root.dataset.lowEnd === 'true' || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      window.clearTimeout(fadeTimer);
+      root.classList.remove('page-gradient-fade');
+      root.style.removeProperty('--wb-page-gradient-old');
       apply();
       return;
     }

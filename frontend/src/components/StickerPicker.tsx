@@ -106,9 +106,10 @@ export const StickerPicker: React.FC<Props> = ({ isOpen, onClose, onSelect }) =>
             {used}/{limit}
           </span>
           <button
+            aria-label="关闭表情选择"
             type="button"
             onClick={onClose}
-            className="p-1 rounded-full text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
+            className="wb-icon-action p-1 rounded-full text-wb-text-muted hover:text-wb-text-primary hover:bg-wb-bg-subtle"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -127,7 +128,7 @@ export const StickerPicker: React.FC<Props> = ({ isOpen, onClose, onSelect }) =>
         </p>
       ) : (
         <div className="grid grid-cols-5 gap-2 max-h-56 overflow-y-auto pr-1">
-          {items.map((item) => (
+          {items.map((item, index) => (
             <div
               key={item.id}
               className="group/sticker relative"
@@ -135,6 +136,7 @@ export const StickerPicker: React.FC<Props> = ({ isOpen, onClose, onSelect }) =>
               onMouseLeave={() => setHovered(null)}
             >
               <button
+                aria-label={'选择表情 ' + (index + 1)}
                 type="button"
                 onClick={() => {
                   onSelect(item.url);

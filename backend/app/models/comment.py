@@ -30,6 +30,7 @@ class Comment(Base):
     like_count = Column(Integer, nullable=False, default=0)
     # visible / deleted / blocked
     status = Column(String(16), nullable=False, default="visible", index=True)
+    hidden_by_deletion = Column(Boolean, nullable=False, default=False, server_default="false")
 
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
 

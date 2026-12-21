@@ -1,0 +1,39 @@
+.lot-slip[data-tier=great] { --sky:#e24e21; --base:#841a2b; --gold:#ffdd8e; --art:url('../assets/chat/great.svg'); }
+.lot-slip[data-tier=good] { --sky:#0b887e; --base:#0e4146; --gold:#ffe0a3; --art:url('../assets/chat/good.svg'); }
+.lot-slip[data-tier=mild] { --sky:#be607a; --base:#602947; --gold:#ffd1c1; --art:url('../assets/chat/mild.svg'); }
+.lot-slip[data-tier=steady] { --sky:#7da79b; --base:#294949; --gold:#d9eaca; --art:url('../assets/chat/steady.svg'); }
+.lot-slip[data-tier=rest] { --sky:#6655ad; --base:#242349; --gold:#ffe2bf; --art:url('../assets/chat/rest.svg'); }
+.lot-slip {
+  width:20rem; max-width:100%; display:block; overflow:hidden;
+  border-radius:15px; background:var(--base); color:#fff9e9; text-align:left;
+  border:1px solid color-mix(in srgb,var(--base) 50%,var(--gold)); box-shadow:0 4px 10px #10183418;
+  font-size:.84rem; line-height:1.55; overflow-wrap:anywhere;
+}
+button.lot-slip:hover { border-color:var(--gold); }
+button.lot-slip:focus-visible { outline:3px solid var(--wb-brand); outline-offset:2px; }
+.lot-scene {
+  display:flex; flex-direction:column; align-items:flex-start; justify-content:center; position:relative;
+  background:linear-gradient(90deg,var(--base) 4%,transparent 28%),var(--art) right center / 96% 100% no-repeat,linear-gradient(115deg,var(--base) 17%,var(--sky));
+  width:100%; min-width:0; min-height:clamp(5.5rem,22vw,6.7rem); padding:.64rem 1rem; border-bottom:1px solid #ffebbf4a;
+}
+.lot-scene strong { font:700 1.65rem/1.38 "Songti SC","STSong","SimSun",serif; letter-spacing:.12em; }
+.lot-name,.lot-grade { font-size:.69rem; color:var(--gold); letter-spacing:.12em; }
+.lot-name { display:flex; align-items:center; gap:.44rem; }
+.lot-name:after { content:""; width:2rem; height:1px; background:currentColor; opacity:.6; }
+.lot-grade { display:flex; align-items:center; gap:.42rem; }
+.lot-grade > span { font-size:.62rem; }
+.lot-quote,.lot-wish { display:block; margin:0; padding:.72rem 1rem; }
+.lot-wish { font-weight:600; padding-bottom:0; }
+.lot-bottom { display:flex; align-items:center; justify-content:space-between; border-top:1px solid #fff2; gap:.45rem; font-size:.75rem; color:var(--gold); padding:.6rem 1rem; }
+.lot-bottom b { display:inline-flex; align-items:center; flex:none; }
+.lot-reading { width:100%; font-size:.92rem; }
+.lot-reading .lot-scene strong { font-size:1.85rem; }
+@media(max-width:480px) {
+  .lot-scene { padding:.45rem .75rem; min-height:5rem; text-shadow:0 1px 3px var(--base); }
+  .lot-scene strong { font-size:1.35rem; }
+  .lot-quote,.lot-bottom,.lot-wish { padding-inline:.75rem; }
+  .lot-bottom { font-size:.69rem; }
+}
+.lot-slip[data-tier=steady] .lot-scene {
+  background:linear-gradient(90deg,var(--base) 12%,transparent 61%),var(--art) right center / 90% 100% no-repeat,linear-gradient(115deg,var(--base) 17%,var(--sky));
+}

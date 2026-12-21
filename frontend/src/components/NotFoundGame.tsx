@@ -1,6 +1,7 @@
+import { useTrafficView } from '../hooks/useTrafficView';
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Home, Medal, Trophy, Clock, Gamepad2, Spade } from 'lucide-react';
-import { apiClient } from '../api/client';
+import { apiClient, formatApiErrorDetail } from '../api/client';
 import { CustomDropdown } from './CustomDropdown';
 
 const FleaGameFrame = lazy(() =>
@@ -94,6 +95,138 @@ const RankCard: React.FC<{ title: string; url: string; season: string; reload: n
     );
   };
 
+type ChessKind = 'xiangqi' | 'gomoku';
+type ChessHolder = { user_id: string; nickname: string; equipped: boolean; expires_at: string };
+type ChessRow = { rank: number; user_id: string; nickname: string; score: number; wins: number; best_streak: number };
+type ChessBoard = { key: ChessKind | 'overall'; label: string; title: string; holder: ChessHolder | null; my_rank: number | null; items: ChessRow[] };
+type ChessBoardsData = { is_current: boolean; streak_weight: number; series: ChessSeries[]; boards: ChessBoard[] };
+type ChessSeries = { id: string; game_code: ChessKind; title: string; challenger_id: string; holder_id: string; best_of: 3 | 5; challenger_wins: number; holder_wins: number; status: string; winner_id: string | null; current_match_id: string | null; expires_at?: string };
+
+const ChessBoards: React.FC<{ season: string; reload: number; myId: string; onInvite: () => void }> =
+  ({ season, reload, myId, onInvite }) => {
+    const [data, setData] = useState<ChessBoardsData>();
+    const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+    const [attempt, setAttempt] = useState(0);
+    const [working, setWorking] = useState(false);
+    const [notice, setNotice] = useState('');
+    const [seriesBestOf, setSeriesBestOf] = useState<3 | 5>(3);
+    const myPendingSeries = data?.series.find((item) => item.status === 'pending' && item.holder_id === myId) || null;
+    useEffect(() => {
+      const request = new AbortController();
+      setStatus('loading');
+      apiClient.get<ChessBoardsData>('/minigames/chess/boards', { params: { season }, signal: request.signal })
+        .then(({ data }) => { if (!request.signal.aborted) { setData(data); setStatus('ready'); } })
+        .catch(() => { if (!request.signal.aborted) setStatus('error'); });
+      return () => request.abort();
+    }, [season, reload, attempt, myId]);
+
+    const createSeries = async (board: ChessBoard, bestOf: 3 | 5) => {
+      const holder = board.holder;
+      if (!holder || !myId) return;
+      setWorking(true);
+      setNotice('');
+      try {
+        await apiClient.post('/battles/series', {
+          game_code: board.key, title: board.title, best_of: bestOf, holder_id: holder.user_id,
+        });
+        setNotice('系列赛邀请已发送，等待头衔持有人接受');
+      } catch (error: unknown) {
+        const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+        setNotice(formatApiErrorDetail(detail));
+      } finally { setWorking(false); }
+    };
+
+    const acceptSeries = async (seriesId: string) => {
+      await act(async () => {
+        await apiClient.post(`/battles/series/${seriesId}/accept`);
+        onInvite();
+      }, '已接受系列赛，第一局已创建', () => undefined);
+    };
+
+    const act = async (action: () => Promise<unknown>, success: string, done: () => void) => {
+      setWorking(true);
+      setNotice('');
+      try { await action(); setNotice(success); done(); }
+      catch (error: unknown) {
+        const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+        setNotice(formatApiErrorDetail(detail));
+      } finally { setWorking(false); }
+    };
+
+    return (
+      <section className="space-y-3" aria-label="棋类赛季榜">
+        <h2 className="flex items-center gap-2 text-xs font-bold"><Trophy className="h-4 w-4 text-wb-brand" /> {season} 棋类赛季榜</h2>
+        <p className="text-xs text-wb-text-muted">
+          专项按胜场排序。综合分 = 两种棋的总胜场 + {data?.streak_weight ?? 2} × 较高的单项最高连胜。和棋、负局中断该棋种连胜；认输计负。至少一胜才上榜。
+          同分依次比较胜场、最高连胜和较少负场，仍相同按账号 ID 排序。每榜第一名在下月获得限时头衔。
+        </p>
+        {notice && <p role="status" className="text-xs text-wb-text-secondary">{notice}</p>}
+        {status === 'loading' && <p role="status" className="text-xs text-wb-text-muted">正在加载棋榜…</p>}
+        {status === 'error' && <p role="status" className="text-xs text-wb-text-muted">棋榜加载失败 · <button type="button" className="text-wb-brand" onClick={() => setAttempt((n) => n + 1)}>重试</button></p>}
+        {status === 'ready' && data && <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {data.boards.map((board) => {
+            const holder = board.holder;
+            const leader = board.items[0];
+            const kind = board.key;
+            return <article key={kind} className="space-y-2 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-4 text-xs">
+              <h3 className="font-bold">{board.label}</h3>
+              <div className="rounded-xl bg-wb-bg-subtle p-2.5 text-wb-text-secondary">
+                <p className="font-semibold text-wb-brand">{board.title}</p>
+                <p className="break-words">当前持有人：{holder?.nickname || '暂无'}</p>
+                {holder && <p className="text-2xs text-wb-text-muted">有效至 {new Date(holder.expires_at).toLocaleString()}</p>}
+                {myId && holder?.user_id === myId && (
+                  <button type="button" disabled={working || holder.equipped} className="mt-1.5 rounded-lg border border-wb-border-subtle px-2 py-1 text-wb-brand disabled:opacity-50"
+                    onClick={() => void act(() => apiClient.put('/users/me', { equipped_title: board.title }), '已佩戴棋类头衔', () => setAttempt((n) => n + 1))}>
+                    {holder.equipped ? '已佩戴' : '佩戴头衔'}
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-wb-text-secondary">
+                <span className="min-w-0 flex-1 break-words">{data.is_current ? '当前榜首' : '当月榜首'}：{leader?.nickname || '暂无'}</span>
+                {data.is_current && kind !== 'overall' && leader && myId && leader.user_id !== myId && (
+                  <label className="flex items-center gap-1.5">
+                    <span className="sr-only">选择系列赛局数</span>
+                    <CustomDropdown
+                      ariaLabel={`${board.label}挑战局数`}
+                      size="xs"
+                      value={seriesBestOf}
+                      disabled={working}
+                      options={[{ value: 3, label: 'BO3' }, { value: 5, label: 'BO5' }]}
+                      onChange={(value) => setSeriesBestOf(Number(value) as 3 | 5)}
+                    />
+                    <button type="button" disabled={working || !holder || holder.user_id !== leader.user_id} className="rounded-lg border border-wb-border-subtle px-2 py-1 text-wb-brand disabled:opacity-50"
+                      title={!holder ? '头衔尚未发放给当前榜首' : holder.user_id !== leader.user_id ? '现持有人与当前榜首不同，本赛季不接受夺衔挑战' : undefined}
+                      onClick={() => void createSeries(board, seriesBestOf)}>
+                      挑战头衔
+                    </button>
+                  </label>
+                )}
+                {myId && holder?.user_id === myId && myPendingSeries?.status === 'pending' && myPendingSeries.holder_id === myId && myPendingSeries.game_code === kind && (
+                  <button type="button" disabled={working} className="rounded-lg border border-wb-border-subtle px-2 py-1 text-wb-brand disabled:opacity-50" onClick={() => void acceptSeries(myPendingSeries.id)}>
+                    接受 BO{myPendingSeries.best_of} 头衔挑战
+                  </button>
+                )}
+                {myPendingSeries?.game_code === kind && <p className="w-full text-2xs text-wb-text-muted">
+                  BO{myPendingSeries.best_of} 系列赛比分：挑战者 {myPendingSeries.challenger_wins} - {myPendingSeries.holder_wins} 持有人
+                  {myPendingSeries.status === 'finished' ? ` · ${myPendingSeries.winner_id === myPendingSeries.challenger_id ? '挑战者夺衔成功' : '持有人守擂成功'}` : myPendingSeries.status === 'playing' ? ' · 对局进行中' : ' · 等待持有人接受'}
+                  {myPendingSeries.expires_at && ` · 截止 ${new Date(myPendingSeries.expires_at).toLocaleString()}`}
+                </p>}
+              </div>
+              {board.items.length > 0 && <ol className="space-y-1 text-2xs">
+                {board.items.map((row) => <li key={row.user_id} className="flex items-center gap-2">
+                  <span className="w-4 shrink-0 font-mono text-wb-text-muted">{row.rank}</span>
+                  <span className="min-w-0 flex-1 truncate" title={row.nickname}>{row.nickname}</span>
+                  <span className="shrink-0 text-wb-text-secondary">{row.wins} 胜 · {row.best_streak} 连胜{kind === 'overall' ? ` · ${row.score} 分` : ''}</span>
+                </li>)}
+              </ol>}
+              {board.my_rank !== null && <p className="text-2xs text-wb-text-muted">我的排名 · 第 {board.my_rank} 名</p>}
+            </article>;
+          })}
+        </div>}
+      </section>
+    );
+  };
+
 /** 贪吃蛇保留自研，但接入同一套 run_id 反作弊凭证 */
 const SnakeScored: React.FC<{ loggedIn: boolean; onDone?: () => void }> = ({ loggedIn, onDone }) => {
   type Round = { id?: string; result?: { score: number; durationMs: number; won: boolean }; sending: boolean };
@@ -159,7 +292,7 @@ const SnakeScored: React.FC<{ loggedIn: boolean; onDone?: () => void }> = ({ log
 };
 
 /** 404 页：注册中心驱动的游戏大厅 + 赛季榜单 + 棋类对战。 */
-export const NotFoundGame: React.FC = () => {
+function GameLobby() {
   const [games, setGames] = useState<GameDef[]>([]);
   const [zones, setZones] = useState<Record<string, string>>({ solo: '单人摸鱼池', versus: '双人互坑局' });
   const [zone, setZone] = useState<'solo' | 'versus'>('solo');
@@ -177,11 +310,29 @@ export const NotFoundGame: React.FC = () => {
   const [myId, setMyId] = useState('');
   const [identityReady, setIdentityReady] = useState(false);
   const [battles, setBattles] = useState<{ items: Match[]; active?: Match | null }>({ items: [] });
+  const [liveMatches, setLiveMatches] = useState<Match[]>([]);
+  const [spectatingMatchId, setSpectatingMatchId] = useState<string | null>(null);
   const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
+  const activeMatchRef = useRef<string | null>(null);
+  activeMatchRef.current = activeMatchId;
   const [battleRefresh, setBattleRefresh] = useState(0);
+  const [battleSocketOnline, setBattleSocketOnline] = useState(false);
   const finishedBattlesRef = useRef<Set<string> | null>(null);
   const pendingInvites = battles.items.filter((m) => m.status === "pending" && m.invitee_id === myId);
   const refreshBattles = useCallback(() => setBattleRefresh((n) => n + 1), []);
+  const refreshLiveMatches = useCallback(async () => {
+    if (!localStorage.getItem('access_token')) return;
+    try {
+      const response = await apiClient.get('/battles/live');
+      setLiveMatches(response.data?.items || []);
+    } catch { /* 棋局列表短暂不可用时保留上一份数据 */ }
+  }, []);
+  const clearSpectator = useCallback(() => {
+    setSpectatingMatchId(null);
+    setEntryMatch(undefined);
+    setActiveMatchId(null);
+    void refreshLiveMatches();
+  }, [refreshLiveMatches]);
   const reportBattleResult = useCallback((id: string) => {
     const finished = finishedBattlesRef.current ??= new Set();
     if (finished.has(id)) return;
@@ -192,6 +343,77 @@ export const NotFoundGame: React.FC = () => {
   const deepLockRef = useRef('');
   const loggedIn = !!localStorage.getItem('access_token');
 
+  const applyBattleUpdate = useCallback((next: Match) => {
+    setBattles((previous) => {
+      const merge = (current: Match | null | undefined) => {
+        if (current?.id !== next.id || current.move_seq > next.move_seq) return current;
+        if (current.status === 'finished' && next.status !== 'finished') return current;
+        return { ...current, ...next };
+      };
+      return {
+        items: previous.items.map((current) => merge(current) ?? current),
+        active: activeMatchRef.current === next.id
+          ? (previous.active?.id === next.id ? merge(previous.active) : next)
+          : previous.active,
+      };
+    });
+    if (next.status === 'finished') reportBattleResult(next.id);
+  }, [reportBattleResult]);
+
+  useEffect(() => {
+    if (!loggedIn || !myId) return;
+    let closed = false;
+    let socket: WebSocket | undefined;
+    let ping: number | undefined;
+    let retry: number | undefined;
+    let failures = 0;
+    let lastFrame = 0;
+    const connect = () => {
+      const token = localStorage.getItem('access_token');
+      if (closed || !token) return;
+      const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const connection = new WebSocket(`${protocol}//${location.host}/api/chat/ws`, ['access_token', token]);
+      socket = connection;
+      connection.onopen = () => {
+        failures = 0;
+        lastFrame = Date.now();
+        setBattleSocketOnline(true);
+        ping = window.setInterval(() => {
+          if (Date.now() - lastFrame > 75000) connection.close();
+          else if (connection.readyState === WebSocket.OPEN) connection.send('{"type":"ping"}');
+        }, 25000);
+      };
+      connection.onmessage = (event) => {
+        lastFrame = Date.now();
+        try {
+          const message = JSON.parse(event.data);
+          if (message.type === 'game_invite') refreshBattles();
+          if (message.type === 'game_end' || message.type === 'game_state') {
+            if (message.id && message.board_state) applyBattleUpdate(message);
+            if (!message.id || message.status === 'finished' || message.move_seq === 0) refreshBattles();
+          }
+        } catch { /* 忽略无效消息 */ }
+      };
+      connection.onclose = async (event) => {
+        window.clearInterval(ping);
+        if (closed) return;
+        setBattleSocketOnline(false);
+        if (event.code === 4003) return;
+        if (event.code === 4001) {
+          try { await apiClient.get('/auth/me'); } catch { /* HTTP 轮询继续兜底 */ }
+        }
+        if (!closed) retry = window.setTimeout(connect, Math.min(30000, 1000 * 2 ** failures++));
+      };
+      connection.onerror = () => connection.close();
+    };
+    connect();
+    return () => {
+      closed = true;
+      window.clearInterval(ping);
+      window.clearTimeout(retry);
+      socket?.close();
+    };
+  }, [loggedIn, myId, applyBattleUpdate, refreshBattles]);
 
   // 页内对战邀请：不用跳去通知中心，在 404 页直接看到并接受
   useEffect(() => {
@@ -211,23 +433,27 @@ export const NotFoundGame: React.FC = () => {
     const poll = async () => {
       try {
         const res = await apiClient.get("/battles/me", {
-          params: { active_match_id: activeMatchId || undefined },
           signal: controller.signal,
         });
         if (controller.signal.aborted) return;
         const items: Match[] = res.data?.items || [];
-        const active: Match | null = res.data?.active || null;
         const finished = items.filter((match) => match.status === "finished");
-        if (active?.status === "finished") finished.push(active);
         if (finishedBattlesRef.current === null) {
           finishedBattlesRef.current = new Set(finished.map((match) => match.id));
         } else {
           finished.forEach((match) => reportBattleResult(match.id));
         }
-        setBattles({ items, active });
+        setBattles((previous) => ({
+          ...previous,
+          items: items.map((item) => {
+            const latest = previous.items.find((current) => current.id === item.id);
+            return latest && (latest.move_seq > item.move_seq ||
+              (latest.status === 'finished' && item.status !== 'finished')) ? latest : item;
+          }),
+        }));
 
         // 明确的深链或当前打开的棋局优先于自动进入另一局。
-        if (cardTable || activeMatchId || new URLSearchParams(window.location.search).get("match")) return;
+        if (cardTable || activeMatchId || spectatingMatchId || new URLSearchParams(window.location.search).get("match")) return;
         const begun = items.find((m) =>
           m.status === "playing" && m.inviter_id === myId &&
           !autoEnteredRef.current.has(m.id) &&
@@ -242,12 +468,46 @@ export const NotFoundGame: React.FC = () => {
         }
       } catch { /* 下次轮询继续同步 */ }
       finally {
-        if (!controller.signal.aborted) timer = window.setTimeout(() => void poll(), 2500);
+        if (!controller.signal.aborted) timer = window.setTimeout(() => void poll(), document.hidden ? 30000 : 12000);
       }
     };
     void poll();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [loggedIn, myId, activeMatchId, battleRefresh, reportBattleResult, cardTable]);
+  }, [loggedIn, myId, activeMatchId, battleRefresh, reportBattleResult, cardTable, spectatingMatchId]);
+
+  useEffect(() => {
+    if (!activeMatchId || spectatingMatchId || !loggedIn) return;
+    const controller = new AbortController();
+    let timer: number | undefined;
+    const poll = async () => {
+      try {
+        const response = await apiClient.get<Match>(`/battles/${activeMatchId}`, {
+          params: { include_moves: false },
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        applyBattleUpdate(response.data);
+        if (response.data.status === 'finished') return;
+      } catch { /* 下次继续校准棋盘 */ }
+      if (!controller.signal.aborted) {
+        timer = window.setTimeout(poll, document.hidden ? 30000 : battleSocketOnline ? 15000 : 3000);
+      }
+    };
+    void poll();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [activeMatchId, spectatingMatchId, loggedIn, applyBattleUpdate, battleSocketOnline]);
+
+  useEffect(() => {
+    if (!loggedIn || zone !== 'versus' || cardTable) return;
+    const refresh = () => { if (!document.hidden) void refreshLiveMatches(); };
+    refresh();
+    const timer = window.setInterval(refresh, 15000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [loggedIn, zone, cardTable, refreshLiveMatches]);
 
   const GAME_NAME: Record<string, string> = { gomoku: '五子棋', xiangqi: '中国象棋', tictactoe: '井字棋' };
 
@@ -329,21 +589,26 @@ export const NotFoundGame: React.FC = () => {
     }
   }, [zoneGames, selected, deepGame]);
   const current = zoneGames.find((g) => g.code === selected) || zoneGames[0];
+  useTrafficView('/view/lobby');
+  useTrafficView(cardTable ? '/game/doudizhu' : current ? `/game/arcade/${current.code}` : null);
 
   const bump = useCallback(() => setReload((n) => n + 1), []);
 
   return (
-    <div className="min-h-screen bg-wb-bg-page px-3 py-5 text-wb-text-primary sm:px-6 sm:py-10">
-      <div className="mx-auto max-w-6xl space-y-4 sm:space-y-5">
-        <header className="flex flex-wrap items-center justify-between gap-4 rounded-3xl border border-wb-border-subtle bg-wb-bg-surface p-5 sm:p-7">
-          <div className="flex items-center gap-4">
+    <div className="min-h-dvh bg-wb-bg-page text-wb-text-primary">
+      <div className="wb-layout-page max-w-6xl space-y-4 sm:space-y-5">
+        <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-3 sm:rounded-3xl sm:p-7">
+          <div className="flex min-w-0 items-center gap-3 sm:gap-4">
             <div className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-wb-bg-subtle text-wb-brand"><Gamepad2 className="h-6 w-6" aria-hidden="true" /></div>
             <div>
               <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">摸鱼游乐场</h1>
               <p className="mt-1 text-sm text-wb-text-muted">单人小游戏、在线棋局与好友牌桌</p>
             </div>
           </div>
-          <a href="/" className="inline-flex items-center gap-2 rounded-xl border border-wb-border-subtle px-3 py-2 text-sm text-wb-text-secondary hover:bg-wb-bg-subtle"><Home className="h-4 w-4" /> 返回社区</a>
+          <div className="flex flex-wrap gap-2">
+
+            <a href="/" className="inline-flex items-center gap-2 rounded-xl border border-wb-border-subtle px-3 py-2 text-sm text-wb-text-secondary hover:bg-wb-bg-subtle"><Home className="h-4 w-4" /> 返回社区</a>
+          </div>
         </header>
 
         {inviteNotice && (
@@ -403,7 +668,7 @@ export const NotFoundGame: React.FC = () => {
           </Suspense>
         ) : <>
         {/* 游戏 tab（注册中心下发，懒加载） */}
-        <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-1">
+        <div className="wb-scroll-table flex gap-1.5 pb-1" aria-label="游戏列表">
           {zoneGames.map((g) => (
             <button key={g.code} type="button" onClick={() => {
               setSelected(g.code); setDeepGame(''); setEntryMatch(undefined); deepLockRef.current = '';
@@ -415,7 +680,7 @@ export const NotFoundGame: React.FC = () => {
         </div>
 
         {/* 游戏区 */}
-        <div className="p-3 md:p-4 rounded-3xl bg-wb-bg-surface border border-wb-border-subtle">
+        <div className="min-w-0 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-2 sm:rounded-3xl sm:p-4">
           <Suspense fallback={<div className="py-16 text-center text-2xs text-wb-text-muted">游戏加载中…</div>}>
             {current?.engine === 'iframe' && (
               <FleaGameFrame game={current} loggedIn={loggedIn} onScoreSubmitted={bump} />
@@ -432,12 +697,20 @@ export const NotFoundGame: React.FC = () => {
                 loggedIn={loggedIn} myId={myId} matches={battles.items} activeSnapshot={battles.active}
                 initialMatch={entryMatch} onActiveMatch={setActiveMatchId}
                 onResult={reportBattleResult} refreshBattles={refreshBattles}
+                liveMatches={liveMatches} spectatingMatchId={spectatingMatchId} setSpectatingMatchId={setSpectatingMatchId} onLiveMatchesRefresh={refreshLiveMatches} onSpectatorExit={clearSpectator} onSpectate={(matchId) => {
+                  void apiClient.get(`/battles/${matchId}/spectate`).then((res) => {
+                    setDeepGame(res.data.game_code); setZone('versus'); setSelected(res.data.game_code);
+                    setEntryMatch({ ...res.data, observing: true }); setSpectatingMatchId(matchId); setActiveMatchId(matchId);
+                  }).catch(() => setInviteNotice('该棋局已结束或暂时无法观战'));
+                }}
               />
             )}
           </Suspense>
         </div>
 
         </>}
+
+        {!cardTable && zone === 'versus' && <ChessBoards season={season} reload={reload} myId={myId} onInvite={refreshBattles} />}
 
         <section className="space-y-3" aria-label="赛季榜单">
           <div className="flex flex-wrap items-center gap-2">
@@ -485,4 +758,6 @@ export const NotFoundGame: React.FC = () => {
       </div>
     </div>
   );
-};
+}
+
+export const NotFoundGame: React.FC = () => <GameLobby />;

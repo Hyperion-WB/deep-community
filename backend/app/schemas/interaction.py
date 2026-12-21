@@ -13,7 +13,7 @@ class PollCreateRequest(BaseModel):
     options: List[PollOptionCreate] = Field(..., min_length=2, max_length=8)
     is_multiple: bool = False
     max_choices: int = 1
-    expires_in_days: int = 7
+    expires_in_days: int = Field(7, ge=1, le=365)
 
 class PollOptionResponse(BaseModel):
     id: int
@@ -30,17 +30,21 @@ class PollDetailResponse(BaseModel):
     expires_at: datetime
     is_expired: bool
     total_votes: int
+    voter_count: int = 0
+    opens_at: Optional[datetime] = None
+    pending: bool = False
     has_voted: bool
     options: List[PollOptionResponse]
 
 # 私聊相关
 class MessageCreateRequest(BaseModel):
     content: str = Field(..., min_length=1, max_length=5000)
-    client_msg_id: Optional[str] = None
+    client_msg_id: Optional[str] = Field(default=None, max_length=80)
     # 引用回复：被引用消息的 id（服务端据此生成快照）
     reply_to_message_id: Optional[UUID] = None
 
 class MessageResponse(BaseModel):
+    client_msg_id: Optional[str] = None
     id: UUID
     conversation_id: UUID
     sender_id: UUID
@@ -139,6 +143,8 @@ class GroupMemberResponse(BaseModel):
     badge_name: str = ""
     special_badge_name: Optional[str] = None
     badge_kind: str = "level"
+    fortune_ring_tier: Optional[str] = None
+    fortune_ring_date: Optional[str] = None
     muted_until: Optional[datetime] = None
 
 class GroupInviteRequest(BaseModel):
@@ -194,6 +200,7 @@ class GroupTransferOwnerRequest(BaseModel):
     target_user_id: UUID
 
 class GroupMessageResponse(BaseModel):
+    client_msg_id: Optional[str] = None
     id: UUID
     room_id: UUID
     sender_id: UUID
@@ -201,6 +208,7 @@ class GroupMessageResponse(BaseModel):
     sender_nickname: Optional[str] = None
     sender_avatar: Optional[str] = None
     sender_level: int = 1
+    sender_is_bot: bool = False
     content: str
     msg_type: str = "text"
     seq_id: Optional[int] = None

@@ -15,7 +15,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import case, delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.core.database import AsyncSessionLocal, engine, get_redis
@@ -38,8 +38,49 @@ VISIT_DEDUPE_SECONDS = 30
 _dedupe_fallback: Dict[str, float] = {}
 
 
+_event_rate_fallback: Dict[str, tuple[int, int]] = {}
+_EVENT_LIMIT = 120  # per anonymous daily fingerprint per minute, not an account limit
+_EVENT_LUA = """
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+local n = tonumber(redis.call('GET', KEYS[2]) or '0')
+if n >= tonumber(ARGV[1]) then return 0 end
+redis.call('SET', KEYS[1], '1', 'EX', 120)
+redis.call('INCR', KEYS[2])
+redis.call('EXPIRE', KEYS[2], 120)
+return 1
+"""
+
+async def _allow_event(visitor: str, event_id: str) -> bool:
+    minute = int(time.time()) // 60
+    key = f"wb:ops:event:{visitor}:{event_id}"
+    rate = f"wb:ops:event-rate:{visitor}:{minute}"
+    try:
+        client = get_redis()
+        return bool(await client.eval(_EVENT_LUA, 2, key, rate, _EVENT_LIMIT))
+    except Exception:
+        # Bounded per-worker fallback when Redis is unreachable, never blocking
+        # the page. Legacy fallback already has a capped dictionary.
+        now = time.time()
+        if now - _dedupe_fallback.get(key, 0) < 120:
+            return False
+        if len(_event_rate_fallback) >= 5000:
+            _event_rate_fallback.clear()
+        bucket, count = _event_rate_fallback.get(visitor, (minute, 0))
+        count = count if bucket == minute else 0
+        if count >= _EVENT_LIMIT:
+            return False
+        _event_rate_fallback[visitor] = (minute, count + 1)
+        if len(_dedupe_fallback) >= 5000:
+            _dedupe_fallback.clear()
+        _dedupe_fallback[key] = now
+        return True
+
+
 async def _allow_visit(visitor: str, path: str) -> bool:
-    key = f"wb:ops:pv:{visitor}:{abs(hash(path)) % (10 ** 12)}"
+    # Python hash() has a different salt in each worker; use a stable digest so
+    # the existing 30-second deduplication actually works across workers.
+    path_key = hashlib.sha256(path.encode("utf-8", "ignore")).hexdigest()[:24]
+    key = f"wb:ops:pv:{visitor}:{path_key}"
     try:
         redis = get_redis()
         # 注意：SET NX 在键已存在时返回 None，这是「已去重」而不是「Redis 不可用」，
@@ -84,10 +125,13 @@ def note_api(status_code: int, duration_ms: float) -> None:
         bucket["slow"] += 1
 
 
-async def record_page_view(path: str, ip: str, ua: str) -> bool:
+async def record_page_view(path: str, ip: str, ua: str, *, event_id: str | None = None,
+                           dedupe_path: str | None = None) -> bool:
     day = biz_day()
     visitor = visitor_hash(ip, ua, day)
-    if not await _allow_visit(visitor, path):
+    allowed = (await _allow_event(visitor, event_id) if event_id
+               else await _allow_visit(visitor, dedupe_path or path))
+    if not allowed:
         return False
     async with AsyncSessionLocal() as db:
         db.add(
@@ -224,15 +268,14 @@ async def get_top_pages(days: int = 7, limit: int = 10) -> List[Dict[str, Any]]:
     limit = max(1, min(limit, 50))
     day_from = biz_day_shift(days - 1)
     async with AsyncSessionLocal() as db:
-        # 把 /p/<uuid>、/u/<name> 之类的动态段归并成 /p/:id，避免 Top10 被单篇帖子刷屏
-        path_expr = SiteVisit.path
-        if engine.dialect.name == "postgresql":
-            path_expr = func.regexp_replace(
-                SiteVisit.path,
-                r"/p/[0-9a-fA-F-]{16,36}",
-                "/p/:id",
-                "g",
-            )
+        # Merge historical dynamic paths into the same public category as
+        # the new tracking client, without displaying user/post identifiers.
+        path_expr = case(
+            (SiteVisit.path.like("/p/%"), "/view/article"),
+            (SiteVisit.path.like("/u/%"), "/profile"),
+            (SiteVisit.path == "/", "/home"),
+            else_=SiteVisit.path,
+        )
         rows = await db.execute(
             select(path_expr.label("path"), func.count(SiteVisit.id))
             .where(SiteVisit.kind == "page", SiteVisit.day >= day_from)

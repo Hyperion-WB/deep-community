@@ -1,21 +1,27 @@
 from typing import Optional, List
 from uuid import UUID
 from datetime import date, datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc, func, delete, or_, update
+from sqlalchemy import select, desc, func, delete, or_, update, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
 from app.core.timezone import utc_now
-from app.models.feedback import Feedback, FeedbackUpvote, FeedbackCategory
+from app.models.feedback import Feedback, FeedbackUpvote, FeedbackCategory, FeedbackComment
 from app.models.system import Notification
 from app.models.user import User
-from app.schemas.feedback import FeedbackCreateRequest, FeedbackStatusUpdateRequest, FeedbackResponse, FeedbackConfirmRequest, FeedbackDraftRequest
+from app.schemas.feedback import (
+    FeedbackCreateRequest, FeedbackStatusUpdateRequest, FeedbackResponse, FeedbackConfirmRequest,
+    FeedbackDraftRequest, FeedbackColumnCreate, FeedbackCommentCreate, FeedbackDuplicateUpdate,
+    FeedbackPriorityUpdate, FeedbackRevision,
+)
 from app.routers.deps import get_current_user, get_current_user_optional, get_current_moderator, is_admin_role
 from app.services.level_service import add_user_experience, record_user_activity
 from app.services.sensitive_service import sensitive_filter
+from app.services.notify_push import push_notification_hints
 
 FEEDBACK_IMAGE_LIMIT = 5
 
@@ -51,7 +57,7 @@ def _response_images(fb) -> list:
 router = APIRouter(prefix="/feedbacks", tags=["谏言堂与反馈中心"])
 
 VALID_BUG_STATUSES = {"open", "investigating", "fixed", "wontfix", "completed"}
-VALID_FEATURE_STATUSES = {"pending", "under_consideration", "accepted", "completed", "declined"}
+VALID_FEATURE_STATUSES = {"pending", "under_consideration", "completed", "cancelled"}
 
 # 通知文案用的中文状态名（与前端 BUG_STATUS_MAP / FEATURE_STATUS_MAP 保持一致）
 BUG_STATUS_LABELS = {
@@ -66,8 +72,214 @@ FEATURE_STATUS_LABELS = {
     "under_consideration": "评估中",
     "accepted": "已采纳",
     "completed": "已上线",
-    "declined": "暂不考虑",
+    "cancelled": "已取消",
 }
+
+async def _lock_feedback_updates(db: AsyncSession) -> None:
+    # 同一个重复组的改稿、改标记与答复顺序提交。
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('feedback-revisions', 0))"))
+
+
+async def _column(db: AsyncSession, name: str) -> FeedbackCategory | None:
+    return await db.scalar(select(FeedbackCategory).where(
+        FeedbackCategory.parent_type == "feature",
+        FeedbackCategory.name == name, FeedbackCategory.active.is_(True),
+    ))
+
+
+async def _category(db: AsyncSession, feedback_type: str, name: str | None) -> str:
+    name = (name or "").strip() or "other"
+    if feedback_type == "feature":
+        if name in {"other", "其他"}:
+            return "other"
+        if not await _column(db, name):
+            obsolete = await db.scalar(select(FeedbackCategory.id).where(
+                FeedbackCategory.parent_type == "feature", FeedbackCategory.name == name,
+                FeedbackCategory.active.is_(False),
+            ))
+            if obsolete is not None:
+                return "other"
+            raise HTTPException(400, "请选择有效的建议专栏")
+    return name
+
+
+def _clean_feedback_text(value: str, minimum: int, label: str) -> str:
+    blocked, _, cleaned = sensitive_filter.scan(value.strip())
+    if blocked or len(cleaned.strip()) < minimum:
+        raise HTTPException(400, f"{label}长度不足或包含不允许的内容")
+    return cleaned.strip()
+
+
+async def _published_feedback(db: AsyncSession, feedback_id: UUID, *, lock: bool = False) -> Feedback:
+    query = select(Feedback).where(
+        Feedback.id == feedback_id, Feedback.is_draft.is_(False), Feedback.withdrawn_at.is_(None),
+    )
+    feedback = await db.scalar(query.with_for_update() if lock else query)
+    if feedback is None:
+        raise HTTPException(404, "反馈不存在")
+    return feedback
+
+
+async def _manage_column(db: AsyncSession, name: str, user: User) -> FeedbackCategory:
+    column = await _column(db, name)
+    if column is None:
+        raise HTTPException(404, "建议专栏不存在")
+    if column.owner_id != user.id and user.role not in {"super_admin", "admin", "moderator"}:
+        raise HTTPException(403, "仅专栏创建者或管理员可管理")
+    return column
+
+
+def _column_view(column: FeedbackCategory) -> dict:
+    return {"id": column.id, "name": column.name, "owner_id": column.owner_id, "priority": column.priority}
+
+
+@router.get("/columns")
+async def list_columns(db: AsyncSession = Depends(get_db)):
+    columns = (await db.scalars(select(FeedbackCategory).where(
+        FeedbackCategory.parent_type == "feature", FeedbackCategory.active.is_(True),
+    ).order_by(FeedbackCategory.sort, FeedbackCategory.id))).all()
+    return [_column_view(column) for column in columns]
+
+
+@router.post("/columns", status_code=201)
+async def create_column(req: FeedbackColumnCreate, user: User = Depends(get_current_user),
+                        db: AsyncSession = Depends(get_db)):
+    name = _clean_feedback_text(req.name, 2, "专栏名称")
+    if len(name) > 32 or name.casefold() in {"all", "other", "其他"}:
+        raise HTTPException(400, "这个名称不能用于自定义专栏")
+    column = await db.scalar(insert(FeedbackCategory).values(
+        parent_type="feature", name=name, owner_id=user.id, priority=req.priority, sort=10, active=True,
+    ).on_conflict_do_nothing(index_elements=["parent_type", "name"]).returning(FeedbackCategory))
+    if column is None:
+        raise HTTPException(409, "这个专栏已经存在")
+    await db.commit()
+    return _column_view(column)
+
+
+@router.put("/columns/{column_id}/priority")
+async def update_column_priority(column_id: int, req: FeedbackPriorityUpdate, user: User = Depends(get_current_user),
+                                 db: AsyncSession = Depends(get_db)):
+    column = await db.get(FeedbackCategory, column_id)
+    if column is None or column.parent_type != "feature" or not column.active:
+        raise HTTPException(404, "建议专栏不存在")
+    await _manage_column(db, column.name, user)
+    column.priority = req.priority
+    await db.commit()
+    return _column_view(column)
+
+
+async def _sync_duplicate_reply(db: AsyncSession, feedback: Feedback, admin: User) -> set[UUID]:
+    root_id = feedback.duplicate_of or feedback.id
+    related = (await db.scalars(select(Feedback).where(
+        or_(Feedback.id == root_id, Feedback.duplicate_of == root_id),
+        Feedback.id != feedback.id, Feedback.feedback_type == "feature", Feedback.category == feedback.category,
+        Feedback.is_draft.is_(False), Feedback.withdrawn_at.is_(None),
+    ).with_for_update())).all()
+    notified = set()
+    for item in related:
+        item.admin_reply = feedback.admin_reply
+        item.admin_replied_by = admin.id
+        item.admin_replied_at = feedback.admin_replied_at
+        item.user_confirm = ""
+        item.user_confirm_at = None
+        if item.user_id not in notified and item.user_id not in {feedback.user_id, admin.id}:
+            notified.add(item.user_id)
+            db.add(Notification(receiver_id=item.user_id, sender_id=admin.id, action_type="feedback_update",
+                                target_id=item.id, brief=f"与你反馈《{item.title[:36]}》关联的建议收到站长答复：{feedback.admin_reply[:100]}"))
+    return notified
+
+
+@router.put("/{feedback_id}/priority")
+async def update_item_priority(feedback_id: UUID, req: FeedbackPriorityUpdate, user: User = Depends(get_current_user),
+                               db: AsyncSession = Depends(get_db)):
+    item = await _published_feedback(db, feedback_id, lock=True)
+    if item.feedback_type != "feature":
+        raise HTTPException(400, "只有专栏建议可以设置优先级")
+    await _manage_column(db, item.category, user)
+    item.priority = req.priority
+    await db.commit()
+    return {"priority": item.priority}
+
+
+@router.put("/{feedback_id}/duplicate")
+async def set_duplicate(feedback_id: UUID, req: FeedbackDuplicateUpdate, user: User = Depends(get_current_user),
+                        db: AsyncSession = Depends(get_db)):
+    await _lock_feedback_updates(db)
+    item = await _published_feedback(db, feedback_id, lock=True)
+    if item.feedback_type != "feature":
+        raise HTTPException(400, "只有专栏建议可以标记重复")
+    await _manage_column(db, item.category, user)
+    root_id = None
+    if req.target_id is not None:
+        target = await _published_feedback(db, req.target_id)
+        root_id = target.duplicate_of or target.id
+        root = target if root_id == target.id else await _published_feedback(db, root_id)
+        if target.feedback_type != "feature" or target.category != item.category or root.category != item.category or root_id == item.id:
+            raise HTTPException(400, "请选择同专栏的另一条建议")
+        await db.execute(update(Feedback).where(Feedback.duplicate_of == item.id).values(duplicate_of=root_id))
+    item.duplicate_of = root_id
+    await db.commit()
+    return {"duplicate_of": root_id}
+
+
+@router.get("/{feedback_id}/comments")
+async def list_comments(feedback_id: UUID, page: int = Query(1, ge=1), db: AsyncSession = Depends(get_db)):
+    await _published_feedback(db, feedback_id)
+    rows = (await db.execute(select(FeedbackComment, User).join(User, User.id == FeedbackComment.user_id)
+        .where(FeedbackComment.feedback_id == feedback_id)
+        .order_by(FeedbackComment.created_at, FeedbackComment.id).offset((page - 1) * 30).limit(31))).all()
+    return {"items": [_comment_view(comment, author) for comment, author in rows[:30]], "has_more": len(rows) > 30}
+
+
+def _comment_view(comment: FeedbackComment, user: User) -> dict:
+    return {"id": comment.id, "content": comment.content, "created_at": comment.created_at,
+            "username": user.username, "nickname": user.nickname}
+
+
+@router.post("/{feedback_id}/comments", status_code=201)
+async def add_comment(feedback_id: UUID, req: FeedbackCommentCreate, user: User = Depends(get_current_user),
+                      db: AsyncSession = Depends(get_db)):
+    await _published_feedback(db, feedback_id, lock=True)
+    comment = FeedbackComment(feedback_id=feedback_id, user_id=user.id, content=_clean_feedback_text(req.content, 1, "评论"))
+    db.add(comment)
+    await db.commit()
+    return _comment_view(comment, user)
+
+
+@router.put("/{feedback_id}/revision")
+async def revise_feedback(feedback_id: UUID, req: FeedbackRevision, user: User = Depends(get_current_user),
+                          db: AsyncSession = Depends(get_db)):
+    await _lock_feedback_updates(db)
+    item = await _published_feedback(db, feedback_id, lock=True)
+    if item.user_id != user.id:
+        raise HTTPException(403, "仅反馈作者可更新内容")
+    title = _clean_feedback_text(req.title, 2, "标题")
+    content = _clean_feedback_text(req.content, 5, "详细描述")
+    images = _response_images(item) if req.image_urls is None else _feedback_images(req.image_urls)
+    if title == item.title and content == item.content and images == _response_images(item):
+        raise HTTPException(400, "内容没有变更")
+    item.title, item.content = title, content
+    item.image_url, item.image_urls = (images[0] if images else None), images
+    item.status = "pending" if item.feedback_type == "feature" else "open"
+    item.upvotes_count, item.duplicate_of = 0, None
+    item.admin_reply = item.admin_replied_by = item.admin_replied_at = None
+    item.user_confirm, item.user_confirm_at, item.user_note = "", None, None
+    await db.execute(delete(FeedbackUpvote).where(FeedbackUpvote.feedback_id == item.id))
+    await db.execute(update(Feedback).where(Feedback.duplicate_of == item.id).values(duplicate_of=None))
+    await db.commit()
+    return {"status": item.status, "upvotes_count": 0}
+
+
+async def _notify_column_owner(db: AsyncSession, feedback: Feedback) -> UUID | None:
+    if feedback.feedback_type != "feature":
+        return None
+    column = await _column(db, feedback.category)
+    if not column or not column.owner_id or column.owner_id == feedback.user_id:
+        return None
+    db.add(Notification(receiver_id=column.owner_id, sender_id=feedback.user_id, action_type="feedback_update",
+                        target_id=feedback.id, brief=f"「{column.name}」收到新建议《{feedback.title[:50]}》"))
+    return column.owner_id
+
 
 @router.post("", response_model=FeedbackResponse)
 async def create_feedback(
@@ -99,7 +311,7 @@ async def create_feedback(
         status=initial_status,
         image_url=image_url,
         image_urls=images or None,
-        category=(req.category or "other").strip()[:32] or "other",
+        category=await _category(db, req.feedback_type, req.category),
         is_draft=bool(req.is_draft),
         upvotes_count=0 if req.is_draft else 1,
     )
@@ -107,12 +319,16 @@ async def create_feedback(
     await db.flush()
 
     # 草稿不产生点赞记录、不发经验；正式发布才计 1 票
+    notify_owner = None
     if not req.is_draft:
+        notify_owner = await _notify_column_owner(db, new_fb)
         db.add(FeedbackUpvote(feedback_id=new_fb.id, user_id=user.id))
         await add_user_experience(user, 5, db)
         await record_user_activity(user, db)
 
     await db.commit()
+    if notify_owner:
+        await push_notification_hints([notify_owner], "feedback_update", "专栏收到新建议")
     await db.refresh(new_fb)
 
     return FeedbackResponse(
@@ -160,6 +376,8 @@ async def list_feedback_categories(db: AsyncSession = Depends(get_db)):
 
 @router.get("", response_model=List[FeedbackResponse])
 async def list_feedbacks(
+    response: Response,
+    before_id: Optional[UUID] = None,
     feedback_type: Optional[str] = Query(None, pattern="^(bug|feature|all)$"),
     status: Optional[str] = None,
     sort_by: str = Query("hot", pattern="^(hot|latest)$"),
@@ -171,21 +389,26 @@ async def list_feedbacks(
     box: str = Query("all", pattern="^(all|draft|sent|withdrawn)$"),
     page: int = Query(1, ge=1),
     size: int = Query(30, ge=1, le=100),
+    feedback_id: Optional[UUID] = None,
     user: Optional[User] = Depends(get_current_user_optional),
     db: AsyncSession = Depends(get_db)
 ):
     """公开查询反馈列表 (支持热度排序、分类与状态筛选)"""
     query = select(Feedback).options(selectinload(Feedback.user), selectinload(Feedback.admin))
+    if feedback_id:
+        query = query.where(Feedback.id == feedback_id, Feedback.is_draft.is_(False), Feedback.withdrawn_at.is_(None))
 
     if feedback_type and feedback_type != "all":
         query = query.where(Feedback.feedback_type == feedback_type)
 
     if status and status != "all":
-        if status == "unresolved":
+        if status == "resolved":
+            query = query.where(Feedback.status.in_(("fixed", "completed", "wontfix", "declined", "cancelled")))
+        elif status == "unresolved":
             # 「未完成」：还没有任何终态结论的反馈（待处理/排查中/待评估/考虑中/已采纳）。
             # 提新反馈前查重只需要看这一档，避免和管理员已结案的旧帖重复。
             query = query.where(
-                Feedback.status.notin_(("fixed", "completed", "wontfix", "declined"))
+                Feedback.status.in_(("open", "investigating", "pending", "under_consideration", "accepted"))
             )
         else:
             query = query.where(Feedback.status == status)
@@ -230,9 +453,20 @@ async def list_feedbacks(
     else:
         query = query.order_by(Feedback.created_at.desc())
 
-    query = query.offset((page - 1) * size).limit(size)
-    res = await db.execute(query)
-    feedbacks = res.scalars().all()
+    # 热度随投票改变，保留页码；最新排序按时间与主键续查，插入新反馈不会挤动后页。
+    if before_id and sort_by == "latest":
+        anchor = await db.scalar(query.where(Feedback.id == before_id))
+        if not anchor:
+            raise HTTPException(409, "反馈已变化，请刷新")
+        query = query.where(or_(Feedback.created_at < anchor.created_at,
+                                (Feedback.created_at == anchor.created_at) & (Feedback.id < anchor.id)))
+    else:
+        query = query.offset((page - 1) * size)
+    res = await db.execute(query.order_by(Feedback.id.desc()).limit(size + 1))
+    rows = res.scalars().all()
+    response.headers["X-Has-More"] = "1" if len(rows) > size else "0"
+    response.headers["Cache-Control"] = "private, no-store"
+    feedbacks = rows[:size]
 
     # 查询当前用户点赞集合
     user_upvoted_ids = set()
@@ -277,7 +511,7 @@ async def list_feedbacks(
             author_level=f.user.level if f.user else 1,
             created_at=f.created_at,
             updated_at=f.updated_at,
-            category=getattr(f, "category", None) or "other",
+            category=f.category or "other", priority=f.priority, duplicate_of=f.duplicate_of,
             is_draft=bool(getattr(f, "is_draft", False)),
             withdrawn_at=getattr(f, "withdrawn_at", None),
         ))
@@ -291,9 +525,9 @@ async def toggle_upvote_feedback(
     db: AsyncSession = Depends(get_db)
 ):
     """一键 UP 顶上去 / 取消 UP"""
-    fb_q = select(Feedback).where(Feedback.id == feedback_id)
+    fb_q = select(Feedback).where(Feedback.id == feedback_id).with_for_update()
     fb = (await db.execute(fb_q)).scalar_one_or_none()
-    if not fb:
+    if not fb or fb.is_draft or fb.withdrawn_at:
         raise HTTPException(status_code=404, detail="反馈不存在")
 
     exist_q = select(FeedbackUpvote).where(
@@ -347,9 +581,10 @@ async def update_feedback_status(
     db: AsyncSession = Depends(get_db)
 ):
     """高级管理员专属：更新反馈状态与附带说明理由 (已采纳、暂不考虑、已修复等)"""
-    query = select(Feedback).options(selectinload(Feedback.user), selectinload(Feedback.admin)).where(Feedback.id == feedback_id)
+    await _lock_feedback_updates(db)
+    query = select(Feedback).options(selectinload(Feedback.user), selectinload(Feedback.admin)).where(Feedback.id == feedback_id).with_for_update()
     fb = (await db.execute(query)).scalar_one_or_none()
-    if not fb:
+    if not fb or fb.is_draft or fb.withdrawn_at:
         raise HTTPException(status_code=404, detail="反馈不存在")
 
     # 状态有效性验证
@@ -377,7 +612,9 @@ async def update_feedback_status(
         # user_note 保留：管理员能看到上一轮用户补了什么，作为排查线索
 
     # 进度/结论回执：此前状态变化对作者完全静默，只能靠自己回列表碰运气发现
-    if fb.user_id != admin.id and (fb.status != old_status or req.admin_reply is not None):
+    notified = set()
+    if fb.user_id != admin.id and (status_changed or reply_changed):
+        notified.add(fb.user_id)
         labels = BUG_STATUS_LABELS if fb.feedback_type == "bug" else FEATURE_STATUS_LABELS
         kind = "Bug 反馈" if fb.feedback_type == "bug" else "功能建议"
         brief = f"你的{kind}《{(fb.title or '')[:24]}》进度更新为「{labels.get(fb.status, fb.status)}」"
@@ -386,13 +623,16 @@ async def update_feedback_status(
         db.add(Notification(
             receiver_id=fb.user_id,
             sender_id=admin.id,
-            action_type="system",
-            # 指向作者本人，通知抽屉统一跳个人主页
-            target_id=fb.user_id,
+            action_type="feedback_update",
+            target_id=fb.id,
             brief=brief[:255],
         ))
 
+    if reply_changed and fb.admin_reply:
+        notified.update(await _sync_duplicate_reply(db, fb, admin))
+
     await db.commit()
+    await push_notification_hints(notified, "feedback_update", "反馈处理进度已更新")
     await db.refresh(fb)
 
     # 真实回填管理员本人的 UP 状态：此前硬编码 False，前端整体替换列表项后
@@ -427,7 +667,7 @@ async def update_feedback_status(
         author_avatar=fb.user.avatar_url if fb.user else "",
         author_level=fb.user.level if fb.user else 1,
         created_at=fb.created_at,
-        updated_at=fb.updated_at
+        updated_at=fb.updated_at, category=fb.category or "other", priority=fb.priority, duplicate_of=fb.duplicate_of,
     )
 
 @router.put("/{feedback_id}/confirm", response_model=FeedbackResponse)
@@ -503,6 +743,7 @@ async def confirm_feedback(
         author_level=fb.user.level if fb.user else 1,
         created_at=fb.created_at,
         updated_at=fb.updated_at,
+        category=fb.category or "other", priority=fb.priority, duplicate_of=fb.duplicate_of,
     )
 
 
@@ -545,8 +786,8 @@ async def update_feedback_draft(
         fb.title = req.title.strip()
     if req.content is not None:
         fb.content = req.content.strip()
-    if req.category is not None:
-        fb.category = req.category.strip()[:32] or "other"
+    if req.category is not None or req.feedback_type is not None:
+        fb.category = await _category(db, req.feedback_type or fb.feedback_type, req.category or fb.category)
     if req.feedback_type is not None:
         fb.feedback_type = req.feedback_type
     if req.image_url is not None or getattr(req, "image_urls", None) is not None:
@@ -564,7 +805,7 @@ async def update_feedback_draft(
         author_nickname=user.nickname, author_avatar=user.avatar_url,
         author_level=user.level or 1,
         created_at=fb.created_at, updated_at=fb.updated_at,
-        category=fb.category or "other", is_draft=bool(fb.is_draft),
+        category=fb.category or "other", priority=fb.priority, duplicate_of=fb.duplicate_of, is_draft=bool(fb.is_draft),
         withdrawn_at=fb.withdrawn_at,
     )
 
@@ -577,7 +818,7 @@ async def publish_feedback(
 ):
     """发布草稿，或把已撤回的反馈重新发出。"""
     fb = (await db.execute(
-        select(Feedback).where(Feedback.id == feedback_id, Feedback.user_id == user.id)
+        select(Feedback).where(Feedback.id == feedback_id, Feedback.user_id == user.id).with_for_update()
     )).scalar_one_or_none()
     if not fb:
         raise HTTPException(status_code=404, detail="反馈不存在")
@@ -610,7 +851,10 @@ async def publish_feedback(
     )) or 0)
     fb.upvotes_count = max(1, total)
 
+    notify_owner = await _notify_column_owner(db, fb) if was_draft else None
     await db.commit()
+    if notify_owner:
+        await push_notification_hints([notify_owner], "feedback_update", "专栏收到新建议")
     return {
         "ok": True, "id": str(fb.id), "from_draft": was_draft,
         "upvotes_count": fb.upvotes_count, "first_publish": first_publish,
@@ -634,5 +878,7 @@ async def withdraw_feedback(
     if fb.withdrawn_at is not None:
         raise HTTPException(status_code=400, detail="该反馈已撤回")
     fb.withdrawn_at = utc_now()
+    fb.duplicate_of = None
+    await db.execute(update(Feedback).where(Feedback.duplicate_of == fb.id).values(duplicate_of=None))
     await db.commit()
     return {"ok": True, "id": str(fb.id)}

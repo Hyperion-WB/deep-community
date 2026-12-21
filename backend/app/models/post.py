@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import Column, String, Integer, Boolean, Text, DateTime, ForeignKey, UniqueConstraint
+from sqlalchemy import event, inspect, Column, String, Integer, Boolean, Text, DateTime, ForeignKey, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID, TSVECTOR, JSONB
 from sqlalchemy.orm import relationship
 from app.core.database import Base
@@ -34,11 +34,14 @@ class Post(Base):
     # 九宫格多图：按用户排列顺序存 URL 列表（最多 10 张）
     image_urls = Column(JSONB, nullable=True)
     
-    # 类型: post (普通交流), news (官方新闻早报)
+    # 类型: post (普通交流), news (官方新闻早报), food_topic (已归档的美食帖)
     post_type = Column(String(16), nullable=False, default="post", index=True)
+    declaration = Column(String(16), nullable=False, default="", server_default="")
     # 好文分享：original（原创）/ repost（转载）；转载必须填来源
     source_type = Column(String(16), nullable=True)
     source_note = Column(String(500), nullable=True)
+    book_draft = Column(JSONB, nullable=True)
+    poll_draft = Column(JSONB, nullable=True)
     # 状态: draft (草稿), scheduled (定时发布), published (已发布), deleted (已删除)
     status = Column(String(16), nullable=False, default="published", index=True)
     # 评论区策略: open (全开), member_only (仅正式会员), closed (关闭)
@@ -49,6 +52,7 @@ class Post(Base):
     is_essence = Column(Boolean, nullable=False, default=False, index=True) # 精华贴 / 推荐标识 (Staff Pick)
     accepted_comment_id = Column(UUID(as_uuid=True), nullable=True) # 采纳的最佳解答评论 ID
     scheduled_at = Column(DateTime(timezone=True), nullable=True)
+    status_before_deletion = Column(String(16), nullable=True)
     
     # 统计冗余
     view_count = Column(Integer, nullable=False, default=0)
@@ -57,6 +61,7 @@ class Post(Base):
     collect_count = Column(Integer, nullable=False, default=0)
     
     search_vector = Column(TSVECTOR, nullable=True)
+    read_minutes = Column(Integer, nullable=True)
     
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False, index=True)
     updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)
@@ -71,6 +76,23 @@ class Post(Base):
     comments = relationship("Comment", back_populates="post", cascade="all, delete-orphan")
     edits = relationship("PostEdit", back_populates="post", cascade="all, delete-orphan")
     poll = relationship("Poll", uselist=False, back_populates="post", cascade="all, delete-orphan")
+
+
+@event.listens_for(Post, "before_insert")
+@event.listens_for(Post, "before_update")
+def _maintain_read_minutes(mapper, connection, post):
+    # ORM writes include automatic publication and editorial changes. Ignore
+    # counter-only updates and reuse the estimate already computed by create_post.
+    attrs = inspect(post).attrs
+    if not (attrs.content_md.history.has_changes() or (attrs.status.history.has_changes() and post.status == "published")):
+        return
+    if attrs.read_minutes.history.added and post.read_minutes is not None:
+        return
+    from app.utils.reading import reading_minutes
+    from app.utils.sanitizer import strip_rich_typography
+    if "content_md" in post.__dict__:
+        post.read_minutes = reading_minutes(strip_rich_typography(post.content_md or ""))
+
 
 class PostEdit(Base):
     """帖子历史编辑记录"""
@@ -134,6 +156,8 @@ class PostSeries(Base):
     title = Column(String(100), nullable=False)
     description = Column(String(500), default="")
     cover_image = Column(String(500), nullable=True)
+    kind = Column(String(10), nullable=False, default="series", server_default="series", index=True)
+    completed = Column(Boolean, nullable=False, default=False, server_default="false")
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     items = relationship("SeriesItem", back_populates="series", cascade="all, delete-orphan", order_by="SeriesItem.sort_order")
@@ -149,6 +173,35 @@ class SeriesItem(Base):
 
     series = relationship("PostSeries", back_populates="items")
     post = relationship("Post")
+
+
+class BookSubscription(Base):
+    """仅显式追更，和文章收藏、章节书签相互独立。"""
+    __tablename__ = "book_subscriptions"
+
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    series_id = Column(UUID(as_uuid=True), ForeignKey("post_series.id", ondelete="CASCADE"), primary_key=True, index=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class BookPosition(Base):
+    __tablename__ = "book_positions"
+
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    series_id = Column(UUID(as_uuid=True), ForeignKey("post_series.id", ondelete="CASCADE"), primary_key=True)
+    post_id = Column(UUID(as_uuid=True), ForeignKey("posts.id", ondelete="CASCADE"), nullable=False, index=True)
+    paragraph = Column(Integer, nullable=False)
+    fingerprint = Column(String(8), nullable=False)
+    fraction = Column(Integer, nullable=False)
+    revision = Column(Integer, nullable=False)
+
+
+class BookBookmark(Base):
+    __tablename__ = "book_bookmarks"
+
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    post_id = Column(UUID(as_uuid=True), ForeignKey("posts.id", ondelete="CASCADE"), primary_key=True, index=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
 
 # 兼容性导入 re-export
 from app.models.comment import Comment  # noqa: F401

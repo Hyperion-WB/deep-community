@@ -1,3 +1,4 @@
+import { useLightboxMotion } from '../hooks/useLightboxMotion';
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, Minus, Plus, RotateCcw, X, Download, Loader2, Check, Locate } from 'lucide-react';
@@ -11,6 +12,7 @@ interface Props {
   /** 图片地址；为空时不渲染 */
   src: string | null;
   alt?: string;
+  caption?: string;
   onClose: () => void;
   /** 图集切换（不传则不显示左右按钮） */
   onPrev?: () => void;
@@ -36,6 +38,7 @@ const MAX_SCALE = 4;
 export const ImageLightbox: React.FC<Props> = ({
   src,
   alt,
+  caption,
   onClose,
   onPrev,
   onNext,
@@ -99,11 +102,12 @@ export const ImageLightbox: React.FC<Props> = ({
     if (scale <= 1.01 && (offset.x !== 0 || offset.y !== 0)) setOffset({ x: 0, y: 0 });
   }, [scale, offset.x, offset.y]);
 
+  const preview = useLightboxMotion(src, onClose);
   const open = Boolean(src);
   const overlayId = useOverlayEscape(open, () => {
     if (saveMenuOpen) setSaveMenuOpen(false);
-    else onClose();
-  }, 200);
+    else preview.close();
+  }, 10050);
 
   useEffect(() => {
     if (open) return acquireScrollLock();
@@ -155,10 +159,11 @@ export const ImageLightbox: React.FC<Props> = ({
     <div
       role="dialog"
       aria-label="图片预览"
-      className="fixed inset-0 z-[200] flex items-center justify-center bg-black/90 backdrop-blur-md p-4 animate-in fade-in duration-150"
-      onClick={() => {
+      className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/90 backdrop-blur-md p-4 animate-in fade-in duration-150"
+      onClick={event => {
+        event.stopPropagation();
         if (saveMenuOpen) { setSaveMenuOpen(false); return; }
-        onClose();
+        preview.close();
       }}
       style={{ touchAction: 'none' }}
     >
@@ -212,7 +217,7 @@ export const ImageLightbox: React.FC<Props> = ({
         </button>
         <button
           type="button"
-          onClick={onClose}
+          onClick={preview.close}
           className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors"
           title="关闭"
         >
@@ -312,11 +317,14 @@ export const ImageLightbox: React.FC<Props> = ({
       )}
 
       <img
-        key={`${retryKey}-${srcIndex}`}
+        ref={preview.image}
+        onPointerDownCapture={preview.interrupt}
+        onWheelCapture={preview.interrupt}
+        key={`${src}-${retryKey}-${srcIndex}`}
         src={currentSrc}
         alt={alt || ''}
         draggable={false}
-        onLoad={() => setImgState('loaded')}
+        onLoad={() => { setImgState('loaded'); preview.enter(); }}
         onError={() => {
           if (srcIndex < candidates.length - 1) {
             setSrcIndex((i) => i + 1);
@@ -404,6 +412,7 @@ export const ImageLightbox: React.FC<Props> = ({
         className="absolute bottom-3 left-0 right-0 text-center text-2xs text-white/55 select-none pointer-events-none"
         onClick={(e) => e.stopPropagation()}
       >
+        {caption && <p className="mb-2 truncate px-4 text-sm font-semibold text-white">{caption}</p>}
         {total > 1 ? `${index + 1} / ${total} · ` : ''}
         滚轮 / 双击 / 双指缩放 · 放大后可拖动{total > 1 ? ' · 左右键切换' : ''} · ESC 关闭
       </div>

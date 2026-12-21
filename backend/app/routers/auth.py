@@ -1,6 +1,6 @@
 from datetime import date, datetime, timezone
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 import asyncio
 import hashlib
 import secrets
@@ -35,7 +35,7 @@ from app.schemas.user import (
     PasswordForgotRequest,
     PasswordResetRequest,
 )
-from app.services.achievement_service import get_desktop_pet_badges
+from app.services.equipped_medals import first_pet_medal, public_medals
 from app.services.anon_service import get_remaining_anon_quota
 from app.services.ip_service import extract_client_ip, resolve_ip_location
 from app.services.email_service import (
@@ -468,6 +468,8 @@ async def _issue_tokens(
 
     传入 response 时把 refresh token 写入 HttpOnly Cookie，响应体只返回 access token。
     """
+    if getattr(user, "is_bot", False):
+        raise HTTPException(status_code=401, detail="账号不能登录")
     session_id = sid or uuid.uuid4().hex
     refresh_token = await issue_refresh_token(
         user.id, token_version=user.token_version or 0, session_id=session_id
@@ -555,7 +557,7 @@ async def send_email_code(
         raise HTTPException(status_code=400, detail="该邮箱已被注册，请直接登录或使用找回密码")
     if purpose == "bind_email" and target and target.id != user.id:
         raise HTTPException(status_code=400, detail="该邮箱已被其他账号使用")
-    if purpose == "reset" and (not target or target.status in ("banned", "deactivated", "deleting")):
+    if purpose == "reset" and (not target or getattr(target, "is_bot", False) or target.status in ("banned", "deactivated", "deleting")):
         # 防邮箱枚举：未注册/不可用账号也返回同样的提示，但不真正发信
         return {
             "message": "如果该邮箱已注册，验证码已发送",
@@ -601,7 +603,7 @@ async def forgot_password(
         raise HTTPException(status_code=429, detail=f"验证码已发送，请 {wait} 秒后再试")
 
     user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
-    if user and user.status not in ("banned", "deactivated", "deleting"):
+    if user and not getattr(user, "is_bot", False) and user.status not in ("banned", "deactivated", "deleting"):
         code = await issue_code("reset", email)
         await count_email_send(sender_ip)
         subject, html, text = build_code_email(code, "reset", _site_origin(request))
@@ -626,7 +628,7 @@ async def reset_password(
     """使用邮箱验证码重置密码：成功后吊销全部旧令牌并发送安全提醒邮件。"""
     email = str(req.email).strip().lower()
     user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
-    if not user or user.status in ("banned", "deactivated", "deleting"):
+    if not user or getattr(user, "is_bot", False) or user.status in ("banned", "deactivated", "deleting"):
         raise HTTPException(status_code=400, detail="验证码无效或已过期，请重新获取")
 
     ok, msg = await verify_code("reset", email, req.code)
@@ -1043,7 +1045,7 @@ async def login(req: LoginRequest, request: Request, response: Response, db: Asy
             pass
 
     # 统一返回 401，避免通过状态码区分"账号不存在"与"密码错误"
-    if not user or not await verify_password_async(req.password, user.password_hash):
+    if not user or getattr(user, "is_bot", False) or not await verify_password_async(req.password, user.password_hash):
         need_captcha_next = False
         if redis:
             try:
@@ -1106,7 +1108,7 @@ async def refresh_token(
     query = select(User).where(User.id == user_id)
     res = await db.execute(query)
     user = res.scalar_one_or_none()
-    if not user:
+    if not user or getattr(user, "is_bot", False):
         raise HTTPException(status_code=401, detail="用户不存在")
     if user.status == "banned":
         raise HTTPException(status_code=403, detail="该账号已被封禁")
@@ -1281,7 +1283,8 @@ async def get_me(user: User = Depends(get_current_user), db: AsyncSession = Depe
         level=user.level,
         experience=user.experience,
         equipped_title=user.equipped_title,
-        desktop_pet_badge=(await get_desktop_pet_badges(db, [user.id])).get(user.id),
+        equipped_medals=public_medals(user),
+        desktop_pet_badge=first_pet_medal(public_medals(user)),
         active_days=user.active_days,
         created_at=user.created_at,
         remaining_anon_quota=remaining_quota,
@@ -1293,6 +1296,8 @@ async def get_me(user: User = Depends(get_current_user), db: AsyncSession = Depe
         is_blocked=False,
         is_blocked_by=False,
         dnd_enabled=bool(user.dnd_enabled),
+        notification_prefs=getattr(user, "notification_prefs", None),
+        onboarding_pending=bool(getattr(user, "onboarding_pending", False)),
         hide_following=bool(user.hide_following),
         hide_followers=bool(user.hide_followers),
         hide_favorites=bool(user.hide_favorites),
@@ -1309,6 +1314,8 @@ async def get_me(user: User = Depends(get_current_user), db: AsyncSession = Depe
         register_channel=getattr(user, "register_channel", "public") or "public",
         must_change_password=bool(getattr(user, "must_change_password", False)),
         open_post_in_new_tab=bool(getattr(user, "open_post_in_new_tab", False)),
+        compact_chat_cards=bool(getattr(user, "compact_chat_cards", False)),
+        plain_chat_cards=bool(getattr(user, "plain_chat_cards", False)),
         portal_mode=str(getattr(user, "portal_mode", "classic") or "classic"),
         email_verified=bool(getattr(user, "email_verified", False)),
         github_bound=bool(getattr(user, "github_id", None)),

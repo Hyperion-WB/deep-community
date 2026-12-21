@@ -43,6 +43,7 @@ class Message(Base):
     
     # 消息类型: text (文字), image (图片URL)
     msg_type = Column(String(16), nullable=False, default="text")
+    client_msg_id = Column(String(80), nullable=True)
     content = Column(Text, nullable=False)
     
     # 全局递增序列号 (用于稳定排序与前端去重)
@@ -84,6 +85,7 @@ class GroupRoom(Base):
     # 单次签到经验全局固定 10，不提供配置
     checkin_exp = Column(Integer, nullable=False, default=10, server_default="10")
 
+
     creator = relationship("User", foreign_keys=[creator_id])
     messages = relationship("GroupMessage", back_populates="room", cascade="all, delete-orphan")
     members = relationship("GroupMember", back_populates="room", cascade="all, delete-orphan")
@@ -104,6 +106,10 @@ class GroupMember(Base):
     # ---- 禁言 ----
     muted_until = Column(DateTime(timezone=True), nullable=True)
     mute_reason = Column(String(200), nullable=True)
+
+    # ---- 每日签头像描边（按群生效）----
+    fortune_ring_tier = Column(String(16), nullable=True)
+    fortune_ring_date = Column(String(10), nullable=True)
 
     # ---- 群聊独立等级 / 经验（与网站等级完全分离） ----
     group_exp = Column(Integer, nullable=False, default=0, server_default="0")
@@ -155,6 +161,7 @@ class GroupMessage(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     room_id = Column(UUID(as_uuid=True), ForeignKey("group_rooms.id", ondelete="CASCADE"), nullable=False, index=True)
     sender_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    client_msg_id = Column(String(80), nullable=True)
     content = Column(Text, nullable=False)
     msg_type = Column(String(16), nullable=False, default="text")
     # 同 Message.seq_id：由应用层显式写入，用于稳定排序与分页

@@ -1,18 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
+import { MarkdownImage } from '../components/MarkdownImage';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
 import { ArrowLeft, Scale, BookOpen, Edit3, Save, Eye, Loader2 } from 'lucide-react';
 import { apiClient } from '../api/client';
-
-/**
- * 免责与法律声明（公开页面，游客与登录用户均可访问）。
- * 正文当前留空占位——后续直接编辑下面的 LEGAL_DISCLAIMER_MD 常量即可，
- * 支持完整 Markdown（标题/列表/表格/链接/代码块/引用）。
- */
-export const LEGAL_DISCLAIMER_MD = `> 本页内容待补充。管理员可直接在前端源码的 \`LEGAL_DISCLAIMER_MD\` 常量中填写 Markdown 正文。
-
-`;
+import { useToast } from '../components/Toast';
 
 interface Props {
   onBack?: () => void;
@@ -23,6 +16,7 @@ interface Props {
 }
 
 const mdComponents = {
+  img: MarkdownImage,
   h1: ({ children }: any) => <h1 className="text-xl font-bold text-wb-text-primary mt-6 mb-3">{children}</h1>,
   h2: ({ children }: any) => <h2 className="text-base font-bold text-wb-text-primary mt-5 mb-2 pb-1 border-b border-wb-border-subtle">{children}</h2>,
   h3: ({ children }: any) => <h3 className="text-sm font-semibold text-wb-text-primary mt-4 mb-2">{children}</h3>,
@@ -33,7 +27,7 @@ const mdComponents = {
   a: ({ href, children }: any) => <a href={href} className="text-wb-brand underline underline-offset-2" target="_blank" rel="noreferrer">{children}</a>,
   blockquote: ({ children }: any) => <blockquote className="pl-3 border-l-2 border-wb-border-strong text-wb-text-muted text-xs my-3">{children}</blockquote>,
   code: ({ children }: any) => <code className="px-1 py-0.5 rounded bg-wb-bg-subtle font-mono text-2xs">{children}</code>,
-  table: ({ children }: any) => <div className="overflow-x-auto my-3"><table className="w-full text-xs border border-wb-border-subtle">{children}</table></div>,
+  table: ({ children }: any) => <div className="wb-scroll-table my-3" tabIndex={0} role="region" aria-label="声明表格"><table className="w-full border border-wb-border-subtle text-xs">{children}</table></div>,
   th: ({ children }: any) => <th className="px-2 py-1.5 border border-wb-border-subtle bg-wb-bg-subtle font-semibold text-left">{children}</th>,
   td: ({ children }: any) => <td className="px-2 py-1.5 border border-wb-border-subtle">{children}</td>,
   hr: () => <hr className="my-4 border-wb-border-subtle" />,
@@ -56,7 +50,9 @@ export const LegalSwitch: React.FC<{ onGoRules?: () => void; onGoLegal?: () => v
 );
 
 export const LegalDisclaimer: React.FC<Props> = ({ onBack, onGoRules, embedded, canEdit }) => {
-  const [md, setMd] = useState(LEGAL_DISCLAIMER_MD);
+  const toast = useToast();
+  const [md, setMd] = useState('');
+  const [failed, setFailed] = useState(false);
   const [title, setTitle] = useState('免责与法律声明');
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
@@ -66,13 +62,14 @@ export const LegalDisclaimer: React.FC<Props> = ({ onBack, onGoRules, embedded, 
 
   const load = async () => {
     setLoading(true);
+    setFailed(false);
     try {
       const res = await apiClient.get('/site-contents/legal');
       setTitle(res.data?.title || '免责与法律声明');
       setMd(res.data?.content || '');
       setDraft(res.data?.content || '');
     } catch {
-      /* 公共接口失败时退回内置常量 */
+      setFailed(true);
     } finally {
       setLoading(false);
     }
@@ -87,7 +84,7 @@ export const LegalDisclaimer: React.FC<Props> = ({ onBack, onGoRules, embedded, 
       setEditing(false);
       setPreview(false);
     } catch (err: any) {
-      alert(err?.response?.data?.detail || '保存失败（仅超级管理员可编辑）');
+      toast.error(err?.response?.data?.detail || '保存失败（仅超级管理员可编辑）');
     } finally {
       setSaving(false);
     }
@@ -96,7 +93,7 @@ export const LegalDisclaimer: React.FC<Props> = ({ onBack, onGoRules, embedded, 
   const body = md.trim() || '';
 
   return (
-  <div className={embedded ? '' : 'max-w-4xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-5 animate-fade-in'}>
+  <div className={embedded ? '' : 'wb-layout-page max-w-4xl space-y-5 animate-fade-in'}>
     {!embedded && (
       <div className="flex items-center justify-between gap-3 pb-3 border-b border-wb-border-subtle flex-wrap">
         <div className="flex items-center gap-2.5 flex-wrap">
@@ -113,7 +110,7 @@ export const LegalDisclaimer: React.FC<Props> = ({ onBack, onGoRules, embedded, 
           </div>
         </div>
         <div className="flex items-center gap-2">
-          {canEdit && !editing && (
+          {canEdit && !editing && !loading && !failed && (
             <button type="button" onClick={() => { setDraft(md); setEditing(true); }}
               className="wb-pressable h-8 px-3 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle text-2xs font-semibold inline-flex items-center gap-1.5">
               <Edit3 className="w-3 h-3" /> 编辑内容
@@ -171,7 +168,11 @@ export const LegalDisclaimer: React.FC<Props> = ({ onBack, onGoRules, embedded, 
       ) : (
         <article className="legal-prose">
           {loading ? (
-            <p className="text-2xs text-wb-text-muted font-mono">加载中…</p>
+            <p role="status" className="text-xs text-wb-text-muted">正在加载法律声明…</p>
+          ) : failed ? (
+            <p role="alert" className="text-xs text-wb-text-secondary">暂时无法加载法律声明。
+              <button type="button" className="min-h-10 px-3 text-wb-brand underline" onClick={() => void load()}>重新加载</button>
+            </p>
           ) : body ? (
             <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]} components={mdComponents as any}>
               {body}

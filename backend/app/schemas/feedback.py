@@ -1,4 +1,4 @@
-from typing import Optional, List
+from typing import Optional, List, Literal
 from uuid import UUID
 from datetime import datetime
 from pydantic import BaseModel, Field
@@ -26,7 +26,7 @@ class FeedbackDraftRequest(BaseModel):
 
 class FeedbackStatusUpdateRequest(BaseModel):
     # 状态白名单：此前任意字符串可直接入库，破坏 bug/feature 两套状态机展示
-    status: str = Field(..., pattern=r"^(open|investigating|fixed|wontfix|pending|under_consideration|accepted|completed|declined)$")
+    status: str = Field(..., pattern=r"^(open|investigating|fixed|wontfix|pending|under_consideration|accepted|completed|declined|cancelled)$")
     admin_reply: Optional[str] = Field(None, max_length=3000)
 
 class FeedbackResponse(BaseModel):
@@ -56,6 +56,8 @@ class FeedbackResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     category: str = "other"
+    priority: Optional[str] = None
+    duplicate_of: Optional[UUID] = None
     is_draft: bool = False
     withdrawn_at: Optional[datetime] = None
 
@@ -64,3 +66,29 @@ class FeedbackConfirmRequest(BaseModel):
     """反馈者确认：Bug 已修复 / 仍复现，或建议已收到。"""
     confirm: str = Field(..., pattern=r"^(fixed|unfixed|received)$")
     note: Optional[str] = Field(None, max_length=500)
+
+
+FeedbackPriority = Literal["high", "medium", "low"]
+
+
+class FeedbackColumnCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=32)
+    priority: FeedbackPriority = "medium"
+
+
+class FeedbackPriorityUpdate(BaseModel):
+    priority: FeedbackPriority
+
+
+class FeedbackDuplicateUpdate(BaseModel):
+    target_id: UUID | None
+
+
+class FeedbackCommentCreate(BaseModel):
+    content: str = Field(min_length=1, max_length=2000)
+
+
+class FeedbackRevision(BaseModel):
+    title: str = Field(min_length=2, max_length=200)
+    content: str = Field(min_length=5, max_length=5000)
+    image_urls: list[str] | None = Field(default=None, max_length=5)

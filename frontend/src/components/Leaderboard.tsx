@@ -1,9 +1,11 @@
+import { useMotionProfile } from '../utils/motion';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Trophy, Crown, Zap, CalendarCheck } from 'lucide-react';
-import { apiClient } from '../api/client';
+import { sharedGet } from '../utils/sharedGet';
 import { UserAvatar } from './UserAvatar';
 import { InlineErrorState } from './InlineErrorState';
+import './Leaderboard.css';
 
 interface Row {
   rank: number;
@@ -21,7 +23,7 @@ interface Row {
 type Tab = 'total' | 'early' | 'active';
 
 const TABS: { key: Tab; label: string; icon: React.ReactNode; desc: string }[] = [
-  { key: 'total', label: '签到榜', icon: <CalendarCheck className="w-3.5 h-3.5" />, desc: '累计签到天数排名' },
+  { key: 'total', label: '签到榜', icon: <CalendarCheck className="w-3.5 h-3.5" />, desc: '按当前连续签到天数排名' },
   { key: 'early', label: '抢早签', icon: <Zap className="w-3.5 h-3.5" />, desc: '今日最早打卡的五位' },
   { key: 'active', label: '活跃榜', icon: <Crown className="w-3.5 h-3.5" />, desc: '近 7 天综合活跃度' },
 ];
@@ -33,7 +35,8 @@ const MEDAL = [
   'bg-gradient-to-br from-orange-300 to-orange-500 text-slate-900',
 ];
 
-const LeaderboardInner: React.FC<{ onSelectUser?: (username: string) => void }> = ({ onSelectUser }) => {
+const LeaderboardInner: React.FC<{ onSelectUser?: (username: string) => void; showHeading?: boolean }> = ({ onSelectUser, showHeading = true }) => {
+  const motionProfile = useMotionProfile();
   const [tab, setTab] = useState<Tab>('total');
   const [data, setData] = useState<Record<Tab, Row[]>>({ total: [], early: [], active: [] });
   const [loading, setLoading] = useState(true);
@@ -43,14 +46,15 @@ const LeaderboardInner: React.FC<{ onSelectUser?: (username: string) => void }> 
   useEffect(() => {
     let alive = true;
     (async () => {
+      setLoading(true);
       setLoadError(false);
       try {
-        const res = await apiClient.get('/stats/leaderboards');
+        const payload = await sharedGet<any>('/stats/leaderboards', 30_000);
         if (!alive) return;
         setData({
-          total: res.data?.total || [],
-          early: res.data?.early || [],
-          active: res.data?.active || [],
+          total: payload?.total || [],
+          early: payload?.early || [],
+          active: payload?.active || [],
         });
       } catch {
         // 接口失败不能伪装成「没人上榜」
@@ -99,39 +103,40 @@ const LeaderboardInner: React.FC<{ onSelectUser?: (username: string) => void }> 
   const rows = data[tab];
 
   return (
-    <div className="p-5 rounded-3xl surface border border-wb-border-subtle shadow-card space-y-3 transition-all duration-200 hover:shadow-lg">
-      <div className="flex items-center gap-2 pb-2 border-b border-wb-border-subtle">
+    <div className="space-y-3 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-3.5 shadow-2xs">
+      {showHeading && <div className="flex items-center gap-2 pb-2 border-b border-wb-border-subtle">
         <Trophy className="w-4 h-4 text-wb-text-primary" />
         <h3 className="text-sm font-bold text-wb-text-primary tracking-wide">社区榜单</h3>
-      </div>
+      </div>}
 
       {/* 三个榜单切换：与「全部发现 / 关注动态」同一套胶囊 + 滑块 */}
-      <div ref={tabsRef} className="relative flex items-center gap-1.5 p-1 rounded-capsule frost shrink-0">
+      <div ref={tabsRef} role="group" aria-label="社区榜单类型" className="leaderboard-tabs relative flex items-center gap-1.5 p-1 rounded-capsule frost shrink-0">
         {thumb && (
           <motion.div
             aria-hidden="true"
-            className="absolute top-1 bottom-1 left-0 rounded-capsule bg-wb-text-primary shadow-sm pointer-events-none"
+            className="wb-lens wb-lens-ink absolute top-1 bottom-1 left-0 rounded-capsule bg-wb-text-primary shadow-sm pointer-events-none"
             initial={false}
             animate={{ x: thumb.x, width: thumb.width }}
-            transition={{ type: 'spring', stiffness: 480, damping: 38, mass: 0.9 }}
-          />
+            transition={motionProfile.spring({ type: 'spring', stiffness: 480, damping: 38, mass: 0.9 })}
+          >
+            {motionProfile.lively && <span key={tab} className="wb-glint" />}
+          </motion.div>
         )}
         {TABS.map((t) => (
           <button
             key={t.key}
             type="button"
-            role="tab"
-            aria-selected={tab === t.key}
+            aria-pressed={tab === t.key}
             data-tab={t.key}
             onClick={() => setTab(t.key)}
-            className={`wb-pressable relative z-10 flex-1 h-9 px-3 rounded-capsule text-xs font-semibold transition-colors duration-200 whitespace-nowrap select-none inline-flex items-center justify-center gap-1.5 ${
+            className={`leaderboard-tab wb-pressable relative z-10 flex-1 min-w-0 h-9 rounded-capsule text-xs font-semibold transition-colors duration-200 whitespace-nowrap select-none inline-flex items-center justify-center gap-1.5 ${
               tab === t.key
                 ? 'text-wb-bg-page'
                 : 'text-wb-text-secondary hover:text-wb-text-primary'
             }`}
           >
-            {t.icon}
-            {t.label}
+            <span className="leaderboard-tab-icon flex shrink-0 items-center justify-center">{t.icon}</span>
+            <span className="leaderboard-tab-label whitespace-nowrap">{t.label}</span>
           </button>
         ))}
       </div>
@@ -172,7 +177,7 @@ const LeaderboardInner: React.FC<{ onSelectUser?: (username: string) => void }> 
                   <span className="text-xs font-semibold text-wb-text-primary truncate group-hover:underline">
                     {row.nickname || row.username}
                   </span>
-                  <span className="text-3xs px-1 py-0.2 rounded bg-wb-brand/10 text-wb-brand shrink-0">
+                  <span className="min-w-0 max-w-[55%] truncate rounded bg-wb-brand/10 px-1 py-0.5 text-3xs text-wb-brand">
                     {row.title}
                   </span>
                 </div>
@@ -188,3 +193,15 @@ const LeaderboardInner: React.FC<{ onSelectUser?: (username: string) => void }> 
 
 // 父级重渲染时不跟着重算，避免榜单 tab 与高亮闪烁
 export const Leaderboard = React.memo(LeaderboardInner);
+
+export function LeaderboardDisclosure({ className, onSelectUser }: { className: string; onSelectUser?: (username: string) => void }) {
+  const [opened, setOpened] = useState(false);
+  return (
+    <details className={className} onToggle={(event) => { if (event.currentTarget.open) setOpened(true); }}>
+      <summary className="cursor-pointer rounded-xl border border-wb-border-subtle bg-wb-bg-surface px-3.5 py-2.5 text-sm font-semibold text-wb-text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-wb-brand">
+        社区榜单
+      </summary>
+      {opened && <div className="mt-2"><Leaderboard showHeading={false} onSelectUser={onSelectUser} /></div>}
+    </details>
+  );
+}

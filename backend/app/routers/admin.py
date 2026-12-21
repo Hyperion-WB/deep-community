@@ -2,19 +2,20 @@ import secrets
 import uuid
 import asyncio
 from app.core.config import settings
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from typing import List, Optional
 import json
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, UploadFile, File
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc, delete, update, or_, func, text
+from sqlalchemy import case, select, desc, delete, update, or_, func, text, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import selectinload
 from app.core.database import get_db, get_redis
+from app.core.cache import invalidate_cache_pattern, invalidate_engagement, invalidate_posts_cache
 from app.core.security import verify_password, verify_password_async, get_password_hash_async
 import logging
-from app.core.timezone import utc_now
+from app.core.timezone import SITE_TZ, format_utc_iso, utc_now
 from app.models.system import Report, SiteAnnouncement, AdminAuditLog, SensitiveWord, Notification, SystemSetting
 from app.models.comment import Comment
 from app.models.post import Post, PostEdit, PostImage, Like, Collection, PostSeries, SeriesItem
@@ -32,6 +33,7 @@ from app.services.user_deletion import (
     purge_user_data,
     request_user_deletion,
     restore_user,
+    plan_restore, invalidate_restored_content,
 )
 
 logger = logging.getLogger(__name__)
@@ -73,6 +75,60 @@ def write_admin_audit(
         reason=f"[{action}] {detail}"[:2000],
         ip_address=client_ip[:45]
     ))
+
+AUDIT_LABELS = {
+    "resolve_report": "举报处置", "announcement_publish": "发布公告", "announcement_toggle": "切换公告状态",
+    "announcement_delete": "删除公告", "role_change": "调整角色", "status_change": "调整账号状态",
+    "level_change": "调整等级", "update_settings": "更新站点设置", "delete_user": "删除账号",
+    "restore_user": "恢复账号", "reset_password": "重置密码", "reset_avatar": "重置头像",
+    "reset_nickname": "重置昵称", "create_achievement": "创建成就", "delete_achievement": "删除成就",
+    "grant_achievement": "颁发成就", "set_title": "调整头衔",
+}
+
+
+@router.get("/operation-log")
+async def operation_log(
+    response: Response, action: str = Query("", max_length=48), operator: str = Query("", max_length=64),
+    day_from: date | None = None, day_until: date | None = None, before_id: int | None = Query(None, ge=1),
+    size: int = Query(20, ge=1, le=50), admin: User = Depends(get_current_root_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    # 只能投影白名单类型；不把原始原因、被操作人、评论或网络信息送到浏览器。
+    response.headers["Cache-Control"] = "private, no-store"
+    labels = {**AUDIT_LABELS, "restricted": "受限操作", "other": "其他操作"}
+    if action and action not in labels:
+        raise HTTPException(422, "请选择已有的操作类型")
+    if day_from and day_until and day_from > day_until:
+        raise HTTPException(422, "开始日期不能晚于结束日期")
+    log = AdminAuditLog
+    kind = case((log.target_comment_id.is_not(None), "restricted"),
+                *((func.substr(log.reason, 1, len(key) + 2) == f"[{key}]", key) for key in AUDIT_LABELS),
+                else_="other")
+    query = (select(log.id, log.created_at, kind.label("action"), User.username.label("operator"))
+             .outerjoin(User, log.admin_id == User.id))
+    if action:
+        query = query.where(kind == action)
+    if name := operator.strip().lstrip("@"):
+        query = query.where(User.username.icontains(name, autoescape=True))
+    try:
+        if day_from:
+            start = datetime.combine(day_from, datetime.min.time(), SITE_TZ)
+            query = query.where(log.created_at >= start.astimezone(timezone.utc))
+        if day_until:
+            end = datetime.combine(day_until + timedelta(days=1), datetime.min.time(), SITE_TZ)
+            query = query.where(log.created_at < end.astimezone(timezone.utc))
+    except (ValueError, OverflowError):
+        raise HTTPException(422, "日期超出范围")
+    if before_id:
+        stamp = await db.scalar(select(log.created_at).where(log.id == before_id))
+        if not stamp:
+            raise HTTPException(409, "日志已变化，请重新筛选")
+        query = query.where(tuple_(log.created_at, log.id) < tuple_(stamp, before_id))
+    rows = (await db.execute(query.order_by(log.created_at.desc(), log.id.desc()).limit(size + 1))).all()
+    return {"items": [{"id": str(row.id), "operator": row.operator, "action": row.action,
+                       "created_at": format_utc_iso(row.created_at)} for row in rows[:size]],
+            "has_more": len(rows) > size, "labels": labels}
+
 
 # ---------- 前台用户举报 ----------
 @router.post("/reports")
@@ -211,7 +267,7 @@ async def resolve_report(
     if action not in {"block_target", "reject"}:
         raise HTTPException(status_code=400, detail="无效的处置动作，仅支持 block_target / reject")
 
-    q = select(Report).where(Report.id == report_id)
+    q = select(Report).where(Report.id == report_id).with_for_update()
     report = (await db.execute(q)).scalar_one_or_none()
     if not report:
         raise HTTPException(status_code=404, detail="举报记录不存在")
@@ -225,46 +281,55 @@ async def resolve_report(
 
     target_author_id: Optional[uuid.UUID] = None
     target_desc = ""
+    removed_post_id: Optional[uuid.UUID] = None
+    removed_comment_post_id: Optional[uuid.UUID] = None
+    comment_post_is_news = False
 
-    # 通知跳转用的目标 ID：评论举报必须指向所属帖子，否则抽屉点击会按帖子 ID 查评论 UUID 而 404
+    # 评论举报跳到所属帖子；目标已经下架时仍允许标记举报已处理。
     notify_target_id = report.target_id
-
     if action == "block_target":
-        # 先落状态再扣经验：deduct_user_experience 内部会 commit，
-        # 若先扣分后置状态、最终提交失败，重试时会因幂等放行而重复删帖+重复扣 50 经验
         report.status = "resolved"
         report.resolved_by = admin.id
         report.resolve_note = note
-
         if report.target_type == "post":
-            post_q = select(Post).where(Post.id == report.target_id)
-            post = (await db.execute(post_q)).scalar_one_or_none()
-            if post:
+            post = await db.scalar(select(Post).where(Post.id == report.target_id).with_for_update())
+            if post and post.status == "published":
                 post.status = "deleted"
+                removed_post_id = post.id
                 target_author_id = post.author_id
-                target_desc = f"文章《{(post.title or '')[:20]}》"
-                # 扣除作者 50 经验惩罚并重算等级（经验服务只 flush，随下方统一 commit 一并提交）
-                author_q = select(User).where(User.id == post.author_id)
-                author = (await db.execute(author_q)).scalar_one_or_none()
+                title = (post.title or "")[:20]
+                target_desc = f"文章《{title}》"
+                author = await db.scalar(select(User).where(User.id == post.author_id).with_for_update())
                 if author:
-                    await deduct_user_experience(author, 50, db, reason=f"违规文章《{post.title[:20]}》被管理下架封禁")
+                    await deduct_user_experience(author, 50, db, reason=f"违规文章《{title}》被管理下架封禁")
         elif report.target_type == "comment":
-            c_q = select(Comment).where(Comment.id == report.target_id)
-            comment = (await db.execute(c_q)).scalar_one_or_none()
-            if comment:
+            comment = await db.scalar(select(Comment).where(Comment.id == report.target_id).with_for_update())
+            if comment and comment.post_id:
+                notify_target_id = comment.post_id
+            if comment and comment.status == "visible":
                 comment.status = "blocked"
-                # 问答广场：回答被违规下架时扣回已发放的采纳奖励
                 from app.services.qa_service import clawback_answer
-                await clawback_answer(db, comment.id)
+
+                # 同一个事务内扣回采纳奖励，不提前释放举报及目标行锁。
+                await clawback_answer(db, comment.id, commit=False)
                 target_author_id = comment.author_id
                 target_desc = "评论"
-                # 计数一致性：封禁评论同步扣减帖子评论计数（与 delete_comment 行为对齐）
                 if comment.post_id:
-                    await db.execute(
-                        update(Post).where(Post.id == comment.post_id, Post.comment_count > 0)
-                        .values(comment_count=Post.comment_count - 1)
+                    stmt = (
+                        update(Post).where(Post.id == comment.post_id)
+                        .values(
+                            comment_count=func.greatest(Post.comment_count - 1, 0),
+                            accepted_comment_id=case(
+                                (Post.accepted_comment_id == comment.id, None),
+                                else_=Post.accepted_comment_id,
+                            ),
+                        )
+                        .returning(Post.id, Post.post_type)
                     )
-                    notify_target_id = comment.post_id
+                    parent = (await db.execute(stmt)).first()
+                    if parent:
+                        removed_comment_post_id, parent_type = parent
+                        comment_post_is_news = parent_type == "news"
         else:
             raise HTTPException(status_code=400, detail="不支持的举报目标类型")
     else:
@@ -288,7 +353,10 @@ async def resolve_report(
 
     # 处置结果回执给举报人：此前后台点完处置，举报人永远收不到任何结论
     if report.reporter_id and report.reporter_id != admin.id:
-        result_desc = "已核实违规并下架处理" if action == "block_target" else "经核实未发现违规，举报已驳回"
+        if action == "block_target":
+            result_desc = "已核实违规并下架处理" if target_author_id else "目标已不可见，举报已处理"
+        else:
+            result_desc = "经核实未发现违规，举报已驳回"
         db.add(Notification(
             receiver_id=report.reporter_id,
             sender_id=admin.id,
@@ -301,8 +369,18 @@ async def resolve_report(
     # reject 时 target_author_id 为空，用举报人作为审计对象，避免记成管理员自己
     write_admin_audit(db, admin, "resolve_report", target_author_id or report.reporter_id,
                       f"report#{report.id} action={action} note={note}", request)
+    result_status = report.status
     await db.commit()
-    return {"message": "处置完毕", "status": report.status}
+    if removed_post_id is not None:
+        await invalidate_posts_cache()
+        await invalidate_cache_pattern(f"cache:post:{removed_post_id}:*")
+    elif removed_comment_post_id is not None:
+        from app.routers.comments import _invalidate_post_comments
+
+        await _invalidate_post_comments(removed_comment_post_id)
+        await invalidate_engagement(removed_comment_post_id, comment=True, news=comment_post_is_news)
+        await invalidate_cache_pattern(f"cache:post:{removed_comment_post_id}:*")
+    return {"message": "处置完毕", "status": result_status}
 
 # ---------- 匿名身份穿透审计 (极其严谨，必须留痕) ----------
 @router.get("/audit/comment/{comment_id}")
@@ -414,9 +492,8 @@ async def toggle_announcement(
         is_active=final_is_active
     )
     db.add(ann)
-    await db.commit()
-    await db.refresh(ann)
-    # 发布公告属高危运营操作，补审计留痕
+    await db.flush()
+    # 发布公告与审计同一事务提交；flush 已取得公告 ID。
     write_admin_audit(db, admin, "announcement_publish", admin.id,
                       f"发布全站公告 #{ann.id}: {(ann.title or ann.content)[:40]}", request)
     await db.commit()
@@ -491,33 +568,34 @@ async def get_active_announcement(db: AsyncSession = Depends(get_db)):
 # ---------- 极客成员管理与角色任免 ----------
 @router.get("/users", response_model=List[UserAdminListItem])
 async def list_users(
-    search: Optional[str] = None,
+    search: Optional[str] = Query(None, max_length=100),
     role: Optional[str] = None,
     status: Optional[str] = None,
-    limit: int = 50,
-    offset: int = 0,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
     admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db)
 ):
     query = select(User)
+    see_email = admin.role == "super_admin"
+    search = (search or "").strip()
     if search:
-        query = query.where(
-            (User.username.ilike(f"%{search}%")) |
-            (User.nickname.ilike(f"%{search}%")) |
-            (User.email.ilike(f"%{search}%"))
-        )
+        matching = [User.username.icontains(search, autoescape=True),
+                    User.nickname.icontains(search, autoescape=True)]
+        if see_email:
+            matching.append(User.email.icontains(search, autoescape=True))
+        query = query.where(or_(*matching))
 
     if role:
         query = query.where(User.role == role)
     if status:
         query = query.where(User.status == status)
-    query = query.order_by(User.created_at.desc()).offset(offset).limit(limit)
+    query = query.order_by(User.created_at.desc(), User.id.desc()).offset(offset).limit(limit)
     res = await db.execute(query)
     users = res.scalars().all()
 
     # 邮箱属于个人隐私：管理后台默认脱敏，仅超级管理员本人可见完整地址。
     # 版主/审计员同样需要这份列表做治理，但没有必要看到用户邮箱。
-    see_email = admin.role == "super_admin"
     return [
         {
             "id": u.id,
@@ -665,47 +743,63 @@ async def update_user_level(
     }
 
 # ---------- 社区全局运行规则与经验配置 ----------
+_GOVERNANCE_SETTING_KEYS = frozenset({
+    "daily_post_limit", "daily_exp_limit", "post_exp_reward", "checkin_times_per_day",
+})
+
+
+def _governance_setting_value(key: str, value: object) -> str:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise HTTPException(status_code=400, detail=f"配置项 {key} 必须为有效整数")
+    try:
+        number = int(value)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"配置项 {key} 必须为有效整数") from None
+    if not 0 <= number <= 2_147_483_647:
+        raise HTTPException(status_code=400, detail=f"配置项 {key} 必须为 0 至 2147483647 的整数")
+    return str(number)
+
+
 @router.get("/settings")
 async def get_system_settings(
     admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db)
 ):
-    q = select(SystemSetting).order_by(SystemSetting.key.asc())
-    res = await db.execute(q)
-    return res.scalars().all()
+    query = (select(SystemSetting.key, SystemSetting.value)
+             .where(SystemSetting.key.in_(sorted(_GOVERNANCE_SETTING_KEYS)))
+             .order_by(SystemSetting.key.asc()))
+    result = []
+    for key, value in (await db.execute(query)).all():
+        try:
+            result.append({"key": key, "value": _governance_setting_value(key, value)})
+        except HTTPException:
+            # 旧配置若异常，使用界面默认值；绝不把非数字原样发送。
+            continue
+    return result
+
 
 @router.put("/settings")
 async def update_system_settings(
-    payload: dict[str, str],
+    payload: dict[str, object],
     request: Request,
     super_admin: User = Depends(get_current_root_admin),
     db: AsyncSession = Depends(get_db)
 ):
-    """
-    配置社区核心规则与经验上限（仅限超级管理员）
-    支持: daily_post_limit, daily_exp_limit, post_exp_reward 等
-    """
-    allowed_keys = {"daily_post_limit", "daily_exp_limit", "post_exp_reward", "checkin_times_per_day"}
-    for k, v in payload.items():
-        if k in allowed_keys:
-            try:
-                int_v = int(v)
-                if int_v < 0:
-                    raise HTTPException(status_code=400, detail=f"配置项 {k} 的数值不能小于 0")
-            except ValueError:
-                raise HTTPException(status_code=400, detail=f"配置项 {k} 必须为有效整数")
-
-            q = select(SystemSetting).where(SystemSetting.key == k)
-            st = (await db.execute(q)).scalar_one_or_none()
-            if st:
-                st.value = str(v)
-                st.updated_at = utc_now()
-            else:
-                db.add(SystemSetting(key=k, value=str(v)))
-
-    write_admin_audit(db, super_admin, "update_settings", None,
-                      f"配置变更: {payload}", request)
-    await db.commit()
+    """只处理治理页面的数值字段；忽略旧客户端附带的其他配置。"""
+    values = {
+        key: _governance_setting_value(key, value)
+        for key, value in payload.items() if key in _GOVERNANCE_SETTING_KEYS
+    }
+    if values:
+        for key, value in sorted(values.items()):
+            statement = pg_insert(SystemSetting).values(key=key, value=value, updated_at=utc_now())
+            await db.execute(statement.on_conflict_do_update(
+                index_elements=[SystemSetting.key],
+                set_={"value": statement.excluded.value, "updated_at": statement.excluded.updated_at},
+            ))
+        write_admin_audit(db, super_admin, "update_settings", None,
+                          f"配置变更: {values}", request)
+        await db.commit()
     return {"message": "社区规则与经验限制配置已成功更新！"}
 
 # ---------- 对象存储 (Cloudflare R2 / S3) 状态诊断与测试 ----------
@@ -798,6 +892,15 @@ async def delete_user_and_all_data(
     }
 
 
+@router.get("/users/{target_user_id}/restore-preview")
+async def preview_restore(target_user_id: uuid.UUID, super_admin: User = Depends(get_current_root_admin),
+                          db: AsyncSession = Depends(get_db)):
+    target = await db.get(User, target_user_id)
+    if not target or target.status not in (STATUS_DELETING, "deactivated"):
+        raise HTTPException(409, "账号不在可恢复状态，请刷新用户列表")
+    return await plan_restore(db, target.id)
+
+
 @router.post("/users/{target_user_id}/restore")
 async def restore_deleted_user(
     target_user_id: uuid.UUID,
@@ -805,17 +908,18 @@ async def restore_deleted_user(
     super_admin: User = Depends(get_current_root_admin),
     db: AsyncSession = Depends(get_db)
 ):
-    """超级管理员一键恢复：还原账号状态、内容可见性与绑定关系。"""
-    target = (await db.execute(select(User).where(User.id == target_user_id))).scalar_one_or_none()
+    target = await db.scalar(select(User).where(User.id == target_user_id).with_for_update().execution_options(populate_existing=True))
     if not target:
         raise HTTPException(status_code=404, detail="目标用户不存在")
     if target.status not in (STATUS_DELETING, "deactivated"):
         raise HTTPException(status_code=400, detail="该账号不在注销状态，无需恢复")
 
-    await restore_user(db, target)
-    write_admin_audit(db, super_admin, "restore_user", target.id, f"恢复账号 @{target.username}", request)
+    counts = await restore_user(db, target)
+    summary = f"公开 {counts['published']} 篇、保留定时 {counts['scheduled']} 篇、转入草稿 {counts['draft']} 篇"
+    write_admin_audit(db, super_admin, "restore_user", target.id, f"恢复账号 @{target.username}：{summary}", request)
     await db.commit()
-    return {"success": True, "message": f"用户 @{target.username} 已恢复，其内容重新可见"}
+    await invalidate_restored_content()
+    return {"success": True, "counts": counts, "message": f"已恢复 @{target.username}：{summary}"}
 
 
 class ReviewResolvePayload(BaseModel):
@@ -824,8 +928,8 @@ class ReviewResolvePayload(BaseModel):
 
 @router.get("/sensitive-reviews")
 async def list_sensitive_reviews(
-    status: str = "pending",
-    admin: User = Depends(get_current_super_admin),
+    status: str = Query("pending", pattern=r"^(pending|resolved|dismissed)$"),
+    admin: User = Depends(get_current_root_admin),
     db: AsyncSession = Depends(get_db),
 ):
     """敏感词打回待审队列（仅超级管理员）。"""
@@ -842,19 +946,23 @@ async def list_sensitive_reviews(
 async def resolve_sensitive_review(
     review_id: int,
     payload: ReviewResolvePayload,
-    admin: User = Depends(get_current_super_admin),
+    admin: User = Depends(get_current_root_admin),
     db: AsyncSession = Depends(get_db),
 ):
     """标记待审记录已处理 / 判定为误伤（不自动放行文章，作者需修改后重新发布）。"""
-    await db.execute(text(
+    updated = await db.scalar(text(
         "UPDATE sensitive_review_queue SET status = :s, resolved_by = :u, resolved_at = now() "
-        "WHERE id = :i"
+        "WHERE id = :i AND status = 'pending' RETURNING id"
     ), {"s": payload.status, "u": str(admin.id), "i": review_id})
+    if updated is None:
+        existing = await db.scalar(text("SELECT id FROM sensitive_review_queue WHERE id = :i"), {"i": review_id})
+        if existing is None:
+            raise HTTPException(status_code=404, detail="复审记录不存在")
+        raise HTTPException(status_code=409, detail="该记录已处理，请刷新队列")
     await db.commit()
     return {"ok": True}
 
 
-# 超管重置用户口令后使用的统一初始口令
 # 管理员重置后额外发放的昵称修改额度上限：避免反复点重置刷出无限次修改
 NICKNAME_EXTRA_QUOTA_CAP = 3
 

@@ -1,5 +1,8 @@
-import React, { useEffect, useState, useRef } from 'react';
+import { useDisclosureMotion, useEntryMotion } from '../../hooks/useInteractionMotion';
+import { useMotionProfile } from '../../utils/motion';
+import React, { useEffect, useState, useRef, useMemo } from 'react';
 import { useImageDrop, DROP_HINT_CLASS } from '../../hooks/useImageDrop';
+import { prefetchComments, writeCommentCache, invalidateCommentCache } from '../../utils/commentCache';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -23,9 +26,9 @@ import { apiClient } from '../../api/client';
 import type { CommentItem, UserProfile } from '../../types';
 import { UserAvatar } from '../../components/UserAvatar';
 import { LevelBadge } from '../../components/LevelBadge';
-import { DesktopPetBadge } from '../../components/MedalIcon';
 import { ReactionPicker, type ReactionCounts } from '../../components/ReactionPicker';
 import { EmojiStickerPanel } from '../../components/EmojiStickerPanel';
+import { renderPlainTextLinks } from '../../components/ExternalLinkModal';
 import { CommentMedia } from '../../components/CommentMedia';
 import { EmptyState } from '../../components/EmptyState';
 import { useToast } from '../../components/Toast';
@@ -33,8 +36,8 @@ import { useConfirm } from '../../components/ConfirmModal';
 import { MentionTextarea } from '../../components/MentionTextarea';
 import { ImageLightbox } from '../../components/ImageLightbox';
 import { formatEast8Time } from '../../utils/format';
-import { registerEsc } from '../../utils/overlay';
-
+import { PresenceLayer } from '../../components/PresenceLayer';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 export type CommentFontSize = 'sm' | 'base' | 'lg';
 
 interface Props {
@@ -84,26 +87,32 @@ const ExpandableCommentContent: React.FC<{
   content: string;
   maxChars?: number;
   className?: string;
-}> = ({ content, maxChars = 160, className = '' }) => {
+  /** 从通知/深链定位到这条评论时自动展开，避免用户还要再点一次「展开全文」 */
+  forceExpanded?: boolean;
+}> = ({ content, maxChars = 160, className = '', forceExpanded = false }) => {
   const [expanded, setExpanded] = useState(false);
+  const measureText = useDisclosureMotion(expanded);
+  useEffect(() => { if (forceExpanded) setExpanded(true); }, [forceExpanded]);
   const isLong = content.length > maxChars || (content.match(/\n/g) || []).length >= 3;
 
-  if (!isLong) {
-    return <p className={`leading-relaxed whitespace-pre-wrap ${className}`}>{formatMentions(content)}</p>;
-  }
+  const visibleEnd = isLong && !expanded ? content.slice(0, maxChars).trimEnd().length : content.length;
+  const renderedContent = renderPlainTextLinks(content, formatMentions, visibleEnd);
 
-  const displayText = expanded ? content : content.slice(0, maxChars).trim();
+  if (!isLong) {
+    return <p className={`leading-relaxed whitespace-pre-wrap break-words ${className}`}>{renderedContent}</p>;
+  }
 
   return (
     <div className={className}>
-      <span className="leading-relaxed whitespace-pre-wrap">
-        {formatMentions(displayText)}
+      <span className="leading-relaxed whitespace-pre-wrap break-words">
+        {renderedContent}
         {!expanded && '...'}
       </span>
       <button
         type="button"
         onClick={(e) => {
           e.stopPropagation();
+          measureText(e.currentTarget.parentElement);
           setExpanded(!expanded);
         }}
         className="inline-flex items-center gap-0.5 text-wb-brand font-medium hover:underline ml-1.5 text-2xs select-none cursor-pointer"
@@ -136,6 +145,7 @@ export const CommentDrawer: React.FC<Props> = ({
   qaSelectedIds = [],
   onToggleQaAnswer,
 }) => {
+  const motionProfile = useMotionProfile();
   const toast = useToast();
   const confirm = useConfirm();
 
@@ -153,30 +163,21 @@ export const CommentDrawer: React.FC<Props> = ({
   const [commentPage, setCommentPage] = useState(1);
   const [hasMoreComments, setHasMoreComments] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [commentFloorById, setCommentFloorById] = useState<Record<string, number>>({});
+  const nextCommentFloorRef = useRef(1);
   // 评论深链定位：短暂高亮目标评论
   const [highlightedCommentId, setHighlightedCommentId] = useState<string | null>(null);
-  const handledTargetRef = useRef<string>('');
-  const scheduledTargetRef = useRef<string>('');
-  const targetSearchPagesRef = useRef(0);
+  const [located, setLocated] = useState<{ rootId: string; commentId: string; partial: boolean } | null>(null);
+  const handledTargetRef = useRef('');
+  const injectedRef = useRef<{ rootId: string; replyId?: string } | null>(null);
+  const threadLoadRef = useRef(new Set<string>());
+  const loadedPageKeyRef = useRef("");
   const loadMoreReqIdRef = useRef(0);
-  const lastFocusSeqRef = useRef(focusSeq);
-  // 定位相关定时器：只在整个组件卸载时统一清理。
-  // 之前把 cleanup 挂在定位 effect 上，依赖一变就把任务取消、标记已处理，
-  // 结果高亮永远不出现；这里改成独立的卸载清理。
-  const locateTimerRef = useRef<number | null>(null);
-  const locateRetryRef = useRef<number | null>(null);
-  const highlightTimerRef = useRef<number | null>(null);
-  useEffect(
-    () => () => {
-      if (locateTimerRef.current) window.clearTimeout(locateTimerRef.current);
-      if (locateRetryRef.current) window.clearTimeout(locateRetryRef.current);
-      if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
-    },
-    []
-  );
   const [commentSort, setCommentSort] = useState<'featured' | 'latest' | 'hot'>('featured');
   const [authorOnly, setAuthorOnly] = useState<boolean>(false);
   const [expandedReplies, setExpandedReplies] = useState<Record<string, boolean>>({});
+  const measureReplies = useDisclosureMotion(expandedReplies);
+  const { mark: markComment, mount: enterComment } = useEntryMotion(postId);
 
   // 底部吸底主输入框
   // 主评论草稿按文章存进 sessionStorage：切换沉浸模式会卸载/重建评论区，
@@ -221,11 +222,7 @@ export const CommentDrawer: React.FC<Props> = ({
   const [commentReactions, setCommentReactions] = useState<Record<string, ReactionCounts>>({});
   const [commentUserReactions, setCommentUserReactions] = useState<Record<string, string[]>>({});
 
-  // 监听 Esc 快捷键关闭抽屉
-  useEffect(() => {
-    if (!isOpen) return;
-    return registerEsc('comment-drawer', onClose);
-  }, [isOpen, onClose]);
+  const drawerRef = useDialogA11y(isOpen && !embedded, onClose, 100);
 
   // 正文划词「引用到评论」：把引文追加到主输入框并聚焦
   const lastQuoteStampRef = useRef<string>('');
@@ -244,26 +241,51 @@ export const CommentDrawer: React.FC<Props> = ({
   // 打开抽屉（或沉浸模式挂载）时拉取评论第一页
   useEffect(() => {
     if ((!isOpen && !embedded) || !postId) return;
+    const pageKey = `${postId}:${refreshToken}`;
+    if (loadedPageKeyRef.current === pageKey) return;
+    loadedPageKeyRef.current = '';
     // 每次重拉第一页都作废旧的分页请求，避免旧第 2 页追加重叠
     loadMoreReqIdRef.current += 1;
+    setLoadingMore(false);
+    nextCommentFloorRef.current = 1;
+    injectedRef.current = null;
+    const request = new AbortController();
     const fetchComments = async () => {
       setLoading(true);
       setCommentsLoaded(false);
       try {
-        const res = await apiClient.get(`/comments/post/${postId}`, { params: { page: 1, size: 20 } });
-        if (Array.isArray(res.data)) {
+        if (refreshToken === 0) {
+          const page = await prefetchComments(postId);
+          if (request.signal.aborted) return;
+          if (!page) throw new Error('comment page failed');
+          setComments(page.items);
+          setCommentFloorById(Object.fromEntries(page.items.map((comment: CommentItem) => [comment.id, nextCommentFloorRef.current++])));
+          setHasMoreComments(page.hasMore);
+        } else {
+          const res = await apiClient.get<CommentItem[]>(`/comments/post/${postId}`, {
+            params: { page: 1, size: 20 }, signal: request.signal,
+          });
+          if (request.signal.aborted) return;
           setComments(res.data);
-          setCommentPage(1);
-          setHasMoreComments(res.data.length >= 20);
+          setCommentFloorById(Object.fromEntries(res.data.map((comment) => [comment.id, nextCommentFloorRef.current++])));
+          const hasMore = res.headers['x-comments-has-more'] !== undefined
+            ? res.headers['x-comments-has-more'] === '1' : res.data.length >= 20;
+          setHasMoreComments(hasMore);
+          writeCommentCache(postId, 1, 20, res.data, hasMore, Number(res.headers['x-comments-total'] || 0));
         }
+        loadedPageKeyRef.current = pageKey;
+        setCommentPage(1);
       } catch {
-        toast.info('加载讨论失败，请重试');
+        if (!request.signal.aborted) toast.info('加载讨论失败，请重试');
       } finally {
-        setLoading(false);
-        setCommentsLoaded(true);
+        if (!request.signal.aborted) {
+          setLoading(false);
+          setCommentsLoaded(true);
+        }
       }
     };
-    fetchComments();
+    void fetchComments();
+    return () => request.abort();
   }, [isOpen, embedded, postId, refreshToken]);
 
   // 加载更早的评论（分页，不再是一次性只拿 50 条）
@@ -276,99 +298,124 @@ export const CommentDrawer: React.FC<Props> = ({
       const res = await apiClient.get(`/comments/post/${postId}`, { params: { page: next, size: 20 } });
       if (reqId !== loadMoreReqIdRef.current) return;
       if (Array.isArray(res.data)) {
+        const fresh = res.data.filter((comment: CommentItem) => !commentFloorById[comment.id]);
+        if (fresh.length) {
+          setCommentFloorById((prev) => {
+            const next = { ...prev };
+            fresh.forEach((comment: CommentItem) => { next[comment.id] = nextCommentFloorRef.current++; });
+            return next;
+          });
+        }
+        const nextRoots: CommentItem[] = res.data;
         setComments((prev) => {
-          const seen = new Set(prev.map((c) => c.id));
-          return [...prev, ...res.data.filter((c: any) => !seen.has(c.id))];
+          const existing = new Map(prev.map((c) => [c.id, c]));
+          for (const root of nextRoots) {
+            const focused = existing.get(root.id);
+            if (!focused) existing.set(root.id, root);
+            else if (!commentFloorById[root.id] && !expandedReplies[root.id]) {
+              const seen = new Set(root.replies.map((reply) => reply.id));
+              existing.set(root.id, { ...root, replies: [...root.replies, ...focused.replies.filter((reply) => !seen.has(reply.id))] });
+            }
+          }
+          return [...existing.values()];
         });
         setCommentPage(next);
-        setHasMoreComments(res.data.length >= 20);
+        setHasMoreComments(res.headers['x-comments-has-more'] !== undefined ? res.headers['x-comments-has-more'] === '1' : res.data.length >= 20);
       }
     } catch {
       toast.info('加载更多评论失败');
     } finally {
-      setLoadingMore(false);
+      if (reqId === loadMoreReqIdRef.current) setLoadingMore(false);
     }
   };
 
-  // 通知中心重复点击同一条评论时，重置定位标记，允许再次跳转
+  // The loaded preview is enough when it contains the target. Otherwise fetch
+  // just the target and its root, even if the root is on a much later page.
+  const commentsRef = useRef(comments);
+  commentsRef.current = comments;
+  const focusKey = targetCommentId ? `${postId}:${targetCommentId}:${focusSeq}` : '';
   useEffect(() => {
-    if (lastFocusSeqRef.current === focusSeq) return;
-    lastFocusSeqRef.current = focusSeq;
-    handledTargetRef.current = '';
-    scheduledTargetRef.current = '';
-    targetSearchPagesRef.current = 0;
-  }, [focusSeq]);
-
-  // 评论深链定位：从通知中心 / 分享链接带 targetCommentId 进来时，
-  // 找到目标（必要时自动翻页）、展开楼中楼、滚动到可视区并短暂高亮。
-  // 弹出抽屉与沉浸模式共用这套逻辑。
-  useEffect(() => {
-    if (!targetCommentId || (!isOpen && !embedded) || loading || !commentsLoaded) return;
-    if (handledTargetRef.current === targetCommentId) return;
-    // 已经排过一次定位任务就不要重复排；注意这里不能给 effect 加 cleanup
-    // 去 clearTimeout，否则 comments/loading 变化会把任务取消且标记已处理，高亮永远不出现。
-    if (scheduledTargetRef.current === targetCommentId) return;
-
-    let rootId: string | null = null;
-    for (const c of comments) {
-      if (c.id === targetCommentId) { rootId = c.id; break; }
-      if (c.replies?.some((r) => r.id === targetCommentId)) { rootId = c.id; break; }
-    }
-
-    if (!rootId) {
-      if (hasMoreComments && !loadingMore && targetSearchPagesRef.current < 10) {
-        targetSearchPagesRef.current += 1;
-        handleLoadMoreComments();
-      } else if (!loadingMore) {
-        handledTargetRef.current = targetCommentId;
-        scheduledTargetRef.current = targetCommentId;
-        toast.info('该评论可能已被删除，或在更早的记录里');
-      }
-      return;
-    }
-
-    // 目标是楼中楼时，先把所属主楼的回复全部展开
-    setExpandedReplies((prev) => (prev[rootId!] ? prev : { ...prev, [rootId!]: true }));
-    scheduledTargetRef.current = targetCommentId;
-    targetSearchPagesRef.current = 0;
-
-    const locate = (retry: number) => {
-      const el = document.getElementById(`comment-${targetCommentId}`);
-      if (!el) {
-        if (retry > 0) {
-          locateRetryRef.current = window.setTimeout(() => locate(retry - 1), 400);
+    if (!targetCommentId || (!isOpen && !embedded) || !commentsLoaded || handledTargetRef.current === focusKey) return;
+    const controller = new AbortController();
+    const focus = async () => {
+      const previous = injectedRef.current;
+      const loaded = commentsRef.current.find((c) => c.id === targetCommentId || c.replies.some((r) => r.id === targetCommentId));
+      try {
+        const result = loaded ? null : (await apiClient.get<{ root: CommentItem; has_replies: boolean }>(
+          `/comments/post/${postId}/locate/${targetCommentId}`, { signal: controller.signal },
+        )).data;
+        if (controller.signal.aborted) return;
+        const root = loaded ?? result!.root;
+        const reply = root.replies.find((r) => r.id === targetCommentId);
+        if ((root.is_deleted && root.id === targetCommentId) || reply?.is_deleted) {
+          toast.info('该评论已被删除');
+        } else {
+          const newRoot = !commentFloorById[root.id] && !loaded;
+          if (!loaded || (previous && previous.rootId !== root.id)) {
+            setComments((prev) => {
+              let current = prev;
+              if (previous && previous.rootId !== root.id && !expandedReplies[previous.rootId]) {
+                if (!commentFloorById[previous.rootId]) current = current.filter((c) => c.id !== previous.rootId);
+                else if (previous.replyId) {
+                  current = current.map((c) => c.id === previous.rootId
+                    ? { ...c, replies: c.replies.filter((r) => r.id !== previous.replyId) } : c);
+                }
+              }
+              const existing = current.find((c) => c.id === root.id);
+              if (!existing) return [root, ...current];
+              if (!reply || existing.replies.some((r) => r.id === reply.id)) return current;
+              return current.map((c) => c.id === root.id ? { ...c, replies: [...c.replies, reply] } : c);
+            });
+          }
+          if (!loaded) injectedRef.current = { rootId: root.id, replyId: reply?.id };
+          setLocated({ rootId: root.id, commentId: targetCommentId, partial: newRoot ? Boolean(result?.has_replies) : previous?.rootId === root.id && Boolean(located?.partial) });
+          setHighlightedCommentId(targetCommentId);
         }
-        return;
+      } catch (err: any) {
+        if (controller.signal.aborted) return;
+        toast.info(err.response?.status === 404 ? err.response.data?.detail || '该评论当前不可查看' : '评论定位失败，请重试');
       }
-      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      setHighlightedCommentId(targetCommentId);
-      handledTargetRef.current = targetCommentId;
-      if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = window.setTimeout(
-        () => setHighlightedCommentId((cur) => (cur === targetCommentId ? null : cur)),
-        2600
-      );
+      handledTargetRef.current = focusKey;
     };
-    if (locateTimerRef.current) window.clearTimeout(locateTimerRef.current);
-    locateTimerRef.current = window.setTimeout(() => locate(2), 350);
-  }, [targetCommentId, isOpen, embedded, comments, loading, commentsLoaded, hasMoreComments, loadingMore, focusSeq]);
+    void focus();
+    return () => controller.abort();
+  }, [targetCommentId, focusKey, isOpen, embedded, postId, commentsLoaded]);
 
-  // 展开主楼的全部回复：首屏只带 2 条，其余的按需拉取
+  useEffect(() => {
+    if (!highlightedCommentId || !located || (!isOpen && !embedded)) return;
+    const frame = requestAnimationFrame(() => {
+      document.getElementById(`comment-${highlightedCommentId}`)?.scrollIntoView({ block: 'center', behavior: 'instant' });
+    });
+    const timer = window.setTimeout(() => setHighlightedCommentId(null), 2600);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, [located, highlightedCommentId, isOpen, embedded, focusKey]);
+
+  // Only the explicit expand action loads the rest of the thread.
   const loadAllReplies = async (rootId: string) => {
+    if (threadLoadRef.current.has(rootId)) return false;
     const target = comments.find((c) => c.id === rootId);
     const total = target?.reply_total ?? target?.replies.length ?? 0;
-    if (target && target.replies.length >= total) return;
+    if (target && target.replies.length >= total && !(located?.rootId === rootId && located.partial)) return true;
+    threadLoadRef.current.add(rootId);
     try {
-      const res = await apiClient.get(`/comments/${rootId}/replies`);
-      if (Array.isArray(res.data)) {
-        setComments((prev) =>
-          prev.map((c) =>
-            c.id === rootId ? { ...c, replies: res.data, reply_total: res.data.length } : c
-          )
-        );
-      }
+      const res = await apiClient.get<CommentItem[]>(`/comments/${rootId}/replies`);
+      if (!Array.isArray(res.data)) return false;
+      setComments((prev) => prev.map((c) => {
+        if (c.id !== rootId) return c;
+        const focusedReply = located?.rootId === rootId ? c.replies.find((r) => r.id === located.commentId) : undefined;
+        const replies = focusedReply && !res.data.some((r) => r.id === focusedReply.id) ? [...res.data, focusedReply] : res.data;
+        return { ...c, replies, reply_total: replies.length };
+      }));
+      setLocated((prev) => prev?.rootId === rootId ? { ...prev, partial: false } : prev);
+      return true;
     } catch {
       toast.info('加载回复失败，请重试');
+      return false;
+    } finally {
+      threadLoadRef.current.delete(rootId);
     }
   };
 
@@ -392,6 +439,7 @@ export const CommentDrawer: React.FC<Props> = ({
             : { ...c, replies: c.replies?.length ? markDeleted(c.replies) : c.replies }
         );
       setComments((prev) => markDeleted(prev));
+      invalidateCommentCache(postId);
       onCommentCountChange?.(Math.max(0, commentCount - 1));
       toast.success('评论已删除');
     } catch (err: any) {
@@ -406,6 +454,7 @@ export const CommentDrawer: React.FC<Props> = ({
       const res = await apiClient.put(`/comments/${commentId}/featured`);
       const { is_featured } = res.data;
       setComments((prev) => prev.map((c) => (c.id === commentId ? { ...c, is_featured } : c)));
+      invalidateCommentCache(postId);
       toast.info(is_featured ? '已设为精选评论' : '已取消精选');
     } catch (err: any) {
       toast.error(err?.response?.data?.detail || '操作失败');
@@ -421,19 +470,18 @@ export const CommentDrawer: React.FC<Props> = ({
       setComments((prev) =>
         prev.map((c) => ({ ...c, is_accepted: c.id === commentId ? is_accepted : false }))
       );
+      invalidateCommentCache(postId);
       toast.info(is_accepted ? '已采纳为最佳解答' : '已取消采纳');
     } catch (err: any) {
       toast.error(err?.response?.data?.detail || '操作失败');
     }
   };
 
-  const toggleReplies = (commentId: string) => {
-    setExpandedReplies((prev) => {
-      const willExpand = !prev[commentId];
-      // 展开时若本地只有预览的 2 条，先把剩余回复拉回来
-      if (willExpand) void loadAllReplies(commentId);
-      return { ...prev, [commentId]: willExpand };
-    });
+  const toggleReplies = async (commentId: string) => {
+    const willExpand = !expandedReplies[commentId];
+    if (willExpand && !(await loadAllReplies(commentId))) return;
+    measureReplies(document.getElementById('comment-' + commentId)?.querySelector<HTMLElement>('[data-replies]') ?? null);
+    setExpandedReplies((prev) => ({ ...prev, [commentId]: willExpand }));
   };
 
   // 图片上传：粘贴与拖拽共用同一条链路，行为完全一致
@@ -554,6 +602,7 @@ export const CommentDrawer: React.FC<Props> = ({
     }
     // 允许只发一张图/表情
     if (!mainContent.trim() && !mainImage) return;
+
     setMainSubmitting(true);
     try {
       const res = await apiClient.post('/comments', {
@@ -563,7 +612,10 @@ export const CommentDrawer: React.FC<Props> = ({
         ...(mainImage ? { image_url: mainImage.url, image_kind: mainImage.kind } : {}),
       });
       const newComment = res.data;
+      markComment(newComment.id);
+      setCommentFloorById((prev) => ({ ...prev, [newComment.id]: nextCommentFloorRef.current++ }));
       setComments((prev) => [newComment, ...prev]);
+      invalidateCommentCache(postId);
       setMainContent('');
       setMainImage(null);
       onCommentCountChange?.(commentCount + 1);
@@ -579,17 +631,19 @@ export const CommentDrawer: React.FC<Props> = ({
   const handleSendInlineReply = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return onRequireAuth();
-    if (!inlineReplyContent.trim() && !inlineReplyImage) return;
+    if (!inlineReplyId || (!inlineReplyContent.trim() && !inlineReplyImage)) return;
+
     setInlineReplySubmitting(true);
     try {
       const res = await apiClient.post('/comments', {
         post_id: postId,
-        parent_id: inlineReplyParentId,
+        parent_id: inlineReplyId,
         content: inlineReplyContent.trim(),
         is_anonymous: inlineReplyAnonymous,
         ...(inlineReplyImage ? { image_url: inlineReplyImage.url, image_kind: inlineReplyImage.kind } : {}),
       });
       const newReply = res.data;
+      markComment(newReply.id);
       setComments((prev) =>
         prev.map((c) => {
           if (c.id === inlineReplyParentId) {
@@ -601,6 +655,7 @@ export const CommentDrawer: React.FC<Props> = ({
           return c;
         })
       );
+      invalidateCommentCache(postId);
       setInlineReplyId(null);
       setInlineReplyContent('');
       onCommentCountChange?.(commentCount + 1);
@@ -638,6 +693,7 @@ export const CommentDrawer: React.FC<Props> = ({
           return c;
         })
       );
+      invalidateCommentCache(postId);
     } catch {
       toast.info('点赞操作失败');
     } finally {
@@ -659,24 +715,29 @@ export const CommentDrawer: React.FC<Props> = ({
   };
 
   // 排序与筛选
-  const filteredComments = comments
+  const filteredComments = useMemo(() => comments
     .filter((c) => {
+      if (c.id === located?.rootId) return true;
       if (authorOnly && postAuthorUsername) {
         return c.author_username === postAuthorUsername;
       }
       return true;
     })
     .sort((a, b) => {
+      if (located?.rootId && !commentFloorById[located.rootId]) {
+        if (a.id === located.rootId) return -1;
+        if (b.id === located.rootId) return 1;
+      }
       if (commentSort === 'featured') {
         if (a.is_accepted !== b.is_accepted) return a.is_accepted ? -1 : 1;
         if (a.is_featured !== b.is_featured) return a.is_featured ? -1 : 1;
-        return (b.like_count || 0) - (a.like_count || 0);
+        return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
       }
       if (commentSort === 'hot') {
         return (b.like_count || 0) - (a.like_count || 0);
       }
       return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
-    });
+    }), [comments, located?.rootId, authorOnly, postAuthorUsername, commentFloorById, commentSort]);
 
   const renderInlineReplyBox = (cardId: string) => {
     if (inlineReplyId !== cardId) return null;
@@ -708,9 +769,9 @@ export const CommentDrawer: React.FC<Props> = ({
           onChange={(e) => setInlineReplyContent(e.target.value)}
           onPaste={(e) => handlePasteImage(e, setInlineReplyImage, setInlineReplyUploading)}
           onKeyDown={(e) => {
-            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              handleSendInlineReply(e);
+              e.currentTarget.form?.requestSubmit();
             }
           }}
           placeholder={`写下你对 @${inlineReplyTargetAuthor} 的回复... (Ctrl+Enter 发送，可粘贴图片)`}
@@ -809,7 +870,7 @@ export const CommentDrawer: React.FC<Props> = ({
             </label>
           </div>
           <div className="flex items-center gap-2">
-            <span className="text-3xs text-wb-text-muted font-mono hidden sm:inline">Ctrl+Enter</span>
+            <span className="text-3xs text-wb-text-muted font-mono hidden sm:inline">Ctrl+Enter 发送</span>
             <button
               type="submit"
               disabled={inlineReplySubmitting}
@@ -831,13 +892,13 @@ export const CommentDrawer: React.FC<Props> = ({
   const panelBody = (
     <>
             {/* 抽屉头部 */}
-            <div className="p-4 sm:p-5 border-b border-wb-border-subtle flex items-center justify-between shrink-0 bg-wb-bg-surface/60">
-              <div className="flex items-center gap-2.5">
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-wb-border-subtle bg-wb-bg-surface/60 p-3 sm:p-5">
+              <div className="flex min-w-0 items-center gap-2.5">
                 <div className="p-1.5 rounded-xl bg-wb-brand/10 text-wb-brand">
                   <MessageSquare className="w-4 h-4" />
                 </div>
-                <div>
-                  <h2 className="font-bold text-sm text-wb-text-primary flex items-center gap-2">
+                <div className="min-w-0">
+                  <h2 className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm font-bold text-wb-text-primary">
                     <span>讨论与评论中心</span>
                     <span className="text-xs text-wb-text-muted font-normal font-mono">
                       ({commentCount} 条讨论)
@@ -925,10 +986,19 @@ export const CommentDrawer: React.FC<Props> = ({
             </div>
 
             {/* 评论列表区域 */}
-            <div className="flex-1 overflow-y-auto overscroll-contain p-4 space-y-3">
+            <div className="min-h-0 min-w-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3 sm:p-4">
               {loading ? (
-                <div className="py-20 text-center text-xs text-wb-text-muted animate-pulse">
-                  正在同步最新讨论...
+                <div className="space-y-3 py-2" aria-busy="true" aria-label="评论加载中">
+                  {[0, 1, 2, 3].map((i) => (
+                    <div key={i} className="flex gap-2.5">
+                      <div className="wb-skel h-8 w-8 shrink-0 rounded-full" />
+                      <div className="flex-1 space-y-1.5">
+                        <div className="wb-skel h-3 w-24 rounded" />
+                        <div className="wb-skel h-3 w-full rounded" />
+                        <div className="wb-skel h-3 w-2/3 rounded" />
+                      </div>
+                    </div>
+                  ))}
                 </div>
               ) : filteredComments.length === 0 ? (
                 <div className="border border-dashed border-wb-border-subtle rounded-2xl my-6">
@@ -944,6 +1014,7 @@ export const CommentDrawer: React.FC<Props> = ({
                   return (
                     <div
                       key={item.id}
+                      ref={enterComment} data-entry={item.id}
                       id={`comment-${item.id}`}
                       className={`group/comment p-3 rounded-2xl border transition-all space-y-1.5 ${
                         highlightedCommentId === item.id
@@ -969,7 +1040,7 @@ export const CommentDrawer: React.FC<Props> = ({
                       {item.is_deleted ? (
                         <div className="py-1.5 flex items-center gap-1.5 text-xs text-wb-text-muted italic">
                           <span className="text-3xs font-mono px-1 py-0.2 rounded bg-wb-bg-surface border border-wb-border-subtle shrink-0">
-                            #{idx + 1}楼
+                            {commentFloorById[item.id] ? `#${commentFloorById[item.id]}楼` : item.id === located?.rootId ? '通知定位' : `#${idx + 1}楼`}
                           </span>
                           <Trash2 className="w-3.5 h-3.5 opacity-50 shrink-0" />
                           <span>该评论已被删除</span>
@@ -980,7 +1051,7 @@ export const CommentDrawer: React.FC<Props> = ({
                       <div className="flex items-center justify-between text-xs gap-2">
                         <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                           <span className="text-3xs text-wb-text-muted font-mono px-1 py-0.2 rounded bg-wb-bg-surface border border-wb-border-subtle shrink-0">
-                            #{idx + 1}楼
+                            {commentFloorById[item.id] ? `#${commentFloorById[item.id]}楼` : item.id === located?.rootId ? '通知定位' : `#${idx + 1}楼`}
                           </span>
                           {item.is_anonymous ? (
                             <span className="font-semibold text-wb-text-primary flex items-center gap-1 truncate text-xs">
@@ -1001,7 +1072,6 @@ export const CommentDrawer: React.FC<Props> = ({
                                 {item.author_nickname || item.author_username}
                               </span>
                               {item.author_level !== undefined && <LevelBadge level={item.author_level} size="sm" />}
-                              <DesktopPetBadge level={item.author_desktop_pet_badge} />
                             </div>
                           )}
                           {isPostAuthor && !item.is_anonymous && (
@@ -1074,6 +1144,7 @@ export const CommentDrawer: React.FC<Props> = ({
                       <ExpandableCommentContent
                         content={item.content}
                         maxChars={160}
+                        forceExpanded={highlightedCommentId === item.id || targetCommentId === item.id}
                         className={`${commentTextSize} text-wb-text-primary leading-relaxed py-0.5`}
                       />
 
@@ -1131,11 +1202,15 @@ export const CommentDrawer: React.FC<Props> = ({
 
                       {/* 楼中楼：主楼被删也保留完整互动，不锁死跟评 */}
                       {/* 楼中楼回复 */}
-                      {item.replies && item.replies.length > 0 && (
-                        <div className="mt-2 p-2 sm:p-2.5 rounded-xl bg-wb-bg-surface/75 border border-wb-border-subtle/50 space-y-2">
+                      {(item.replies.length > 0 || (located?.rootId === item.id && located.partial)) && (
+                        <div data-replies className="mt-2 p-2 sm:p-2.5 rounded-xl bg-wb-bg-surface/75 border border-wb-border-subtle/50 space-y-2">
                           {(() => {
                             const isExpanded = Boolean(expandedReplies[item.id]);
-                            const visibleReplies = isExpanded ? item.replies : item.replies.slice(0, 2);
+                            const preview = item.replies.slice(0, 2);
+                            const focusReply = located?.rootId === item.id ? item.replies.find((r) => r.id === located.commentId) : undefined;
+                            const visibleReplies = isExpanded ? item.replies : focusReply && !preview.some((r) => r.id === focusReply.id)
+                              ? [focusReply, ...preview] : preview;
+                            const partial = located?.rootId === item.id && located.partial;
       
                             return (
                               <>
@@ -1152,6 +1227,7 @@ export const CommentDrawer: React.FC<Props> = ({
                                   return (
                                     <div
                                       key={reply.id}
+                                      ref={enterComment} data-entry={reply.id}
                                       id={`comment-${reply.id}`}
                                       className={`text-xs space-y-1 rounded-lg transition-all ${
                                         rIdx > 0 ? 'pt-2 border-t border-wb-border-subtle/35' : ''
@@ -1189,7 +1265,6 @@ export const CommentDrawer: React.FC<Props> = ({
                                               {reply.author_level !== undefined && (
                                                 <LevelBadge level={reply.author_level} size="sm" />
                                               )}
-                                              <DesktopPetBadge level={reply.author_desktop_pet_badge} />
                                             </div>
                                           )}
                                           {isReplyAuthorPostAuthor && !reply.is_anonymous && (
@@ -1220,6 +1295,7 @@ export const CommentDrawer: React.FC<Props> = ({
                                       <ExpandableCommentContent
                                         content={reply.content}
                                         maxChars={120}
+                                        forceExpanded={highlightedCommentId === reply.id || targetCommentId === reply.id}
                                         className={`${commentTextSize} text-wb-text-primary leading-normal pl-5`}
                                       />
 
@@ -1268,11 +1344,12 @@ export const CommentDrawer: React.FC<Props> = ({
                                   );
                                 })}
 
-                                {(item.reply_total ?? item.replies.length) > 2 && (
+                                {(partial || isExpanded || (item.reply_total ?? item.replies.length) > 2) && (
                                   <div className="pt-0.5 pl-5">
                                     <button
                                       type="button"
-                                      onClick={() => toggleReplies(item.id)}
+                                      aria-expanded={isExpanded}
+                                      onClick={() => void toggleReplies(item.id)}
                                       className="wb-pressable inline-flex items-center gap-1 text-3xs font-medium text-wb-text-secondary hover:text-wb-text-primary py-0.5 px-2 rounded-md bg-wb-bg-subtle hover:bg-wb-bg-surface border border-wb-border-subtle transition-all cursor-pointer"
                                     >
                                       {isExpanded ? (
@@ -1283,7 +1360,7 @@ export const CommentDrawer: React.FC<Props> = ({
                                       ) : (
                                         <>
                                           <ChevronDown className="w-3 h-3 text-wb-text-muted" />
-                                          <span>展开全部 {item.reply_total ?? item.replies.length} 条回复</span>
+                                          <span>{partial ? '查看跟帖讨论' : `展开全部 ${item.reply_total ?? item.replies.length} 条回复`}</span>
                                         </>
                                       )}
                                     </button>
@@ -1340,12 +1417,12 @@ export const CommentDrawer: React.FC<Props> = ({
                 required={!mainImage}
                 onPaste={(e) => handlePasteImage(e, setMainImage, setMainImageUploading)}
                 onKeyDown={(e) => {
-                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
                     e.preventDefault();
-                    handleSendMainComment(e);
+                    e.currentTarget.form?.requestSubmit();
                   }
                 }}
-                placeholder="真诚交流，输入 @ 可提及站内用户... (Ctrl+Enter 快捷发送)"
+                placeholder="真诚交流，输入 @ 可提及站内用户... (Ctrl+Enter 发送)"
                 className="w-full p-2.5 text-xs bg-wb-bg-subtle border border-wb-border-subtle rounded-xl focus:outline-none focus:border-wb-border-strong text-wb-text-primary resize-none placeholder:text-wb-text-muted transition-colors"
               />
 
@@ -1442,7 +1519,7 @@ export const CommentDrawer: React.FC<Props> = ({
                 </div>
 
                 <div className="flex items-center gap-2">
-                  <span className="text-3xs text-wb-text-muted font-mono hidden sm:inline">Ctrl+Enter</span>
+                  <span className="text-3xs text-wb-text-muted font-mono hidden sm:inline">Ctrl+Enter 发送</span>
                   <button
                     type="submit"
                     disabled={mainSubmitting || (!mainContent.trim() && !mainImage)}
@@ -1474,11 +1551,11 @@ export const CommentDrawer: React.FC<Props> = ({
   return createPortal(
     <AnimatePresence>
       {isOpen && (
-        <motion.div
+        <PresenceLayer ref={drawerRef} tabIndex={-1}
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.2, ease: 'easeOut' }}
+          transition={motionProfile.lively ? motionProfile.mask : motionProfile.tween(0.2, 0.26)}
           data-overlay="1"
           role="dialog"
           aria-modal="true"
@@ -1489,15 +1566,15 @@ export const CommentDrawer: React.FC<Props> = ({
           }}
         >
           <motion.div
-            initial={{ x: '100%' }}
-            animate={{ x: 0 }}
-            exit={{ x: '100%' }}
-            transition={{ duration: 0.26, ease: [0.32, 0.72, 0, 1] }}
-            className="w-full sm:max-w-lg md:max-w-xl lg:max-w-2xl h-full frost-panel flex flex-col will-change-transform bg-wb-bg-elevated dark:bg-slate-900 border-l border-wb-border-subtle shadow-2xl relative"
+            {...(motionProfile.drawerMotion ?? {
+              initial: { x: '100%' }, animate: { x: 0 }, exit: { x: '100%' },
+              transition: motionProfile.drawer,
+            })}
+            className="relative flex h-dvh min-h-0 w-full min-w-0 flex-col overflow-hidden border-l border-wb-border-subtle bg-wb-bg-elevated pb-[env(safe-area-inset-bottom,0px)] frost-panel shadow-2xl will-change-transform dark:bg-slate-900 sm:max-w-lg md:max-w-xl lg:max-w-2xl"
           >
             {panelBody}
           </motion.div>
-        </motion.div>
+        </PresenceLayer>
       )}
       {lightbox}
     </AnimatePresence>,

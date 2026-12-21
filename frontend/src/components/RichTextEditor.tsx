@@ -227,7 +227,14 @@ export default function RichTextEditor({ value, onChange, uploadImage }: Props) 
           if (file) void insertImage(file);
         }} />
         <Tool label="插入表格" icon={<Table />} disabled={state.table} action={() => editor.chain().focus().insertTable({ rows: 3, cols: 3 }).run()} />
-        <EmojiToolbarButton onInsert={(text) => editor.chain().focus().insertContent({ type: 'text', text }).run()} />
+        <EmojiToolbarButton onInsert={(text) => {
+          const sticker = text.match(/^!\[[^\]]*\]\(([^)]+)\)$/);
+          if (sticker) {
+            editor.chain().focus().setImage({ src: sticker[1], alt: '表情' }).run();
+          } else {
+            editor.chain().focus().insertContent({ type: 'text', text }).run();
+          }
+        }} />
         {state.table && (
           <div className="flex flex-wrap gap-1 text-xs" role="group" aria-label="表格操作">
             <Tool label="在下方添加行" icon="加行" action={() => editor.chain().focus().addRowAfter().run()} />

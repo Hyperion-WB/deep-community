@@ -1,3 +1,4 @@
+import { useMotionProfile } from '../utils/motion';
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -113,20 +114,23 @@ export const FollowListModal: React.FC<Props> = ({
     }
   };
 
-  if (!isOpen) return null;
+  const motionProfile = useMotionProfile();
 
   return createPortal(
     <AnimatePresence>
-      <div
+      {isOpen && <motion.div
+        initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+        transition={motionProfile.mask}
         className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
         onClick={(e) => {
           if (e.target === e.currentTarget) onClose();
         }}
       >
         <motion.div
+          transition={motionProfile.panel}
           initial={{ opacity: 0, scale: 0.95, y: 10 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
-          exit={{ opacity: 0, scale: 0.95, y: 10 }}
+          exit={{ opacity: 0, scale: 0.95, y: 10, transition: motionProfile.dismiss }}
           className="w-full max-w-lg bg-wb-bg-surface border border-wb-border-strong rounded-3xl shadow-2xl flex flex-col overflow-hidden max-h-[85vh]"
         >
           {/* 弹窗头部 */}
@@ -137,8 +141,9 @@ export const FollowListModal: React.FC<Props> = ({
               </span>
             </div>
             <button
+              aria-label="关闭关注与粉丝列表" type="button"
               onClick={onClose}
-              className="p-1.5 rounded-full hover:bg-wb-bg-subtle text-wb-text-muted hover:text-wb-text-primary transition-colors"
+              className="wb-icon-action p-1.5 rounded-full hover:bg-wb-bg-subtle text-wb-text-muted hover:text-wb-text-primary transition-colors"
             >
               <X className="w-4 h-4" />
             </button>
@@ -193,12 +198,13 @@ export const FollowListModal: React.FC<Props> = ({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder={`在${activeTab === 'following' ? '关注中' : '粉丝'}中搜索用户名或昵称...`}
-                className="w-full pl-8 pr-4 py-1.5 text-xs bg-wb-bg-subtle rounded-capsule border border-wb-border-subtle text-wb-text-primary placeholder:text-wb-text-muted focus:outline-none focus:border-wb-border-strong"
+                className="w-full min-h-9 pl-8 pr-10 py-1.5 text-xs bg-wb-bg-subtle rounded-capsule border border-wb-border-subtle text-wb-text-primary placeholder:text-wb-text-muted focus:outline-none focus:border-wb-border-strong"
               />
               {searchQuery && (
                 <button
+                  aria-label="清空用户搜索" type="button"
                   onClick={() => setSearchQuery('')}
-                  className="absolute right-3 text-wb-text-muted hover:text-wb-text-primary"
+                  className="wb-icon-action absolute right-0.5 text-wb-text-muted hover:text-wb-text-primary"
                 >
                   <X className="w-3 h-3" />
                 </button>
@@ -320,7 +326,7 @@ export const FollowListModal: React.FC<Props> = ({
             )}
           </div>
         </motion.div>
-      </div>
+      </motion.div>}
     </AnimatePresence>,
     document.body
   );

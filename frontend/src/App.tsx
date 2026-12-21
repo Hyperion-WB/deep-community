@@ -1,7 +1,18 @@
+import { useTrafficView } from './hooks/useTrafficView';
+import { cheer } from './components/desktop-pet/events';
+import { validUndercoverNotice, type UndercoverMatchNotice } from './hooks/useUndercoverMatch';
+import type { ParagraphBookmark } from './pages/post-detail-popup/novelLocations';
+import { shelfSource, shelfReturnLabel, type ShelfSource } from './utils/bookNavigation';
+import { FirstSteps } from './components/FirstSteps';
+import { quietNow } from './utils/notificationPrefs';
+import { animateSwitch } from './hooks/useInteractionMotion';
+import { motionScroll, useMotionProfile } from './utils/motion';
 import React, { useState, useEffect, useRef } from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { motion } from 'framer-motion';
+import { QuickChatLauncher, useQuickChat } from './components/QuickChat';
 import { Navbar } from './components/Navbar';
+import { ModuleBoundary } from './components/ModuleBoundary';
 import { AnnouncementTicker, type AnnouncementItem } from './components/AnnouncementTicker';
 import { AnnouncementModal } from './components/AnnouncementModal';
 import { AuthModal } from './components/AuthModal';
@@ -15,18 +26,34 @@ import { Home } from './pages/Home';
 import { Links } from './pages/Links';
 import { ToastProvider, useToast } from './components/Toast';
 import { ConfirmProvider } from './components/ConfirmModal';
-import { apiClient, broadcastLogout, refreshAccessToken } from './api/client';
+import { apiClient, authSnapshot, authOwner, sameAuthSession, broadcastLogout } from './api/client';
 import { GuestGate } from './components/GuestGate';
 import { GameCommandBar } from './components/GameCommandBar';
 import type { UserProfile } from './types';
 import { syncMutedFromCloud } from './utils/muted';
 import { usePortalMode, syncPortalFromCloud } from './utils/portalMode';
 import { initCdn } from './utils/cdn';
+import { fetchBootstrap } from './utils/bootstrap';
+import { clearSharedGet } from './utils/sharedGet';
 import { CollectionModalHost } from './components/CollectionModalHost';
 import { FestivalCelebration, type FestivalPayload } from './components/FestivalCelebration';
 
 const DesktopPet = React.lazy(() => import('./components/desktop-pet'));
+const NotFoundGame = React.lazy(() =>
+  import('./components/NotFoundGame').then((module) => ({ default: module.NotFoundGame }))
+);
 const desktopPetQuery = '(min-width: 768px) and (hover: hover) and (pointer: fine)';
+
+// A phone/tablet or the native mobile WebView must not mount the pet even
+// when desktop-site mode, a mouse or a wide landscape viewport is used.
+function supportsDesktopPet(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  const nav = window.navigator as Navigator & { userAgentData?: { mobile?: boolean; platform?: string } };
+  const handheld = nav.userAgentData?.mobile === true || /Android|iOS/i.test(nav.userAgentData?.platform ?? '') ||
+    /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|HUAWEI/i.test(nav.userAgent) ||
+    (nav.maxTouchPoints > 1 && (nav.platform === 'MacIntel' || /Linux/i.test(nav.platform)));
+  return !handheld && window.matchMedia(desktopPetQuery).matches;
+}
 
 const desktopPetOptInKey = (userId: string) => `dcpet:manual-opt-in:v2:${userId}`;
 
@@ -39,33 +66,117 @@ const PostDetailPopup = React.lazy(() =>
   import('./pages/post-detail-popup').then((m) => ({ default: m.PostDetailPopup }))
 );
 const Editor = React.lazy(() => import('./pages/Editor').then((m) => ({ default: m.Editor })));
+const Bookshelf = React.lazy(() => import('./pages/Bookshelf').then(m => ({ default: m.Bookshelf })));
 // 专业版门户按需加载，经典版用户完全不承担这部分体积
 const ProHome = React.lazy(() => import('./pages/ProHome').then((m) => ({ default: m.ProHome })));
 const Chat = React.lazy(() => import('./pages/Chat').then((m) => ({ default: m.Chat })));
 const Profile = React.lazy(() => import('./pages/Profile').then((m) => ({ default: m.Profile })));
 const Admin = React.lazy(() => import('./pages/Admin').then((m) => ({ default: m.Admin })));
+const HelpCenter = React.lazy(() => import('./pages/HelpCenter').then((m) => ({ default: m.HelpCenter })));
 const Feedback = React.lazy(() => import('./pages/Feedback').then((m) => ({ default: m.Feedback })));
 const Checkin = React.lazy(() => import('./pages/Checkin').then((m) => ({ default: m.Checkin })));
 const HabitCheckin = React.lazy(() => import('./pages/HabitCheckin').then((m) => ({ default: m.HabitCheckin })));
 const CommunityRules = React.lazy(() => import('./pages/CommunityRules').then((m) => ({ default: m.CommunityRules })));
 const LegalDisclaimer = React.lazy(() => import('./pages/LegalDisclaimer').then((m) => ({ default: m.LegalDisclaimer })));
 
-const PageFallback: React.FC = () => (
-  <div className="py-24 flex flex-col items-center justify-center space-y-3">
-    <div className="w-5 h-5 border-2 border-wb-text-primary border-t-transparent rounded-full animate-spin" />
-    <span className="text-2xs text-wb-text-muted font-mono tracking-wider">LOADING MODULE...</span>
-  </div>
-);
+const PageFallback: React.FC<{ tab?: string }> = ({ tab = 'default' }) => {
+  if (tab === 'chat') {
+    return (
+      <div className="mx-auto grid w-full max-w-[1200px] gap-4 p-4 md:grid-cols-[260px_1fr]" aria-busy="true" aria-label="聊天加载中">
+        <div className="space-y-2 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-3">
+          {[0, 1, 2, 3, 4].map((i) => <div key={i} className="wb-skel h-11 rounded-xl" />)}
+        </div>
+        <div className="space-y-4 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-4">
+          <div className="wb-skel h-8 w-48 rounded-lg" />
+          <div className="wb-skel ml-auto h-16 w-2/3 rounded-2xl" />
+          <div className="wb-skel h-20 w-3/4 rounded-2xl" />
+          <div className="wb-skel ml-auto h-14 w-1/2 rounded-2xl" />
+        </div>
+      </div>
+    );
+  }
+  if (tab === 'write' || tab === 'daily') {
+    return (
+      <div className="wb-page-skeleton" aria-busy="true" aria-label="编辑器加载中">
+        <div className="wb-skel h-9 w-40 rounded-lg" />
+        <div className="wb-skel h-10 w-full rounded-xl" />
+        <div className="wb-skel h-[46vh] w-full rounded-2xl" />
+      </div>
+    );
+  }
+  if (tab === 'feedback') {
+    return (
+      <div className="wb-page-skeleton" aria-busy="true" aria-label="反馈加载中">
+        <div className="wb-skel h-24 w-full rounded-2xl" />
+        <div className="flex gap-2">
+          <div className="wb-skel h-8 w-20 rounded-full" />
+          <div className="wb-skel h-8 w-20 rounded-full" />
+          <div className="wb-skel h-8 w-20 rounded-full" />
+        </div>
+        {[0, 1, 2].map((i) => <div key={i} className="wb-skel h-28 w-full rounded-2xl" />)}
+      </div>
+    );
+  }
+  if (tab === 'profile') {
+    return (
+      <div className="wb-page-skeleton" aria-busy="true" aria-label="个人主页加载中">
+        <div className="flex items-center gap-3">
+          <div className="wb-skel h-16 w-16 rounded-full" />
+          <div className="flex-1 space-y-2">
+            <div className="wb-skel h-5 w-40 rounded" />
+            <div className="wb-skel h-3 w-64 rounded" />
+          </div>
+        </div>
+        <div className="wb-skel h-10 w-full rounded-xl" />
+        <div className="wb-skel h-40 w-full rounded-2xl" />
+      </div>
+    );
+  }
+  return (
+    <div className="wb-page-skeleton" aria-busy="true" aria-label="模块加载中">
+      <div className="wb-skel wb-skel-title" />
+      <div className="wb-skel wb-skel-line" />
+      <div className="wb-skel wb-skel-card" />
+      <div className="wb-skel wb-skel-card short" />
+      <span className="wb-skel-note">正在加载模块…</span>
+    </div>
+  );
+};
 
 // 可写入 URL 的页签白名单：刷新后仍停留在原页面
-const VALID_TABS = ['home', 'feedback', 'write', 'daily', 'chat', 'profile', 'admin', 'rules', 'legal', 'links', 'checkin', 'habit'];
+const VALID_TABS = ['home', 'feedback', 'help', 'books', 'write', 'daily', 'chat', 'profile', 'admin', 'rules', 'legal', 'links', 'checkin', 'habit'];
+
+
+// 只在文章进出时截取快照。普通切页使用 CSS，避免长列表重复绘制。
+let activePostTransition: ViewTransition | undefined;
+const runViewTransition = (direction: 'open' | 'close', update: () => void) => {
+  const root = document.documentElement;
+  if (!document.startViewTransition || root.dataset.lowEnd === 'true' ||
+      root.dataset.motion === 'off' || root.dataset.motion === 'soft' ||
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    update();
+    return;
+  }
+  activePostTransition?.skipTransition();
+  root.dataset.postTransition = direction;
+  const transition = document.startViewTransition(() => flushSync(update));
+  activePostTransition = transition;
+  const clear = () => {
+    if (activePostTransition !== transition) return;
+    activePostTransition = undefined;
+    delete root.dataset.postTransition;
+  };
+  void transition.finished.then(clear, clear);
+};
+
 
 export const AppContent: React.FC = () => {
+  const { lively } = useMotionProfile();
   const [qrLoginToken] = useState(() => new URLSearchParams(window.location.search).get('qr_login'));
   const [user, setUser] = useState<UserProfile | null>(null);
   // 身份校验完成后才允许渲染游客门禁，避免已登录用户闪一下弹窗
   const [authChecked, setAuthChecked] = useState(false);
-  const [desktopPetSupported, setDesktopPetSupported] = useState(false);
+  const [desktopPetSupported, setDesktopPetSupported] = useState(supportsDesktopPet);
   const [desktopPetChoices, setDesktopPetChoices] = useState<Record<string, boolean>>({});
   const desktopPetUserId = authChecked && user ? user.id : null;
   const desktopPetEnabled = desktopPetUserId !== null &&
@@ -74,7 +185,7 @@ export const AppContent: React.FC = () => {
   useEffect(() => {
     if (typeof window.matchMedia !== 'function') return;
     const query = window.matchMedia(desktopPetQuery);
-    const update = () => setDesktopPetSupported(query.matches);
+    const update = () => setDesktopPetSupported(supportsDesktopPet());
     query.addEventListener('change', update);
     update();
     return () => query.removeEventListener('change', update);
@@ -94,7 +205,11 @@ export const AppContent: React.FC = () => {
     } catch {}
     return 'home';
   });
+
   const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [shelfBookId, setShelfBookId] = useState(() => new URLSearchParams(window.location.search).get('book'));
+  const [bookWrite, setBookWrite] = useState(() => new URLSearchParams(window.location.search).get('bookWrite'));
+
   // 评论深链：通知中心点击、分享链接都写成 ?post=...&comment=...
   // 从 URL 初始化，刷新后依然能定位到那条评论
   // 通知中心每次点击都递增，保证重复点同一条评论也能重新定位
@@ -122,6 +237,12 @@ export const AppContent: React.FC = () => {
 
   // 记录首页滚动位置，防止返回时刷新到最开始的位置
   const homeScrollYRef = useRef<number>(0);
+  React.useLayoutEffect(() => {
+    if (selectedPostId || currentTab !== 'home') return;
+    const remember = () => { homeScrollYRef.current = Math.max(0, window.scrollY); };
+    window.addEventListener('scroll', remember, { passive: true });
+    return () => window.removeEventListener('scroll', remember);
+  }, [currentTab, selectedPostId]);
 
   // 当前页签写入 URL：用 replace 而不是 push，避免返回键被页签切换污染
   useEffect(() => {
@@ -129,16 +250,129 @@ export const AppContent: React.FC = () => {
       const url = new URL(window.location.href);
       if (currentTab && currentTab !== 'home') url.searchParams.set('tab', currentTab);
       else url.searchParams.delete('tab');
+      if (currentTab !== 'books') {
+        url.searchParams.delete('book');
+        setShelfBookId(null);
+      }
+      if (currentTab !== 'write') {
+        url.searchParams.delete('bookWrite');
+        setBookWrite(null);
+      }
       if (url.toString() !== window.location.href) {
-        window.history.replaceState({ tab: currentTab }, '', url.toString());
+        window.history.replaceState({ ...window.history.state, tab: currentTab }, '', url.toString());
       }
     } catch {}
   }, [currentTab]);
 
-  const handleSelectPost = (postId: string, commentId?: string | null, openComments = false) => {
+  const navigateBooks = (tab: 'books' | 'write', bookId?: string, postId?: string, enterFromShelf = false) => {
+    if (enterFromShelf && currentTab === 'home' && !selectedPostId) homeScrollYRef.current = window.scrollY;
+    const previousSource = shelfSource(window.history.state);
+    const origin: ShelfSource | undefined = enterFromShelf ? (currentTab === 'books' ? 'books' : 'home') : previousSource;
+    const replace = Boolean(previousSource && !enterFromShelf && tab === 'books' && !postId && selectedPostId);
+    const url = new URL(window.location.href);
+    for (const param of ['post', 'comment', 'book', 'bookWrite']) url.searchParams.delete(param);
+    url.searchParams.set('tab', tab);
+    if (tab === 'write') url.searchParams.set('bookWrite', bookId || 'new');
+    else if (bookId) url.searchParams.set('book', bookId);
+    if (postId) url.searchParams.set('post', postId);
+    if (url.toString() !== window.location.href) {
+      const state = tab === 'books' && bookId && origin ? { wbShelfSource:origin } : {};
+      if (replace) window.history.replaceState(state, '', url.toString());
+      else window.history.pushState(state, '', url.toString());
+    }
+    setShelfBookId(tab === 'books' ? bookId || null : null);
+    setBookWrite(tab === 'write' ? bookId || 'new' : null);
+    setEditingDraftId(null);
+    setTargetCommentId(null);
+    setCommentsAutoOpenToken(null);
+    setSelectedPostId(postId || null);
+    setCurrentTab(tab);
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  };
+
+  const shelfBackPending = useRef(false);
+  const returnFromShelf = () => {
+    if (shelfSource(window.history.state)) {
+      if (shelfBackPending.current) return;
+      shelfBackPending.current = true;
+      window.setTimeout(() => { shelfBackPending.current = false; }, 350);
+      window.history.back();
+      return;
+    }
+    // Direct or shared link: return safely inside the site without adding a
+    // second copy of the destination to history.
+    const url = new URL(window.location.href);
+    for (const param of ['post', 'comment', 'book', 'bookWrite', 'tab']) url.searchParams.delete(param);
+    window.history.replaceState({}, '', url);
+    setSelectedPostId(null);
+    setTargetCommentId(null);
+    setShelfBookId(null);
+    setBookWrite(null);
+    setCurrentTab('home');
+    requestAnimationFrame(() => window.scrollTo({top:homeScrollYRef.current,behavior:'instant'}));
+  };
+
+  // 返回保留挂载的列表时只播放阅读器退出，避免列表和卡片再次入场。
+  const mainRef = useRef<HTMLElement>(null);
+  const lastPost = useRef(selectedPostId);
+  const lastTab = useRef(currentTab);
+  const lastShelf = useRef(shelfBookId);
+  const historyIndex = () => (window as Window & { navigation?: { currentEntry?: { index?: number } } }).navigation?.currentEntry?.index;
+  const lastHistoryIndex = useRef(historyIndex());
+  const traversal = useRef<number | undefined>(undefined);
+  React.useLayoutEffect(() => {
+    const returning = !!lastPost.current && !selectedPostId && lastTab.current === currentTab;
+    mainRef.current?.toggleAttribute('data-resumed', returning);
+    lastPost.current = selectedPostId;
+  }, [selectedPostId, currentTab]);
+  React.useLayoutEffect(() => {
+    const order = ['home', 'feedback', 'write', 'daily', 'chat', 'admin', 'help', 'profile', 'books', 'checkin', 'habit', 'links', 'rules', 'legal'];
+    const from = order.indexOf(lastTab.current);
+    const to = order.indexOf(currentTab);
+    const depth = currentTab === 'books' && lastTab.current === 'books' && shelfBookId !== lastShelf.current
+      ? (shelfBookId ? 1 : -1) : 0;
+    const direction = traversal.current ?? (depth || to - from);
+    traversal.current = undefined;
+    lastHistoryIndex.current = historyIndex();
+    lastShelf.current = shelfBookId;
+    document.documentElement.dataset.navDir = (lively ? direction < 0 : to >= 0 && to < from) ? 'back' : 'forward';
+    lastTab.current = currentTab;
+    if (!lively || (from === to && !depth) || selectedPostId || activePostTransition ||
+        document.documentElement.dataset.lowEnd === 'true' || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const visiblePage = Array.from(mainRef.current?.children ?? []).find(
+      (child): child is HTMLElement => child instanceof HTMLElement &&
+        child.matches('.wb-route, .wb-chat-tab-enter') && child.style.display !== 'none',
+    );
+    return animateSwitch(visiblePage ?? null, direction, 'x', true);
+  }, [currentTab, lively, selectedPostId, shelfBookId]);
+
+  const [resumeChapter, setResumeChapter] = useState<string>();
+  const [novelChapter, setNovelChapter] = useState<{ postId: string; bookmark?: ParagraphBookmark }>();
+  const handleSelectPost = (postId: string, commentId?: string | null, openComments = false, resume = false, bookReading = false, keepNovel = false, bookmark?: ParagraphBookmark) => {
+    const previousSource = shelfSource(window.history.state);
+    const changeChapter = bookReading && Boolean(selectedPostId || (currentTab === 'books' && shelfBookId));
+    const source: ShelfSource | undefined = bookReading ? previousSource ||
+      (!changeChapter ? (currentTab === 'books' ? 'books' : 'home') : undefined) : undefined;
     if (!selectedPostId && currentTab === 'home') {
       homeScrollYRef.current = window.scrollY;
     }
+    const sourceCard = Array.from(document.querySelectorAll<HTMLElement>(`article[data-post-id="${CSS.escape(postId)}"]`))
+      .find(card => card.getClientRects().length > 0);
+    if (lively && !selectedPostId) {
+      const rect = sourceCard?.getBoundingClientRect();
+      const origin = rect?.width
+        ? `${Math.max(0, Math.min(innerWidth, rect.left + rect.width / 2))}px ${Math.max(0, Math.min(innerHeight, rect.top + rect.height / 2))}px`
+        : '50% 50%';
+      document.documentElement.style.setProperty('--wb-post-origin', origin);
+    }
+    const sourceTitle = sourceCard?.querySelector('h1, h2, h3') as HTMLElement | null;
+    if (sourceTitle && !lively) {
+      sourceTitle.style.viewTransitionName = 'post-title';
+      window.setTimeout(() => { sourceTitle.style.viewTransitionName = ''; }, 800);
+    }
+    runViewTransition('open', () => {
+    setResumeChapter(resume ? postId : undefined);
+    setNovelChapter(keepNovel ? { postId, bookmark } : undefined);
     setSelectedPostId(postId);
     setTargetCommentId(commentId || null);
     if (commentId) setCommentFocusSeq((n) => n + 1);
@@ -146,14 +380,24 @@ export const AppContent: React.FC = () => {
     try {
       const url = new URL(window.location.href);
       url.searchParams.set('post', postId);
-      if (commentId) url.searchParams.set('comment', commentId);
+      if (commentId && !openComments) url.searchParams.set('comment', commentId);
       else url.searchParams.delete('comment');
-      window.history.pushState({ postId, commentId }, '', url.toString());
+      const state = { postId, commentId, ...(source ? { wbShelfSource:source } : changeChapter && currentTab === 'books' ? { wbDirectBookReading:true } : {}) };
+      if (changeChapter) window.history.replaceState(state, '', url.toString());
+      else window.history.pushState(state, '', url.toString());
     } catch {}
     window.scrollTo({ top: 0, behavior: 'instant' });
+    });
   };
 
+  const readFromShelf = (postId: string, resume = false) => handleSelectPost(postId, null, false, resume, true);
   const handleBackFromPost = () => {
+    setNovelChapter(undefined);
+    if (shelfSource(window.history.state) || window.history.state?.wbDirectBookReading || currentTab === 'books') {
+      returnFromShelf();
+      return;
+    }
+    runViewTransition('close', () => {
     setSelectedPostId(null);
     setTargetCommentId(null);
     try {
@@ -164,8 +408,29 @@ export const AppContent: React.FC = () => {
       window.history.replaceState({}, '', url.toString());
     } catch {}
     requestAnimationFrame(() => {
-      window.scrollTo({ top: homeScrollYRef.current || 0, behavior: 'instant' });
+      window.scrollTo({ top: currentTab === 'books' ? 0 : homeScrollYRef.current || 0, behavior: 'instant' });
     });
+    });
+  };
+
+  const preloadTab = (tab: string) => {
+    switch (tab) {
+      case 'write':
+      case 'daily': void import('./pages/Editor'); break;
+      case 'books': void import('./pages/Bookshelf'); break;
+      case 'help': void import('./pages/HelpCenter'); break;
+      case 'feedback': void import('./pages/Feedback'); break;
+      case 'chat': void import('./pages/Chat'); break;
+      case 'profile': void import('./pages/Profile'); break;
+      case 'admin': void import('./pages/Admin'); break;
+      case 'checkin': void import('./pages/Checkin'); break;
+      case 'habit': void import('./pages/HabitCheckin'); break;
+
+
+      case 'rules': void import('./pages/CommunityRules'); break;
+      case 'legal': void import('./pages/LegalDisclaimer'); break;
+      default: break;
+    }
   };
 
   const handleGoRules = () => {
@@ -219,15 +484,20 @@ export const AppContent: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    const handlePopState = () => {
+    const applyHistory = (event: PopStateEvent) => {
       try {
         const params = new URLSearchParams(window.location.search);
         const postId = params.get('post');
         const tab = params.get('tab');
-        const cid = params.get('comment') || null;
+        setShelfBookId(tab === 'books' ? params.get('book') : null);
+        setBookWrite(tab === 'write' ? params.get('bookWrite') : null);
+        const cid = params.get('comment') || (typeof event.state?.commentId === 'string' ? event.state.commentId : null);
         setTargetCommentId(cid);
         // 前进/后退到带评论的链接时，抽屉内部靠 focusSeq 变化才会重新滚动定位
-        if (cid) setCommentsAutoOpenToken((n) => (n ?? 0) + 1);
+        if (cid) {
+          setCommentFocusSeq((n) => n + 1);
+          setCommentsAutoOpenToken((n) => (n ?? 0) + 1);
+        }
         if (postId) {
           setSelectedPostId(postId);
         } else {
@@ -235,7 +505,7 @@ export const AppContent: React.FC = () => {
           // 返回/前进到任意合法 tab 都要同步页面状态，否则 URL 与内容脱节
           const validTabs = new Set([
             'home', 'chat', 'write', 'profile', 'admin', 'rules', 'legal',
-            'feedback', 'links', 'checkin', 'habit', 'search', 'notifications',
+            'feedback', 'help', 'links', 'checkin', 'habit', 'search', 'notifications', 'books', 'daily',
           ]);
           if (tab === 'rules') {
             setCurrentTab('rules');
@@ -243,12 +513,32 @@ export const AppContent: React.FC = () => {
             setCurrentTab('home');
           } else if (validTabs.has(tab)) {
             setCurrentTab(tab);
+
           }
           requestAnimationFrame(() => {
-            window.scrollTo({ top: homeScrollYRef.current || 0, behavior: 'instant' });
+            const home = !tab || tab === 'home';
+            if (mainRef.current?.dataset.view === (tab || 'home')) {
+              window.scrollTo({ top: home ? homeScrollYRef.current : 0, behavior: 'instant' });
+            }
           });
         }
+        if (postId) setCurrentTab(tab && VALID_TABS.includes(tab) ? tab : 'home');
       } catch {}
+    };
+    const handlePopState = (event: PopStateEvent) => {
+      shelfBackPending.current = false;
+      const next = historyIndex();
+      const previous = lastHistoryIndex.current;
+      if (next !== undefined && previous !== undefined && next !== previous) {
+        traversal.current = next - previous;
+        // Same-tab pops may not trigger a React render. Do not leak their direction.
+        requestAnimationFrame(() => { traversal.current = undefined; });
+      }
+      const wasReading = mainRef.current?.dataset.view === 'article';
+      const reading = Boolean(new URLSearchParams(location.search).get('post'));
+      if (reading === wasReading) return applyHistory(event);
+      if (reading) document.documentElement.style.setProperty('--wb-post-origin', '50% 50%');
+      runViewTransition(reading ? 'open' : 'close', () => applyHistory(event));
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
@@ -257,6 +547,7 @@ export const AppContent: React.FC = () => {
   const [selectedUsername, setSelectedUsername] = useState<string | null>(null);
   const [initialChatPeer, setInitialChatPeer] = useState<{ id: string; username: string } | null>(null);
   const [initialGroupId, setInitialGroupId] = useState<string | null>(null);
+  const [undercoverMatchNotice, setUndercoverMatchNotice] = useState<{ account: string; notice: UndercoverMatchNotice } | null>(null);
   // 桌面通知点击后要打开的私聊会话
   const [initialConvId, setInitialConvId] = useState<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
@@ -264,6 +555,7 @@ export const AppContent: React.FC = () => {
 
   // 最新登录态快照：异步回调（如登出事件）里读它，避免闭包拿到旧值
   const userRef = useRef<UserProfile | null>(null);
+  const userFetchSequence = useRef(0);
 
   // 登录态同步 + 兜底关窗：刷新时可能先弹登录框、随后自动登录，
   // 只要 user 有值就强制把弹窗收掉
@@ -276,13 +568,18 @@ export const AppContent: React.FC = () => {
   const [notificationsOpen, setNotificationsOpen] = useState<boolean>(false);
   const [unreadCount, setUnreadCount] = useState<number>(0);
   const [unreadChatCount, setUnreadChatCount] = useState<number>(0);
+  const unreadSocketOpen = useRef(false);
+  const [siteSocket, setSiteSocket] = useState<WebSocket | null>(null);
+  const fullChat = !selectedPostId && currentTab === 'chat';
+  const quick = useQuickChat(authChecked && user ? user.id : null, fullChat);
+  const showLauncher = quick.available && !quick.open && quick.mode !== 'hidden';
   // 聊天页常驻：第一次进入后保持挂载，切到别的 tab 只是隐藏。
   // 否则每次切回都会卸载重挂 → 重建 WebSocket + 全量重拉会话/群/消息，弱机明显卡顿。
   const [chatMounted, setChatMounted] = useState<boolean>(false);
 
   useEffect(() => {
-    if (currentTab === 'chat') setChatMounted(true);
-  }, [currentTab]);
+    if (currentTab === 'chat' || quick.open) setChatMounted(true);
+  }, [currentTab, quick.open]);
   const [oauthError, setOauthError] = useState<string>('');
 
   // 多标签页未读同步：任一标签页更新未读数时，通过 BroadcastChannel 广播到其他标签页，
@@ -293,7 +590,8 @@ export const AppContent: React.FC = () => {
         if (!broadcastUnreadRef.current) {
           broadcastUnreadRef.current = new BroadcastChannel('unread_sync');
         }
-        broadcastUnreadRef.current.postMessage({ notifUnread, chatUnread, src: tabIdRef.current });
+        const account = authOwner(authSnapshot().token);
+        if (account) broadcastUnreadRef.current.postMessage({ notifUnread, chatUnread, account, src: tabIdRef.current });
       }
     } catch {}
   };
@@ -307,7 +605,7 @@ export const AppContent: React.FC = () => {
       const data = e.data || {};
       const { notifUnread, chatUnread } = data;
       // 忽略本标签自己发的广播（同源双实例会自收），避免旧值回跳
-      if (!data || data.src === tabIdRef.current) return;
+      if (!data || data.src === tabIdRef.current || !data.account || data.account !== authOwner(authSnapshot().token)) return;
       if (typeof notifUnread === 'number') setUnreadCount(notifUnread);
       if (typeof chatUnread === 'number') setUnreadChatCount(chatUnread);
     };
@@ -344,6 +642,23 @@ export const AppContent: React.FC = () => {
 
   const fetchAnnouncements = async () => {
     try {
+      // 首屏聚合接口优先：与 categories/统计/友链等同一次请求带回
+      const boot = await fetchBootstrap();
+      const list = Array.isArray(boot.announcements) ? boot.announcements : null;
+      if (list) {
+        if (list.length > 0) {
+          setAnnouncements(list as AnnouncementItem[]);
+        } else {
+          const singleRes = await apiClient.get('/admin/announcement/current');
+          if (singleRes.data && singleRes.data.content) {
+            setAnnouncements([singleRes.data]);
+          } else {
+            setAnnouncements([]);
+          }
+        }
+        return;
+      }
+      // 聚合接口缺字段时回退旧接口
       const res = await apiClient.get('/admin/announcements/active');
       if (res.data && Array.isArray(res.data) && res.data.length > 0) {
         setAnnouncements(res.data);
@@ -362,7 +677,11 @@ export const AppContent: React.FC = () => {
 
   useEffect(() => {
     fetchAnnouncements();
-    const handleRefresh = () => fetchAnnouncements();
+    const handleRefresh = () => {
+      // 公告后台刚被编辑过，绕过聚合接口的 30s 共享缓存拿最新数据
+      clearSharedGet('/bootstrap');
+      fetchAnnouncements();
+    };
     window.addEventListener('announcement_updated', handleRefresh);
     return () => window.removeEventListener('announcement_updated', handleRefresh);
   }, []);
@@ -416,14 +735,18 @@ export const AppContent: React.FC = () => {
   };
 
   const fetchCurrentUser = async (): Promise<boolean> => {
-    const token = localStorage.getItem('access_token');
-    if (!token) {
+    const scope = authSnapshot();
+    const sequence = ++userFetchSequence.current;
+    if (!scope.token) {
+      userRef.current = null;
       setUser(null);
       return false;
     }
     try {
       const res = await apiClient.get('/auth/me');
-      if (res.data && res.data.id) {
+      if (sequence !== userFetchSequence.current || !sameAuthSession(scope)) return false;
+      if (res.data && res.data.id && String(res.data.id) === authOwner(scope.token)) {
+        userRef.current = res.data;
         setUser(res.data);
       // 账号级偏好同步到本地，Home 点击文章时无需再等接口
       try { localStorage.setItem('wb_open_post_in_new_tab', String(Boolean((res.data as any).open_post_in_new_tab))); } catch {}
@@ -441,36 +764,45 @@ export const AppContent: React.FC = () => {
         } catch {}
         return true;
       } else {
+        userRef.current = null;
         setUser(null);
         return false;
       }
     } catch (err: any) {
-      // 只有凭证确实失效（401）才清除登录态；
-      // 超时/网关错误/5xx 保留 token，避免一次网络抖动就把用户静默登出
-      if (err?.response?.status === 401) {
+      // 仅真实凭证失效才清除。续签失败时拦截器会发 auth:expired；
+      // 旧请求和网络抖动不能清除后续登录或已更新的令牌。
+      if (sequence === userFetchSequence.current && sameAuthSession(scope) &&
+          scope.token === authSnapshot().token && err?.response?.status === 401) {
         localStorage.removeItem('access_token');
-        localStorage.removeItem('refresh_token');
+        userRef.current = null;
         setUser(null);
+        setAuthModalOpen(true);
       }
       return false;
     }
   };
 
-  const fetchUnreadChatCount = async () => {
+  // 本地免打扰设置随请求带上，服务端据此把这些会话/群的未读排除在红点之外
+  const readMutedIds = () => {
+    try {
+      const groups = JSON.parse(localStorage.getItem('geek_chat_muted_groups') || '[]');
+      const convs = JSON.parse(localStorage.getItem('geek_chat_muted_convs') || '[]');
+      return [...(Array.isArray(groups) ? groups : []), ...(Array.isArray(convs) ? convs : [])].join(',');
+    } catch {
+      return '';
+    }
+  };
+
+  const fetchUnreadChatCount = async (fresh = false) => {
     const token = localStorage.getItem('access_token');
     if (!token) {
       setUnreadChatCount(0);
       return;
     }
     try {
-      // 本地免打扰设置随请求带上，服务端据此把这些会话/群的未读排除在红点之外
-      let muted = '';
-      try {
-        const groups = JSON.parse(localStorage.getItem('geek_chat_muted_groups') || '[]');
-        const convs = JSON.parse(localStorage.getItem('geek_chat_muted_convs') || '[]');
-        muted = [...(Array.isArray(groups) ? groups : []), ...(Array.isArray(convs) ? convs : [])].join(',');
-      } catch {}
-      const res = await apiClient.get('/chat/unread-count', { params: muted ? { muted } : {} });
+      const muted = readMutedIds();
+      const params = { ...(muted ? { muted } : {}), ...(fresh ? { refresh: 1 } : {}) };
+      const res = await apiClient.get('/chat/unread-count', { params });
       if (typeof res.data?.unread_count === 'number') {
         setUnreadChatCount(res.data.unread_count);
         broadcastUnread(null, res.data.unread_count);
@@ -480,22 +812,31 @@ export const AppContent: React.FC = () => {
 
   // 所有来源（App WS / Chat WS / 轮询 / 广播）都汇聚到这一个「重取服务端未读数」入口，
   // 避免本地 +1、服务端 GET、BroadcastChannel 三套口径互相覆盖导致红点抖动
-  const lastUnreadRefreshRef = React.useRef(0);
+  const unreadRefreshTimer = useRef<number | null>(null);
   const refreshChatUnreadThrottled = () => {
-    const now = Date.now();
-    if (now - lastUnreadRefreshRef.current < 600) return;
-    lastUnreadRefreshRef.current = now;
-    void fetchUnreadChatCount();
+    if (unreadRefreshTimer.current !== null) return;
+    unreadRefreshTimer.current = window.setTimeout(() => {
+      unreadRefreshTimer.current = null;
+      void fetchUnreadChatCount(true);
+    }, 600);
   };
 
-  const fetchUnreadNotificationsCount = async () => {
+  const notificationRefreshTimer = useRef<number | null>(null);
+  const refreshNotificationsThrottled = () => {
+    if (notificationRefreshTimer.current !== null) return;
+    notificationRefreshTimer.current = window.setTimeout(() => {
+      notificationRefreshTimer.current = null;
+      void fetchUnreadNotificationsCount(true);
+    }, 400);
+  };
+  const fetchUnreadNotificationsCount = async (fresh = false) => {
     const token = localStorage.getItem('access_token');
     if (!token) {
       setUnreadCount(0);
       return;
     }
     try {
-      const res = await apiClient.get('/users/me/notifications/unread-count');
+      const res = await apiClient.get('/users/me/notifications/unread-count', fresh ? { params: { refresh: 1 } } : undefined);
       if (typeof res.data?.unread_count === 'number') {
         setUnreadCount(res.data.unread_count);
         broadcastUnread(res.data.unread_count, null);
@@ -528,32 +869,26 @@ export const AppContent: React.FC = () => {
     } catch {}
 
     void fetchCurrentUser().finally(() => setAuthChecked(true));
-    // 利用浏览器空闲阶段静默预加载高频页面，彻底消除切页和打开文章时的加载等待感
-    const runIdle = (window as any).requestIdleCallback || ((cb: any) => setTimeout(cb, 1200));
-    runIdle(() => {
-      import('./pages/Chat');
-      import('./pages/Profile');
-      import('./pages/Editor');
-      import('./pages/Feedback');
-    });
   }, []);
 
-  // 令牌彻底失效（改密/封禁/刷新凭证过期）：保留当前地址，仅弹登录框，不做硬跳转
+  // 拦截器已明确区分真实凭证失效与网络抖动；不再盲目发第二个刷新请求。
+  // 以共享 token 为准，不能用尚未重绘的旧 userRef 来判断登录成功。
   useEffect(() => {
-    const handleAuthExpired = async () => {
-      // 先静默再试一次续签：偶发 401（并发刷新、网络抖动、后台标签页被节流）
-      // 并不代表登录态真的失效。以前这里直接置空用户并弹登录框，
-      // 表现就是「明明还登录着，突然弹出登录窗口」。
-      try {
-        const token = await refreshAccessToken();
-        if (token) return;
-      } catch {}
-      // 再给一个极短的观察窗口：并发的另一个请求可能刚好续签成功，
-      // 此时用户已经自动登录，不该再弹窗
-      await new Promise((r) => setTimeout(r, 600));
-      if (userRef.current) return;
+    const handleAuthExpired = (event: Event) => {
+      const reason = (event as CustomEvent).detail?.reason;
+      if (authSnapshot().token) {
+        void fetchCurrentUser();
+        return;
+      }
+      userFetchSequence.current++;
+      userRef.current = null;
       setUser(null);
-      setAuthModalOpen(true);
+      setNotificationsOpen(false);
+      setChatMounted(false);
+      setUnreadCount(0);
+      setUnreadChatCount(0);
+      clearSharedGet();
+      setAuthModalOpen(reason !== 'logout');
     };
     window.addEventListener('auth:expired', handleAuthExpired);
     return () => window.removeEventListener('auth:expired', handleAuthExpired);
@@ -561,61 +896,145 @@ export const AppContent: React.FC = () => {
 
   useEffect(() => {
     if (user) {
+      const scope = authSnapshot();
       void syncMutedFromCloud();
       // 账号级默认界面：换设备 / 重新登录后仍按服务端保存的选择展示
       void syncPortalFromCloud();
-      // 节日彩蛋：当天首次进入自动解锁并播放庆祝动画
-      apiClient.get('/achievements/festival')
-        .then((res) => {
-          if (res.data?.active && res.data?.first_visit) setFestival(res.data);
+      // 首屏的节日彩蛋 + 两处未读数走 /bootstrap 聚合（与公告/分类等共用同一次请求）；
+      // 聚合失败或字段缺失时回退旧接口
+      fetchBootstrap(readMutedIds())
+        .then(async (boot) => {
+          if (!sameAuthSession(scope)) return;
+          if (typeof boot.unread?.unread_count === 'number') {
+            setUnreadChatCount(boot.unread.unread_count);
+            broadcastUnread(null, boot.unread.unread_count);
+          }
+          if (typeof boot.unread_notifications?.unread_count === 'number') {
+            setUnreadCount(boot.unread_notifications.unread_count);
+            broadcastUnread(boot.unread_notifications.unread_count, null);
+          }
+          if (boot.festival) {
+            if (boot.festival.active && boot.festival.first_visit) setFestival(boot.festival as any);
+            return;
+          }
+          // 聚合响应里缺节日字段（如缓存里是游客版）→ 单独兜底
+          const res = await apiClient.get('/achievements/festival');
+          if (sameAuthSession(scope) && res.data?.active && res.data?.first_visit) setFestival(res.data);
         })
-        .catch(() => undefined);
-      fetchUnreadChatCount();
-      fetchUnreadNotificationsCount();
-      const timer = setInterval(() => {
-        fetchUnreadChatCount();
-        fetchUnreadNotificationsCount();
-      }, 20000);
-      return () => clearInterval(timer);
+        .catch(() => {
+          if (!sameAuthSession(scope)) return;
+          apiClient.get('/achievements/festival')
+            .then((res) => {
+              if (res.data?.active && res.data?.first_visit) setFestival(res.data);
+            })
+            .catch(() => undefined);
+          fetchUnreadChatCount();
+          fetchUnreadNotificationsCount();
+        });
+      // 只有实时连接断开时，定时请求才作为兜底。
+      let unreadTimer: number | null = null;
+      const refreshUnread = (fresh: boolean) => {
+        if (fresh) {
+          void fetchUnreadChatCount(true);
+          void fetchUnreadNotificationsCount(true);
+        } else {
+          void fetchUnreadChatCount();
+          void fetchUnreadNotificationsCount();
+        }
+      };
+      const scheduleUnread = () => {
+        if (unreadTimer !== null) window.clearTimeout(unreadTimer);
+        unreadTimer = window.setTimeout(() => {
+          if (!unreadSocketOpen.current) refreshUnread(false);
+          scheduleUnread();
+        }, document.hidden ? 90000 : 30000);
+      };
+      const onUnreadVisibility = () => {
+        if (!document.hidden) refreshUnread(true);
+        scheduleUnread();
+      };
+      document.addEventListener('visibilitychange', onUnreadVisibility);
+      scheduleUnread();
+      return () => {
+        if (unreadTimer !== null) window.clearTimeout(unreadTimer);
+        document.removeEventListener('visibilitychange', onUnreadVisibility);
+      };
     } else {
       setUnreadChatCount(0);
       setUnreadCount(0);
     }
-  }, [user]);
+  // Refresh account-scoped data and polling only when the account changes,
+  // not when its profile object is replaced for a check-in or preference.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id]);
 
-  // 页面访问埋点：供超级管理员「运维管理」面板统计 PV / UV / 热门页面
-  useEffect(() => {
-    const path = selectedPostId
-      ? `/p/${selectedPostId}`
-      : selectedUsername
-        ? `/u/${selectedUsername}`
-        : `/${currentTab || 'home'}`;
-    apiClient.post('/ops/visit', { path }).catch(() => undefined);
-  }, [currentTab, selectedPostId, selectedUsername]);
+  useTrafficView(authChecked && user && notificationsOpen ? '/view/notifications' : null);
+  useTrafficView(authChecked && user && quick.open && !fullChat ? '/view/chat/quick' : null);
 
-  // 多标签同步：另一个标签登录 / 退出 / 续签后，本标签的 user 也要跟着变，
-  // 否则会出现「A 标签已退出，B 标签还显示着头像和通知」的错位。
+  // 只统计实际呈现的页面。文章/用户/书籍 ID 仅用于本机判断切页，不上传。
+  const trafficPage = !authChecked ? null
+    : qrLoginToken !== null ? '/view/qr-login'
+    : !user && (selectedPostId || !['rules', 'legal', 'help'].includes(currentTab)) ? '/view/login'
+    : selectedPostId ? '/view/article'
+    : currentTab === 'books' && shelfBookId ? '/view/book-detail'
+    : `/${currentTab || 'home'}`;
+  const trafficInstance = (trafficPage === '/view/article' ? selectedPostId : trafficPage === '/profile' ? selectedUsername
+    : trafficPage === '/view/book-detail' ? shelfBookId : null) || '';
+  useTrafficView(trafficPage, trafficInstance);
+
+  // 多标签同步：只读取当前共享存储，迟到的 storage 事件不能恢复旧账号。
+  // 同一账号刷新 token 不重拉全页；真正切换账号时立即清理用户私有页面与缓存。
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
-      if (e.key !== 'access_token' && e.key !== null) return;
-      if (!e.newValue) {
-        setUser(null);
+      if (e.key !== 'access_token' && e.key !== 'wb_auth_logout_stamp' && e.key !== null) return;
+      const token = authSnapshot().token;
+      const owner = authOwner(token);
+      const previous = userRef.current;
+      if (token && previous && previous.id === owner) return;
+      userFetchSequence.current++;
+      userRef.current = null;
+      setUser(null);
+      setUnreadCount(0);
+      setUnreadChatCount(0);
+      setNotificationsOpen(false);
+      setChatMounted(false);
+      setInitialChatPeer(null);
+      setInitialGroupId(null);
+      setInitialConvId(null);
+      setUndercoverMatchNotice(null);
+      setSelectedUsername(null);
+      setEditingDraftId(null);
+      setPendingTab(null);
+      clearSharedGet();
+      if (!token) {
         setSelectedPostId(null);
         setTargetCommentId(null);
         return;
       }
       void fetchCurrentUser();
-      void syncMutedFromCloud();
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!user?.notification_prefs?.quiet) return;
+    let quiet = quietNow(user.notification_prefs);
+    const timer = window.setInterval(() => {
+      const current = quietNow(user.notification_prefs);
+      if (current !== quiet) {
+        quiet = current;
+        void fetchUnreadNotificationsCount(true);
+      }
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [user?.id, user?.notification_prefs]);
 
   // 桌面通知：页面在后台时弹系统通知，点击回到站点并跳到对应聊天
   const pushDesktopNotice = React.useCallback(
     (title: string, body: string, onClick: () => void) => {
       try {
+        if (quietNow(userRef.current?.notification_prefs)) return;
         if (typeof Notification === 'undefined') return;
         if (Notification.permission !== 'granted') return;
         // 前台浏览时只亮红点，不弹系统通知，避免打扰
@@ -694,6 +1113,13 @@ export const AppContent: React.FC = () => {
       ws = socket;
       socket.onopen = () => {
         if (ws !== socket) return;
+        if (closed) return;
+        setSiteSocket(socket);
+        unreadSocketOpen.current = true;
+        if (retry > 0) {
+          refreshChatUnreadThrottled();
+          void fetchUnreadNotificationsCount(true);
+        }
         retry = 0;
         lastSeen = Date.now();
         if (pingTimer) window.clearInterval(pingTimer);
@@ -719,11 +1145,17 @@ export const AppContent: React.FC = () => {
           const data = JSON.parse(ev.data);
           if (data?.type === 'game_invite') {
             // 棋类对战邀请：刷新通知红点（邀请卡片在通知抽屉里，404 页不挂这条 WS）
-            void fetchUnreadNotificationsCount();
+            refreshNotificationsThrottled();
           } else if (data?.type === 'game_state' || data?.type === 'game_end') {
             // 对局状态由 404 页自己轮询，这里只保持连接活跃
           } else if (data?.type === 'notification') {
-            void fetchUnreadNotificationsCount();
+            refreshNotificationsThrottled();
+          } else if (data?.type === 'undercover_match_updated' || data?.type === 'undercover_match_notice') {
+            if (data.type === 'undercover_match_notice' && validUndercoverNotice(data)) {
+              setUndercoverMatchNotice({ account: user.id, notice: data });
+              setChatMounted(true);
+            }
+            window.dispatchEvent(new CustomEvent('geek:undercover-match', { detail: data }));
           } else if (data?.type === 'mention' || data?.type === 'mention_all') {
             // 群聊被 @ / @全体成员：只有该群没设免打扰才弹桌面提醒（免打扰存在本地，服务端不知道）
             const isMentionAll = data.type === 'mention_all';
@@ -733,7 +1165,8 @@ export const AppContent: React.FC = () => {
             } catch {}
             // 未读数无论是否免打扰都要刷新
             refreshChatUnreadThrottled();
-            if (!muted.includes(data.room_id)) {
+            if (!muted.includes(data.room_id) && userRef.current?.notification_prefs?.mentions !== false) {
+              if (!quietNow(userRef.current?.notification_prefs)) cheer('群里有人 @ 你，去看看吧。', 'MAIL');
               pushDesktopNotice(
                 isMentionAll
                   ? `${data.room_name || '群聊'} · ${data.sender || '管理员'} @全体成员`
@@ -745,6 +1178,10 @@ export const AppContent: React.FC = () => {
                 }
               );
             }
+          } else if (data?.type === 'group_msg' && data.sender_id !== user.id) {
+            refreshChatUnreadThrottled();
+          } else if (data?.type === 'group_recall' || data?.type === 'group_closed' || data?.type === 'group_kicked') {
+            refreshChatUnreadThrottled();
           } else if (data?.type === 'new_msg') {
             // 私聊新消息：同样尊重会话级的免打扰设置
             let muted: string[] = [];
@@ -769,6 +1206,8 @@ export const AppContent: React.FC = () => {
         // 已被新连接替换的旧 socket：迟到的 close 不能清掉新连接、也不能再触发重连
         if (ws !== socket) return;
         ws = null;
+        setSiteSocket(null);
+        unreadSocketOpen.current = false;
         if (pingTimer) {
           clearInterval(pingTimer);
           pingTimer = null;
@@ -810,6 +1249,16 @@ export const AppContent: React.FC = () => {
     connect();
     return () => {
       closed = true;
+      setSiteSocket(null);
+      unreadSocketOpen.current = false;
+      if (unreadRefreshTimer.current !== null) {
+        window.clearTimeout(unreadRefreshTimer.current);
+        unreadRefreshTimer.current = null;
+      }
+      if (notificationRefreshTimer.current !== null) {
+        window.clearTimeout(notificationRefreshTimer.current);
+        notificationRefreshTimer.current = null;
+      }
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('online', ensureConnected);
       window.removeEventListener('focus', ensureConnected);
@@ -823,17 +1272,23 @@ export const AppContent: React.FC = () => {
         } catch {}
       }
     };
+    // Keep the notification socket alive through ordinary profile updates;
+    // handlers read current notification preferences through userRef.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user]);
+  }, [user?.id]);
 
   const handleLogout = () => {
     // 通知后端吊销当前设备会话：refresh token 在 HttpOnly Cookie 里，由浏览器自动携带，
     // 后端顺手返回 Set-Cookie 清除它
     apiClient.post('/auth/logout', {}, { withCredentials: true }).catch(() => {});
-    localStorage.removeItem('access_token');
-    localStorage.removeItem('refresh_token');
-    // 同步其他标签页一起退出，避免它们拿已吊销的 refresh token 继续刷新
+    // 同步其他标签页一起退出，同时使旧的在途续签/请求响应失效。
     broadcastLogout();
+    localStorage.removeItem('refresh_token');
+    userFetchSequence.current++;
+    userRef.current = null;
+    clearSharedGet();
+    setAuthModalOpen(false);
+    setNotificationsOpen(false);
     setUser(null);
     setCurrentTab('home');
     // 退出登录后不应继续停在文章详情（游客态又看得到）
@@ -841,7 +1296,9 @@ export const AppContent: React.FC = () => {
     setTargetCommentId(null);
     // 常驻聊天组件必须卸载：否则它仍以隐藏状态挂载，
     // user 变 null 会触发 onRequireAuth → 刚登出就弹登录框，且保留上个账号数据
+    homeScrollYRef.current = 0;
     setChatMounted(false);
+    setUndercoverMatchNotice(null);
     setInitialChatPeer(null);
     setInitialGroupId(null);
     setInitialConvId(null);
@@ -911,50 +1368,90 @@ export const AppContent: React.FC = () => {
     ? `profile-${selectedUsername}`
     : currentTab;
 
+  const goToTab = (tab: string, helpTopic?: string) => {
+    if (tab === 'pet' && !supportsDesktopPet()) tab = 'profile';
+    if (currentTab === 'home' && !selectedPostId) {
+      if (tab === 'home') {
+        window.scrollTo({ top: 0, behavior: motionScroll() });
+        return; // Re-tapping Discover must not create duplicate history entries.
+      }
+      homeScrollYRef.current = window.scrollY;
+    }
+    setSelectedPostId(null);
+    setTargetCommentId(null);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('post');
+      url.searchParams.delete('comment');
+
+
+
+      url.searchParams.delete('book');
+      url.searchParams.delete('bookWrite');
+      for (const param of ['folder', 'guide', 'topic']) url.searchParams.delete(param);
+      if (tab === 'help' && helpTopic) url.searchParams.set('topic', helpTopic);
+      // 切页签压一条站内历史：浏览器后退 / 鼠标侧键回到上一个页签，
+      // 而不是直接离开站点。URL 里同步写好目标 tab，popstate 才能恢复。
+      url.searchParams.set('tab', tab);
+      window.history.pushState({ tab }, '', url.toString());
+    } catch {}
+    if (tab === 'profile') {
+      setSelectedUsername(null);
+    }
+    setShelfBookId(null);
+    setBookWrite(null);
+    setCurrentTab(tab);
+
+    if (tab === 'home') {
+      const top = homeScrollYRef.current;
+      requestAnimationFrame(() => {
+        if (mainRef.current?.dataset.view === 'home') window.scrollTo({ top, behavior: 'instant' });
+      });
+    } else {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    }
+  };
+
+  const publicInfo = !selectedPostId && ['rules', 'legal', 'help'].includes(currentTab);
+
+  const signedIn = authChecked && Boolean(user);
   if (qrLoginToken !== null) return <QrLoginPage token={qrLoginToken} authChecked={authChecked} />;
+
+  const homePanels = {
+    books: <ModuleBoundary name="书架"><Bookshelf embedded bookId={null} user={user} onRead={readFromShelf} onResume={id => readFromShelf(id,true)}
+      onOpenBook={id => navigateBooks('books', id, undefined, true)} onWrite={id => navigateBooks('write', id)} /></ModuleBoundary>,
+    habit: <ModuleBoundary name="习惯打卡"><HabitCheckin user={user} onRequireAuth={() => setAuthModalOpen(true)}
+      onGoCheckin={() => { setCurrentTab('checkin'); window.scrollTo(0, 0); }} /></ModuleBoundary>,
+  };
 
   return (
     // 背景交由 body 绘制，根容器透明，这样「背景质感」才能真正透出来
     // 注意：这里必须用 overflow-x-clip，不能用 overflow-x-hidden。
     // hidden 会把这一层变成滚动容器，导致内部所有 position: sticky（文章页左侧目录）失效，
     // 表现为「目录随页面一起滚走，必须回到顶部才能再次跳转」；clip 只裁剪不创建滚动容器。
-    <div data-portal={portalMode} className="min-h-screen w-full max-w-full overflow-x-clip bg-transparent text-wb-text-primary flex flex-col antialiased">
-      {/* 隐藏彩蛋触发器（不渲染 UI） */}
+
+    <div data-portal={portalMode} className="wb-site-shell flex w-full max-w-full flex-col overflow-x-clip bg-transparent text-wb-text-primary antialiased">
+
+
+
+
 
       {/* 背景动效层（仅「闪光弹」质感时渲染） */}
       <BackgroundTextureLayer />
 
       {/* 统一顶层悬浮导航栏 */}
+      <div key={`${currentTab}-${selectedPostId || 'none'}`} className="wb-page-progress" aria-hidden="true" />
       <Navbar
         user={user}
+        onSelectPost={handleSelectPost}
         onSelectUser={handleSelectUser}
         currentTab={selectedPostId ? '' : currentTab}
-        onSelectTab={(tab) => {
-          setSelectedPostId(null);
-          setTargetCommentId(null);
-          try {
-            const url = new URL(window.location.href);
-            url.searchParams.delete('post');
-            url.searchParams.delete('comment');
-            // 切页签压一条站内历史：浏览器后退 / 鼠标侧键回到上一个页签，
-            // 而不是直接离开站点。URL 里同步写好目标 tab，popstate 才能恢复。
-            url.searchParams.set('tab', tab);
-            window.history.pushState({ tab }, '', url.toString());
-          } catch {}
-          if (tab === 'profile') {
-            setSelectedUsername(null);
-          }
-          setCurrentTab(tab);
-          if (tab === 'home') {
-            requestAnimationFrame(() => {
-              window.scrollTo({ top: homeScrollYRef.current || 0, behavior: 'instant' });
-            });
-          } else {
-            window.scrollTo({ top: 0, behavior: 'instant' });
-          }
-        }}
+        onPreloadTab={preloadTab}
+        onSelectTab={goToTab}
         onOpenAuth={handleOpenAuth}
         onLogout={handleLogout}
+        onQuickChat={quick.available ? () => quick.change('panel') : undefined}
+        showQuickChatMenu={quick.showMenu}
         onOpenNotifications={() => setNotificationsOpen(true)}
         unreadCount={unreadCount}
         unreadChatCount={unreadChatCount}
@@ -983,6 +1480,8 @@ export const AppContent: React.FC = () => {
         onClose={() => setAnnouncementModalOpen(false)}
         onAcknowledge={handleAcknowledgeAnnouncement}
         activeAnnouncements={announcements}
+        user={user}
+        onRequireAuth={() => setAuthModalOpen(true)}
       />
 
       {/* GitHub OAuth 回调错误横幅 */}
@@ -996,26 +1495,30 @@ export const AppContent: React.FC = () => {
       )}
 
       {/* 核心主视口: 极简丝滑无缝过渡 */}
-      <main className="flex-1 pb-20 sm:pb-0 min-h-[calc(100dvh-120px)]">
-        {(authChecked && !user && currentTab !== 'rules' && currentTab !== 'legal') && (
+      <main ref={mainRef} data-view={selectedPostId ? 'article' : currentTab} className="wb-site-main flex-1">
+        {authChecked && !user && !publicInfo && (
           <GuestGate
+            onGoHelp={() => goToTab('help')}
             onOpenAuth={() => setAuthModalOpen(true)}
             authOpen={authModalOpen}
             onGoRules={handleGoRules}
             onGoLegal={handleGoLegal}
           />
         )}
-        {!(authChecked && !user && currentTab !== 'rules' && currentTab !== 'legal') && selectedPostId ? (
+        {signedIn && selectedPostId ? (
           <motion.div
             key={`post-${selectedPostId}`}
-            initial={{ opacity: 0.92 }}
-            animate={{ opacity: 1 }}
-            transition={{ duration: 0.12, ease: 'easeOut' }}
+            initial={lively ? false : { opacity: 0, scale: 0.997 }}
+            animate={{ opacity: 1, scale: 1 }}
+            transition={{ duration: 0.26, ease: [0.22, 0.8, 0.24, 1] }}
             className="w-full"
           >
-            <React.Suspense fallback={<PageFallback />}>
+            <ModuleBoundary name="文章详情" onBack={handleBackFromPost}><React.Suspense fallback={<PageFallback tab={selectedPostId ? 'article' : currentTab} />}>
               {/* 文章详情固定使用弹窗版式：右侧胶囊操作栏 + 评论侧边抽屉 */}
               <PostDetailPopup
+                resume={resumeChapter === selectedPostId}
+                continueNovel={novelChapter?.postId === selectedPostId}
+                novelEntryBookmark={novelChapter?.postId === selectedPostId ? novelChapter.bookmark : undefined}
                 postId={selectedPostId}
                 targetCommentId={targetCommentId}
                 commentFocusSeq={commentFocusSeq}
@@ -1023,24 +1526,30 @@ export const AppContent: React.FC = () => {
                 onConsumeAutoOpen={() => setCommentsAutoOpenToken(null)}
                 user={user}
                 onSelectPost={handleSelectPost}
+                onReadChapter={(id, keepNovel, bookmark) => handleSelectPost(id, null, false, false, true, keepNovel, bookmark)}
                 onBack={handleBackFromPost}
                 onRequireAuth={() => setAuthModalOpen(true)}
                 onSelectUser={handleSelectUser}
+                onOpenBook={id => navigateBooks('books', id)}
               />
-            </React.Suspense>
+            </React.Suspense></ModuleBoundary>
           </motion.div>
         ) : null}
 
+        {signedIn && user?.onboarding_pending && !user.must_change_password && currentTab === 'home' && !selectedPostId &&
+          <FirstSteps key={user.id} user={user} go={goToTab} onDismiss={() =>
+            setUser(current => current?.id === user.id ? { ...current, onboarding_pending: false } : current)} />}
         {/* 经典版首页：保持持久挂载，返回时无白屏，滚动距离与列表状态不丢 */}
-        <div style={{ display: !(authChecked && !user && currentTab !== 'rules' && currentTab !== 'legal') && !selectedPostId && currentTab === 'home' && portalMode === 'classic' ? 'block' : 'none' }}>
+        {signedIn && <div className="wb-route" style={{ display: !selectedPostId && currentTab === 'home' && portalMode === 'classic' ? 'block' : 'none' }}>
+          <ModuleBoundary name="经典版首页" key={user?.id || "guest"}>
           <Home
             isActive={!selectedPostId && currentTab === 'home' && portalMode === 'classic'}
             onSelectPost={handleSelectPost}
             user={user}
             onRequireAuth={() => setAuthModalOpen(true)}
             onGoWrite={() => setCurrentTab('write')}
+            panels={homePanels}
             onGoWriteDaily={() => setCurrentTab('daily')}
-            onGoHabit={() => { setCurrentTab('habit'); window.scrollTo(0, 0); }}
             onGoAdmin={() => setCurrentTab('admin')}
             onRefreshUser={fetchCurrentUser}
             onSelectUser={handleSelectUser}
@@ -1048,19 +1557,20 @@ export const AppContent: React.FC = () => {
             onGoLegal={handleGoLegal}
             onOpenLinks={() => setCurrentTab('links')}
           />
-        </div>
+          </ModuleBoundary>
+        </div>}
 
         {/* 专业版门户：与经典版并存，偏好切换即时生效。
             常驻挂载（display 切换）：进文章详情 / 切到其它 tab 只隐藏不卸载，
             返回时列表、分页位置与滚动位置全部保留，不需要重新刷新主页。 */}
-        {portalMode === 'pro' && (
-        <div
+        {signedIn && portalMode === 'pro' && (
+        <div className="wb-route"
           style={{
             display: currentTab === 'home' && !selectedPostId
               && !(authChecked && !user) ? 'block' : 'none',
           }}
         >
-          <React.Suspense fallback={<PageFallback />}>
+          <ModuleBoundary name="专业版首页" key={user?.id || "guest"}><React.Suspense fallback={<PageFallback tab={selectedPostId ? 'article' : currentTab} />}>
             <ProHome
               user={user}
               isAdmin={user?.role === 'super_admin' || user?.role === 'admin'}
@@ -1069,62 +1579,86 @@ export const AppContent: React.FC = () => {
               onSelectUser={handleSelectUser}
               onRequireAuth={() => setAuthModalOpen(true)}
               onGoWrite={() => setCurrentTab('write')}
+              panels={homePanels}
               onGoWriteDaily={() => setCurrentTab('daily')}
-              onGoHabit={() => { setCurrentTab('habit'); window.scrollTo(0, 0); }}
               onGoCheckin={() => void fetchCurrentUser()}
               onGoRules={handleGoRules}
               onGoLegal={handleGoLegal}
               onOpenLinks={() => setCurrentTab('links')}
               onGoFeedback={() => setCurrentTab('feedback')}
             />
-          </React.Suspense>
+          </React.Suspense></ModuleBoundary>
         </div>
         )}
 
-        {/* 聊天页常驻挂载：第一次进入后保持，切到别的 tab 只是隐藏。
-            否则每次切回都会卸载重挂 → 重建 WebSocket、重拉会话/群/消息，
-            再加上首屏平滑滚动，弱机上就是「消息疯狂加载、界面卡顿」。 */}
-        {!(authChecked && !user && currentTab !== 'rules' && currentTab !== 'legal') && chatMounted && (
+        {/* 保留聊天草稿；离开时释放聊天视图和连接，由站点通知维持未读更新。 */}
+        {signedIn && (chatMounted || currentTab === 'chat' || quick.open) && (
           <div
-            className="w-full"
+            className={`w-full ${!selectedPostId && currentTab === 'chat' ? 'wb-chat-tab-enter' : ''}`}
             style={{ display: !selectedPostId && currentTab === 'chat' ? 'block' : 'none' }}
           >
-            <React.Suspense fallback={<PageFallback />}>
+            <ModuleBoundary name="聊天" key={user?.id || "guest"} active={fullChat || quick.open} floating={!fullChat} onBack={() => fullChat ? goToTab("home") : quick.change("hidden")}><React.Suspense fallback={<PageFallback tab={selectedPostId ? 'article' : currentTab} />}>
               <Chat
+                onCardModeChange={(id, mode) => setUser(current => current?.id === id
+                  ? { ...current, compact_chat_cards: mode === 'compact', plain_chat_cards: mode === 'plain' } : current)}
                 user={user}
-                isActive={!selectedPostId && currentTab === 'chat'}
+                key={user?.id}
+                isActive={fullChat}
+                quick={quick.open ? {
+                  socket: siteSocket,
+                  close: () => quick.change('hidden'),
+                  minimize: () => quick.change('ball'),
+                  maximize: () => goToTab('chat'),
+                } : undefined}
                 onRequireAuth={() => setAuthModalOpen(true)}
                 initialPeer={initialChatPeer}
                 onClearInitialPeer={() => setInitialChatPeer(null)}
                 initialGroupId={initialGroupId}
                 onClearInitialGroupId={() => setInitialGroupId(null)}
+                onShowFullChat={() => goToTab('chat')}
+                incomingMatchNotice={undercoverMatchNotice?.account === user?.id ? undercoverMatchNotice?.notice : undefined}
                 initialConvId={initialConvId}
                 onClearInitialConvId={() => setInitialConvId(null)}
                 onSelectUser={handleSelectUser}
                 onUnreadChange={() => refreshChatUnreadThrottled()}
+                onOpenPost={(postId) => handleSelectPost(postId)}
               />
-            </React.Suspense>
+            </React.Suspense></ModuleBoundary>
           </div>
         )}
 
-        {!(authChecked && !user && currentTab !== 'rules' && currentTab !== 'legal') && !selectedPostId && currentTab !== 'home' && (
+        {(signedIn || publicInfo) && !selectedPostId && currentTab !== 'home' && currentTab !== 'chat' && (
           <motion.div
             key={pageKey}
-            initial={{ opacity: 0.88 }}
+            initial={lively ? false : { opacity: 0.88 }}
             animate={{ opacity: 1 }}
             transition={{ duration: 0.1, ease: 'easeOut' }}
-            className="w-full"
+            className="wb-route w-full"
           >
-            <React.Suspense fallback={<PageFallback />}>
+            <ModuleBoundary name={currentTab === "write" || currentTab === "daily" ? "编辑器" : currentTab === "books" ? "书架" : "当前页面"} onBack={() => goToTab("home")}><React.Suspense fallback={<PageFallback tab={selectedPostId ? 'article' : currentTab} />}>
+              {currentTab === 'books' && <Bookshelf
+                bookId={shelfBookId}
+                user={user}
+                onOpenBook={id => navigateBooks('books', id, undefined, true)}
+                onRead={readFromShelf} onResume={id => readFromShelf(id,true)}
+                onWrite={id => navigateBooks('write', id)}
+                onBack={returnFromShelf}
+                backLabel={shelfReturnLabel(shelfSource(window.history.state))}
+                onHome={returnFromShelf}
+              />}
               {(currentTab === 'write' || currentTab === 'daily') && (
                 <Editor
+                  key={`${user?.id || 'guest'}:${currentTab}:${bookWrite || 'editor'}`}
                   user={user}
                   initialMode={currentTab === 'daily' ? 'daily' : 'post'}
                   initialDraftId={editingDraftId}
+                  initialBook={bookWrite}
                   onClearInitialDraftId={() => setEditingDraftId(null)}
-                  onSuccess={(newId) => {
+                  onSuccess={(newId, bookId) => {
+                    cheer('发布成功！给你点个赞。','LIKE');
                     setEditingDraftId(null);
-                    handleSelectPost(newId);
+                    if (bookId) navigateBooks('books', bookId, newId);
+                    else handleSelectPost(newId);
                   }}
                   onRequireAuth={() => setAuthModalOpen(true)}
                 />
@@ -1132,7 +1666,8 @@ export const AppContent: React.FC = () => {
               {currentTab === 'profile' && (
                 <Profile
                   user={user}
-                  desktopPetPreference={desktopPetUserId !== null ? {
+                  desktopPetPreference={desktopPetUserId !== null && desktopPetSupported ? {
+                    open:()=>changeDesktopPetPreference(true),
                     enabled: desktopPetEnabled,
                     canEnable: canEnableDesktopPet && Boolean(user),
                     onChange: changeDesktopPetPreference,
@@ -1143,7 +1678,10 @@ export const AppContent: React.FC = () => {
                     setCurrentTab('home');
                   }}
                   onRefresh={fetchCurrentUser}
-                  onUserUpdated={(u) => setUser(u)}
+                  onUserUpdated={(u) => {
+                    setUser(u);
+                    if (u.notification_prefs !== user?.notification_prefs) void fetchUnreadNotificationsCount(true);
+                  }}
                   onSelectPost={handleSelectPost}
                   onGoWrite={() => {
                     setEditingDraftId(null);
@@ -1158,8 +1696,21 @@ export const AppContent: React.FC = () => {
                   onSelectUser={handleSelectUser}
                 />
               )}
+              {currentTab === 'help' && <HelpCenter user={user} onRequireAuth={() => handleOpenAuth('help')} onBack={() => {
+                setCurrentTab('home');
+                try {
+                  const url = new URL(window.location.href);
+                  url.searchParams.delete('folder');
+                  url.searchParams.delete('guide');
+                  url.searchParams.delete('topic');
+                  url.searchParams.set('tab', 'home');
+                  window.history.pushState({ tab: 'home' }, '', url.toString());
+                } catch {}
+                window.scrollTo({ top: 0, behavior: 'instant' });
+              }} />}
               {currentTab === 'feedback' && (
                 <Feedback
+                  key={user?.id || 'guest'}
                   user={user}
                   onRequireAuth={() => setAuthModalOpen(true)}
                   onSelectUser={handleSelectUser}
@@ -1167,6 +1718,7 @@ export const AppContent: React.FC = () => {
               )}
               {currentTab === 'checkin' && (
                 <Checkin
+                  onGoHabit={() => { setCurrentTab('habit'); window.scrollTo(0, 0); }}
                   user={user}
                   onBack={() => setCurrentTab('home')}
                   onRequireAuth={() => setAuthModalOpen(true)}
@@ -1175,6 +1727,7 @@ export const AppContent: React.FC = () => {
               )}
               {currentTab === 'habit' && authChecked && user && (
                 <HabitCheckin
+                  onGoCheckin={() => { setCurrentTab('checkin'); window.scrollTo(0, 0); }}
                   user={user}
                   onBack={() => setCurrentTab('home')}
                   onRequireAuth={() => setAuthModalOpen(true)}
@@ -1202,25 +1755,33 @@ export const AppContent: React.FC = () => {
               {currentTab === 'legal' && (
                 <LegalDisclaimer onBack={handleBackFromRules} onGoRules={handleGoRules} canEdit={user?.role === 'super_admin'} />
               )}
-            </React.Suspense>
+            </React.Suspense></ModuleBoundary>
           </motion.div>
         )}
       </main>
 
       {/* 一键返回顶部悬浮按钮 */}
-      <FloatingBackToTop />
+      <>
+        {showLauncher && <QuickChatLauncher unread={unreadChatCount} ball={quick.mode === 'ball'} open={() => quick.change('panel')} />}
+        <FloatingBackToTop quickChat={quick.open ? 'panel' : showLauncher ? 'launch' : undefined} />
+      </>
       {desktopPetUserId !== null && canEnableDesktopPet && desktopPetEnabled && createPortal(
         <div className="dcpet-root-host">
+          <ModuleBoundary name="桌宠" floating backLabel="关闭桌宠" onBack={() => changeDesktopPetPreference(false)}>
           <React.Suspense fallback={null}>
             <DesktopPet
               key={desktopPetUserId}
               userId={desktopPetUserId}
+
+
+
               onDisable={() => {
                 changeDesktopPetPreference(false);
                 toast.success('桌宠已关闭，可在个人主页的「偏好与隐私」中重新开启。');
               }}
             />
           </React.Suspense>
+          </ModuleBoundary>
         </div>,
         document.body,
       )}
@@ -1251,7 +1812,9 @@ export const AppContent: React.FC = () => {
       <FestivalCelebration data={festival} onClose={() => setFestival(null)} />
 
       {/* 消息与通知中心抽屉 */}
+      <ModuleBoundary name="通知中心" key={user?.id || "guest"} active={notificationsOpen} floating onBack={() => setNotificationsOpen(false)}>
       <NotificationDrawer
+        key={user?.id || 'guest'}
         isOpen={notificationsOpen}
         onClose={() => setNotificationsOpen(false)}
         onSelectPost={(id, commentId, openComments) => {
@@ -1268,10 +1831,12 @@ export const AppContent: React.FC = () => {
         selfUsername={user?.username}
         selfUserId={user?.id}
       />
+      </ModuleBoundary>
 
       {/* 站外安全跳转拦截与确认模态框 */}
       <ExternalLinkModal />
     </div>
+
   );
 };
 
@@ -1305,6 +1870,7 @@ export const App: React.FC = () => {
   // 把地址栏规范成 /404，避免"随便输个错路径才能进游戏"。
   const path = window.location.pathname;
   if (path !== '/' && path !== '/index.html') {
+    return <React.Suspense fallback={<PageFallback />}><NotFoundGame /></React.Suspense>;
   }
   return (
     <ToastProvider>

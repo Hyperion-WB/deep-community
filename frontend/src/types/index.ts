@@ -1,6 +1,23 @@
 export type UserRole = 'super_admin' | 'admin' | 'moderator' | 'auditor' | 'user';
 export type UserStatus = 'probation' | 'active' | 'banned' | 'deleting';
 
+export interface WornMedal {
+  code: string;
+  name: string;
+  icon: string;
+  /** 勋章分类：egg 彩蛋 / normal 普通 / limited 限时 / special 特殊 / pet 宠物 */
+  category?: string;
+}
+
+export interface NotificationPreferences {
+  replies: boolean;
+  mentions: boolean;
+  announcements: boolean;
+  quiet: boolean;
+  start: string;
+  end: string;
+}
+
 export interface UserProfile {
   id: string;
   must_change_password?: boolean;
@@ -32,14 +49,19 @@ export interface UserProfile {
   is_blocked?: boolean;
   is_blocked_by?: boolean;
   dnd_enabled?: boolean;
+  notification_prefs?: NotificationPreferences | null;
+  onboarding_pending?: boolean;
   hide_following?: boolean;
   hide_followers?: boolean;
   hide_favorites?: boolean;
   hide_ip_location?: boolean;
   hide_online_status?: boolean;
+  compact_chat_cards?: boolean;
+  plain_chat_cards?: boolean;
   is_online?: boolean;
   has_checked_in_today?: boolean;
   equipped_title?: string | null;
+  equipped_medals?: WornMedal[];
   desktop_pet_badge?: number | null;
   continuous_checkin_days?: number;
   likes_received_count?: number;
@@ -100,10 +122,14 @@ export interface SystemSettingItem {
 }
 
 
+export type PostDeclaration = '' | 'original' | 'repost' | 'ai_assisted';
+
 export interface PostSimple {
+  book?: import('./books').FeedBook | null;
   id: string;
   title: string;
   post_type: 'post' | 'news' | 'food_topic';
+  declaration?: PostDeclaration;
   status: string;
   is_pinned: boolean;
   is_essence?: boolean; // 精华贴 / 推荐标识 (Staff Pick)
@@ -134,6 +160,7 @@ export interface TOCItem {
 }
 
 export interface PostDetail extends PostSimple {
+  book_id?: string | null;
   content_md: string;
   content_html: string;
   content_type?: string;
@@ -171,7 +198,6 @@ export interface CommentItem {
   author_nickname?: string;
   author_avatar?: string;
   author_level?: number;
-  author_desktop_pet_badge?: number | null;
   /** 该主楼下回复总数（首屏只带前 2 条，其余按需拉取） */
   reply_total?: number;
   replies: CommentItem[];
@@ -187,6 +213,9 @@ export interface PollOption {
 }
 
 export interface PollDetail {
+  voter_count: number;
+  opens_at?: string;
+  pending?: boolean;
   id: string;
   title: string;
   is_multiple: boolean;
@@ -212,6 +241,7 @@ export interface ConversationItem {
 }
 
 export interface ChatMessage {
+  client_msg_id?: string | null;
   id: string;
   conversation_id: string;
   sender_id: string;
@@ -242,6 +272,7 @@ export interface GroupRoomItem {
   my_role?: 'owner' | 'admin' | 'member' | null;
   has_pending_apply?: boolean;
   unread_count?: number;
+  first_unread_message_id?: string | null;
   last_message_preview: string;
   last_message_at: string;
   created_at: string;
@@ -272,6 +303,8 @@ export interface GroupMemberItem {
   badge_name?: string;
   special_badge_name?: string | null;
   badge_kind?: string;
+  fortune_ring_tier?: string | null;
+  fortune_ring_date?: string | null;
   muted_until?: string | null;
 }
 
@@ -289,6 +322,7 @@ export interface GroupJoinRequestItem {
 }
 
 export interface GroupChatMessage {
+  client_msg_id?: string | null;
   id: string;
   room_id: string;
   sender_id: string;
@@ -296,6 +330,7 @@ export interface GroupChatMessage {
   sender_nickname?: string;
   sender_avatar?: string;
   sender_level: number;
+  sender_is_bot?: boolean;
   content: string;
   msg_type: string;
   seq_id?: number;
@@ -323,6 +358,8 @@ export interface GroupAnnouncementItem {
 }
 
 export interface NotificationItem {
+  group_total?: number;
+  group_unread_count?: number;
   id: string;
   action_type: 'level_up' | 'comment' | 'reply' | 'like_post' | 'like_comment' | 'follow' | 'system' | string;
   target_id?: string | null;

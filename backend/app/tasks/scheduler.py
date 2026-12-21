@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import select, update, delete, cast, or_, String
 from app.core.database import AsyncSessionLocal, get_redis
-from app.models.post import Post, PostImage
+from app.models.post import Post, PostImage, Category
 from app.models.system import Notification
 from app.core.config import settings
 
@@ -17,6 +17,8 @@ logger = logging.getLogger('wb.scheduler')
 JOB_TZ = 'Asia/Shanghai'
 
 scheduler = AsyncIOScheduler(timezone=JOB_TZ)
+
+
 
 
 async def acquire_job_lock(name: str, ttl_seconds: int = 55) -> bool:
@@ -194,32 +196,34 @@ async def publish_scheduled_posts():
     - 多 worker 下通过 Redis 锁保证只执行一次；
     - 普通文章保留原始创建时间（避免"定时发布 = 顶帖"）；
     - 每日早报（post_type=news）沿用刷新发布时间的行为，保证首页时效；
-    - **上线前必须复审敏感词**：草稿保存不扫描，若这里直接 UPDATE，
-      违规内容会完全绕过审核直接公开。命中则退回草稿，交人工处理。
+    - 普通板块上线前复审敏感词；好文分享按最终分类豁免；
+      普通板块命中拦截词则退回草稿，交人工处理。
     """
     if not await acquire_job_lock("publish_scheduled_posts", ttl_seconds=50):
         return
 
-    from app.services.sensitive_service import sensitive_filter
+    from app.services.sensitive_service import scan_publication_text
     from app.utils.sanitizer import clean_html
+    from app.core.timezone import SITE_TZ
+    from app.services.checkin_rewards import credit_daily_task
 
     now = datetime.now(timezone.utc)
     async with AsyncSessionLocal() as db:
         rows = (
             await db.execute(
-                select(Post).where(
+                select(Post, Category.slug).outerjoin(Category, Category.id == Post.category_id).where(
                     Post.status == "scheduled",
                     Post.scheduled_at <= now,
-                ).with_for_update(skip_locked=True)
+                ).with_for_update(skip_locked=True, of=Post)
             )
-        ).scalars().all()
+        ).all()
         if not rows:
             return
 
         first_published = []
-        for post in rows:
-            blocked_t, _hits_t, clean_title = sensitive_filter.scan(post.title or "")
-            blocked_c, _hits_c, clean_content = sensitive_filter.scan(post.content_md or "")
+        for post, category_slug in rows:
+            blocked_t, _hits_t, clean_title = scan_publication_text(post.title or "", category_slug)
+            blocked_c, _hits_c, clean_content = scan_publication_text(post.content_md or "", category_slug)
             if blocked_t or blocked_c:
                 # 含有违规词：不静默上线，退回草稿让人工处理
                 post.status = "draft"
@@ -248,8 +252,12 @@ async def publish_scheduled_posts():
                 post.content_html = clean_html(clean_content)
 
             post.status = "published"
+            from app.services.polls import sync_poll_window
+            await sync_poll_window(db, post, now)
             if post.first_published_at is None:
                 post.first_published_at = now
+                if post.post_type != "news":
+                    await credit_daily_task(db, post.author_id, "post", now.astimezone(SITE_TZ).date())
             if post.post_type == "news":
                 if post.album_quota_at is None and isinstance(post.image_urls, list) and len(post.image_urls) >= 2:
                     post.album_quota_at = post.created_at
@@ -259,7 +267,7 @@ async def publish_scheduled_posts():
 
         # 定时上线的帖子同样立即触发 AI 评论
         from app.services.ai_service import schedule_ai_comment
-        for post in rows:
+        for post, _ in rows:
             if post.status == "published" and post.post_type != "news":
                 schedule_ai_comment(str(post.id))
 
@@ -405,6 +413,8 @@ async def settle_leaderboard_titles():
         logger.info("[Scheduler] 限时称号结算完成，发放 %d 个", len(awards))
 
 
+
+
 def start_scheduler():
     async def _reload_safe():
         try:
@@ -430,6 +440,14 @@ def start_scheduler():
             await flush_metrics()
         except Exception as e:
             print(f"[Ops] 运维指标落库失败: {e}")
+
+    async def _group_stats_flush_safe():
+        try:
+            from app.routers.chat import flush_group_stats
+            await flush_group_stats()
+        except Exception as e:
+            print(f"[GroupStats] 群经验缓冲落库失败: {e}")
+
 
     async def _ops_purge_safe():
         try:
@@ -505,8 +523,28 @@ def start_scheduler():
     scheduler.add_job(_reconcile_safe, 'cron', hour=4, minute=30, id='reconcile_counts', timezone=JOB_TZ)
     # 每分钟检查一次定时发布
     scheduler.add_job(_publish_safe, 'interval', minutes=1, id='publish_scheduled_posts')
+
+
+
+
+
+
+    # 已离开（released）的小黑屋公示保留 20 分钟，之后自动删除
+
+    async def _warm_leaderboards():
+        from app.routers.stats import get_leaderboards
+        async with AsyncSessionLocal() as db:
+            try:
+                await get_leaderboards(db)
+            except Exception:
+                pass
+
+    # 首页榜单提前算好，避免用户请求首次触发全量聚合阻塞事件循环
+    scheduler.add_job(_warm_leaderboards, 'interval', seconds=60, id='warm_leaderboards', max_instances=1)
     # 每 30 秒把内存中的 API 计数刷入当日汇总表（运维面板数据来源）
     scheduler.add_job(_ops_flush_safe, 'interval', seconds=30, max_instances=1, id='ops_flush')
+    # 每 30 秒把群经验/互动计数 Redis 缓冲批量写回 group_members
+    scheduler.add_job(_group_stats_flush_safe, 'interval', seconds=30, max_instances=1, id='group_stats_flush')
     # 每天 04:10 清理超过保留期的访问明细（默认 60 天）
     scheduler.add_job(_ops_purge_safe, 'cron', hour=4, minute=10, max_instances=1, id='ops_purge', timezone=JOB_TZ)
     # 每天 04:20 回收过期登录会话（refresh 凭证无 TTL，需主动清理）
@@ -528,6 +566,7 @@ def start_scheduler():
             logger.exception("[Scheduler] 限时称号结算失败")
 
     scheduler.add_job(_settle_titles_safe, 'cron', hour=0, minute=5, id='settle_titles', timezone=JOB_TZ)
+
     async def _settle_game_season_safe():
         """归档上一赛季。每天尝试，保证月初服务停机后可以补结。"""
         if not await acquire_job_lock('settle_game_season', ttl_seconds=600):
@@ -569,6 +608,31 @@ def start_scheduler():
     scheduler.add_job(_ai_auto_comment_safe, 'interval', minutes=5,
                       id='ai_auto_comment', timezone=JOB_TZ)
 
+    async def _ai_comment_reply_safe():
+        from app.services.ai_comment_replies import process_one_reply
+
+        try:
+            await process_one_reply()
+        except Exception:
+            logger.exception("AI comment reply task failed")
+
+    scheduler.add_job(_ai_comment_reply_safe, 'interval', seconds=25, id='ai_comment_reply', max_instances=1)
+
+    async def _battle_idle_end_safe():
+        if not await acquire_job_lock('battle_idle_end', ttl_seconds=25):
+            return
+        try:
+            from app.routers.battles import _expire_idle_battles
+            async with AsyncSessionLocal() as db:
+                count = await _expire_idle_battles(db)
+                if count:
+                    logger.info("[Scheduler] 棋局无落子超时和棋 %s 局", count)
+        except Exception:
+            logger.exception("[Scheduler] 棋局无落子超时处理失败")
+
+    scheduler.add_job(_battle_idle_end_safe, 'interval', seconds=30,
+                      max_instances=1, id='battle_idle_end', timezone=JOB_TZ)
+
     async def _chain_auto_end_safe():
         """成语接龙限时结算：每 30 秒扫描一次到点未结束的局并播报前三名。"""
         if not await acquire_job_lock('chain_auto_end', ttl_seconds=25):
@@ -602,6 +666,21 @@ def start_scheduler():
 
     scheduler.add_job(_feihua_auto_end_safe, 'interval', seconds=30,
                       id='feihua_auto_end', timezone=JOB_TZ)
+
+    async def _undercover_advance_safe():
+        if not await acquire_job_lock('undercover_advance', ttl_seconds=1):
+            return
+        try:
+            from app.core.database import AsyncSessionLocal
+            from app.routers.undercover import advance_expired_games, advance_expired_matches
+            async with AsyncSessionLocal() as db:
+                await advance_expired_games(db)
+            async with AsyncSessionLocal() as db:
+                await advance_expired_matches(db)
+        except Exception:
+            logger.exception("[Scheduler] 卧底游戏计时推进失败")
+
+    scheduler.add_job(_undercover_advance_safe, 'interval', seconds=2, id='undercover_advance', max_instances=1)
 
     async def _draw_guess_auto_end_safe():
         if not await acquire_job_lock('draw_guess_auto_end', ttl_seconds=55):

@@ -39,7 +39,7 @@ export type AccentId =
   | 'olive';
 
 export type Density = 'compact' | 'standard' | 'cozy';
-export type MotionLevel = 'full' | 'soft' | 'off';
+export type MotionLevel = 'lively' | 'full' | 'soft' | 'off';
 export type TextureId =
   | 'plain'
   | 'aurora-flow'
@@ -64,6 +64,8 @@ export interface UiPreferences {
   density: Density;
   /** 动效强度 */
   motion: MotionLevel;
+  /** 切页顶部渐变进度条 */
+  pageBar: boolean;
   /** 背景质感 */
   texture: TextureId;
   /** 代码块主题 */
@@ -75,6 +77,7 @@ export const DEFAULT_UI_PREFS: UiPreferences = {
   scale: 1,
   density: 'standard',
   motion: 'full',
+  pageBar: true,
   texture: 'plain',
   codeTheme: 'auto',
 };
@@ -124,6 +127,7 @@ export const DENSITY_OPTIONS: { value: Density; label: string }[] = [
 ];
 
 export const MOTION_OPTIONS: { value: MotionLevel; label: string }[] = [
+  { value: 'lively', label: '灵动' },
   { value: 'full', label: '完整' },
   { value: 'soft', label: '减弱' },
   { value: 'off', label: '关闭' },
@@ -190,6 +194,7 @@ export const getUiPreferences = (): UiPreferences => {
       scale: clampScale(parsed.scale ?? DEFAULT_UI_PREFS.scale),
       density: pick(parsed.density, DENSITY_IDS, DEFAULT_UI_PREFS.density),
       motion: pick(parsed.motion, MOTION_IDS, DEFAULT_UI_PREFS.motion),
+      pageBar: typeof parsed.pageBar === 'boolean' ? parsed.pageBar : DEFAULT_UI_PREFS.pageBar,
       texture: pick(parsed.texture, TEXTURE_IDS, DEFAULT_UI_PREFS.texture),
       codeTheme: pick(parsed.codeTheme, CODE_THEME_IDS, DEFAULT_UI_PREFS.codeTheme),
     };
@@ -197,6 +202,8 @@ export const getUiPreferences = (): UiPreferences => {
     return { ...DEFAULT_UI_PREFS };
   }
 };
+
+let themeTimer: number | undefined;
 
 /**
  * 将偏好写入 <html>（属性 + 根字号）
@@ -207,14 +214,20 @@ export const applyUiPreferences = (prefs: UiPreferences, animate = false): void 
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
 
-  if (animate) {
+  window.clearTimeout(themeTimer);
+  if (animate && root.dataset.motion === prefs.motion && prefs.motion !== 'off' &&
+      prefs.motion !== 'soft' && root.dataset.lowEnd !== 'true' &&
+      !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
     root.classList.add('theme-transitioning');
-    window.setTimeout(() => root.classList.remove('theme-transitioning'), 460);
+    themeTimer = window.setTimeout(() => root.classList.remove('theme-transitioning'), 460);
+  } else {
+    root.classList.remove('theme-transitioning');
   }
 
   root.setAttribute('data-accent', prefs.accent);
   root.setAttribute('data-density', prefs.density);
   root.setAttribute('data-motion', prefs.motion);
+  root.setAttribute('data-page-bar', prefs.pageBar ? 'on' : 'off');
   root.setAttribute('data-texture', prefs.texture);
   root.setAttribute('data-code-theme', prefs.codeTheme);
   root.style.fontSize = `${(16 * prefs.scale).toFixed(2)}px`;

@@ -37,7 +37,7 @@ export const MentionTextarea: React.FC<Props> = ({
   required = false,
   onKeyDown: outerKeyDown,
   onPaste,
-}) => {
+  }) => {
   const innerRef = useRef<HTMLTextAreaElement | null>(null);
   const ref = textareaRef || innerRef;
   const [query, setQuery] = useState<string | null>(null);
@@ -111,6 +111,11 @@ export const MentionTextarea: React.FC<Props> = ({
       : u.username;
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // Ctrl/⌘+Enter 始终交给外层（评论=发送，聊天=换行），不参与 @ 候选选择
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      outerKeyDown?.(e);
+      return;
+    }
     if (query === null || items.length === 0) {
       outerKeyDown?.(e);
       return;

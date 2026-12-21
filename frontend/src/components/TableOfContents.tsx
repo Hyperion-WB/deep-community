@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { motion } from 'framer-motion';
 import { ListFilter, ChevronRight, Hash, Bookmark } from 'lucide-react';
 import { buildTocFromMarkdown, type TocHeading as TocItem } from '../utils/heading';
 import { useTocSpy } from '../hooks/useTocSpy';
@@ -48,8 +49,21 @@ export const TableOfContents: React.FC<Props> = ({
     const elTop = elRect.top - navRect.top;
     // 高亮项本来就在可视区内就不动，否则正文每滚一屏目录都会轻微跳一下
     if (elTop >= 0 && elTop + elRect.height <= nav.clientHeight) return;
-    const top = nav.scrollTop + elTop - nav.clientHeight / 2 + elRect.height / 2;
-    nav.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+    const target = Math.max(0, nav.scrollTop + elTop - nav.clientHeight / 2 + elRect.height / 2);
+    const start = nav.scrollTop;
+    const delta = target - start;
+    if (Math.abs(delta) < 2) return;
+    const startedAt = performance.now();
+    const duration = 420;
+    let frame = 0;
+    const step = (now: number) => {
+      const t = Math.min(1, (now - startedAt) / duration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      nav.scrollTop = start + delta * eased;
+      if (t < 1) frame = requestAnimationFrame(step);
+    };
+    frame = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(frame);
   }, [activeId, isOpen]);
 
   if (items.length < 1) return null;
@@ -90,20 +104,29 @@ export const TableOfContents: React.FC<Props> = ({
                 type="button"
                 data-toc-id={item.id}
                 onClick={() => scrollTo(item.id, item.text)}
-                className={`w-full text-left py-1.5 px-2.5 rounded-xl transition-all flex items-center gap-2 group cursor-pointer ${
+                className={`relative w-full text-left py-1.5 px-2.5 rounded-xl transition-colors flex items-center gap-2 group cursor-pointer ${
                   isActive
-                    ? 'bg-wb-text-primary text-wb-bg-page font-semibold shadow-sm'
+                    ? 'text-wb-bg-page font-semibold'
                     : (item.level - minLevel) >= 1
                     ? 'pl-6 text-wb-text-secondary hover:bg-wb-bg-subtle text-2xs'
                     : 'text-wb-text-primary hover:bg-wb-bg-subtle font-medium'
                 }`}
               >
-                {isActive ? (
-                  <Bookmark className="w-3 h-3 flex-shrink-0 fill-current animate-pulse" />
-                ) : (
-                  <Hash className="w-3 h-3 text-wb-text-muted group-hover:text-wb-text-primary flex-shrink-0" />
+                {isActive && (
+                  <motion.span
+                    layoutId="toc-active-indicator"
+                    className="absolute inset-0 rounded-xl bg-wb-text-primary shadow-sm"
+                    transition={{ type: 'spring', stiffness: 500, damping: 42, mass: 0.9 }}
+                  />
                 )}
-                <span className="truncate group-hover:underline">{item.text}</span>
+                <span className="relative z-10 flex min-w-0 items-center gap-2">
+                  {isActive ? (
+                    <Bookmark className="w-3 h-3 flex-shrink-0 fill-current" />
+                  ) : (
+                    <Hash className="w-3 h-3 text-wb-text-muted group-hover:text-wb-text-primary flex-shrink-0" />
+                  )}
+                  <span className="truncate group-hover:underline">{item.text}</span>
+                </span>
               </button>
             );
           })}

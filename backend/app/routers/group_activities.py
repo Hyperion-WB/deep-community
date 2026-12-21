@@ -10,9 +10,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, func, select
+from sqlalchemy import BigInteger, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -24,7 +24,7 @@ from app.models.group_activity import (
 from app.models.user import User
 from app.routers.deps import get_current_active_user
 from app.services import feihua as poetry
-from app.services.fortune import draw_fortune
+from app.services.fortune import FORTUNE_TIERS, draw_fortune
 from app.services.idioms import (
     bot_next, check_answer, pick_start, tail_char, tail_sound, sound_hint,
     stats as idiom_stats,
@@ -82,8 +82,11 @@ def _today() -> str:
     return datetime.now(_BJ).date().isoformat()
 
 
-async def _room(db: AsyncSession, room_id: UUID) -> GroupRoom:
-    room = (await db.execute(select(GroupRoom).where(GroupRoom.id == room_id))).scalar_one_or_none()
+async def _room(db: AsyncSession, room_id: UUID, *, lock: bool = False) -> GroupRoom:
+    query = select(GroupRoom).where(GroupRoom.id == room_id)
+    if lock:
+        query = query.with_for_update()
+    room = (await db.execute(query)).scalar_one_or_none()
     if not room:
         raise HTTPException(status_code=404, detail="群聊频道不存在")
     return room
@@ -127,6 +130,7 @@ async def _bot_say(db: AsyncSession, room: GroupRoom, msg_type: str, payload: di
         "sender_nickname": (bot.nickname if bot else None) or "接龙裁判",
         "sender_avatar": (bot.avatar_url if bot else None) or "",
         "sender_level": 1,
+        "sender_is_bot": True,
         "content": msg.content, "msg_type": msg_type,
         "seq_id": msg.seq_id, "is_recalled": False, "is_mention_all": False,
         "created_at": msg.created_at.isoformat() if msg.created_at else utc_now().isoformat(),
@@ -142,6 +146,8 @@ CHAIN_PRESET_MINUTES = (5, 10, 15, 30)
 
 class ChainAnswer(BaseModel):
     word: str = Field(..., min_length=2, max_length=8)
+    game_id: UUID | None = None
+    round: int | None = Field(default=None, ge=1)
 
 
 class ChainStart(BaseModel):
@@ -149,12 +155,13 @@ class ChainStart(BaseModel):
     duration_minutes: Optional[int] = Field(default=None, ge=1, le=CHAIN_MAX_MINUTES)
 
 
-async def _active_game(db: AsyncSession, room_id: UUID) -> Optional[IdiomChainGame]:
-    return (await db.execute(
-        select(IdiomChainGame).where(
-            IdiomChainGame.room_id == room_id, IdiomChainGame.status == "playing"
-        ).order_by(desc(IdiomChainGame.created_at)).limit(1)
-    )).scalar_one_or_none()
+async def _active_game(db: AsyncSession, room_id: UUID, *, lock: bool = False) -> Optional[IdiomChainGame]:
+    query = select(IdiomChainGame).where(
+        IdiomChainGame.room_id == room_id, IdiomChainGame.status == "playing"
+    ).order_by(desc(IdiomChainGame.created_at)).limit(1)
+    if lock:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    return (await db.execute(query)).scalar_one_or_none()
 
 
 def _parse_dt(value: Any) -> Optional[datetime]:
@@ -169,16 +176,18 @@ def _parse_dt(value: Any) -> Optional[datetime]:
     return dt
 
 
+def _expires_at(raw: str | None, created_at: datetime | None, default_minutes: int) -> datetime:
+    deadline = _parse_dt(raw)
+    if deadline is not None:
+        return deadline
+    base = created_at or utc_now()
+    if base.tzinfo is None:
+        base = base.replace(tzinfo=timezone.utc)
+    return base + timedelta(minutes=default_minutes)
+
+
 def _chain_expires_at(game: IdiomChainGame) -> datetime:
-    """本局截止时间；老局没有 expires_at 时按「开局时间 + 默认时长」兜底。"""
-    st = dict(game.state_json or {})
-    exp = _parse_dt(st.get("expires_at"))
-    if exp is None:
-        base = game.created_at or utc_now()
-        if base.tzinfo is None:
-            base = base.replace(tzinfo=timezone.utc)
-        exp = base + timedelta(minutes=CHAIN_DEFAULT_MINUTES)
-    return exp
+    return _expires_at((game.state_json or {}).get("expires_at"), game.created_at, CHAIN_DEFAULT_MINUTES)
 
 
 def _chain_is_expired(game: IdiomChainGame) -> bool:
@@ -270,11 +279,20 @@ async def _push_chain_update(db: AsyncSession, room: GroupRoom, game: IdiomChain
 
 async def _finish_chain(
     db: AsyncSession, room: GroupRoom, game: IdiomChainGame, reason: str = "timeout",
+    *, final_state: dict | None = None,
 ) -> Optional[List[dict]]:
-    """结束一局并播报前三名。用条件 UPDATE 保证并发下只结算一次。"""
-    from sqlalchemy import update as _update
+    """锁定当前局再读取比分，避免结算覆盖刚提交的答题。"""
+    locked = await db.scalar(
+        select(IdiomChainGame)
+        .where(IdiomChainGame.id == game.id, IdiomChainGame.status == "playing")
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked is None:
+        return None
 
-    st = dict(game.state_json or {})
+    game = locked
+    st = final_state if final_state is not None else dict(game.state_json or {})
     rows = _chain_rows(st)
     ranking = rows[:3]
     stamp = utc_now()
@@ -285,18 +303,10 @@ async def _finish_chain(
         "ended_at": stamp.isoformat(),
         "duration_minutes": st.get("duration_minutes") or CHAIN_DEFAULT_MINUTES,
     }
-    res = await db.execute(
-        _update(IdiomChainGame)
-        .where(IdiomChainGame.id == game.id, IdiomChainGame.status == "playing")
-        .values(status="ended", ended_at=stamp, state_json=st)
-    )
-    await db.commit()
-    if not res.rowcount:
-        return None  # 已被别的请求结算过
-
     game.status = "ended"
     game.ended_at = stamp
     game.state_json = st
+    await db.commit()
     await _bot_say(
         db, room, "chain",
         {"kind": "end", "reason": reason, "ranking": ranking,
@@ -346,15 +356,14 @@ async def chain_state(room_id: UUID, user: User = Depends(get_current_active_use
 async def chain_start(room_id: UUID, req: Optional[ChainStart] = None,
                       user: User = Depends(get_current_active_user),
                       db: AsyncSession = Depends(get_db)):
-    room = await _room(db, room_id)
+    room = await _room(db, room_id, lock=True)
 
     minutes = int((req.duration_minutes if req else None) or CHAIN_DEFAULT_MINUTES)
     minutes = max(1, min(CHAIN_MAX_MINUTES, minutes))
     now = utc_now()
     expires_at = now + timedelta(minutes=minutes)
 
-    old = await _active_game(db, room_id)
-    if old:
+    while old := await _active_game(db, room_id, lock=True):
         # 同一时间只允许一局：没到期就直接拒绝，到期的先结算掉
         if not _chain_is_expired(old):
             left = max(1, _chain_remaining_seconds(old) // 60)
@@ -363,6 +372,8 @@ async def chain_start(room_id: UUID, req: Optional[ChainStart] = None,
                 detail=f"本群已有一局接龙进行中（剩余约 {left} 分钟），先结束再开新局",
             )
         await _finish_chain(db, room, old, "timeout")
+        # 结算会提交事务。重新锁定群并再次检查，防止两人同时开局。
+        room = await _room(db, room_id, lock=True)
 
     first = pick_start()
     st = {
@@ -399,14 +410,19 @@ async def chain_start(room_id: UUID, req: Optional[ChainStart] = None,
 async def chain_answer(room_id: UUID, req: ChainAnswer,
                        user: User = Depends(get_current_active_user), db: AsyncSession = Depends(get_db)):
     room = await _room(db, room_id)
-    game = await _active_game(db, room_id)
+    game = await _active_game(db, room_id, lock=True)
     if not game:
+        if req.game_id is not None:
+            raise HTTPException(status_code=409, detail="这局接龙已结束，请查看最新进度")
         raise HTTPException(status_code=400, detail="当前没有进行中的接龙，先在工具箱里开局")
     if _chain_is_expired(game):
         await _finish_chain(db, room, game, "timeout")
         raise HTTPException(status_code=400, detail="本局已结束（时间到），最终排名已公布")
 
     st = dict(game.state_json or {})
+    current_round = int(st.get("round") or 1)
+    if (req.game_id is not None or req.round is not None) and (req.game_id, req.round) != (game.id, current_round):
+        raise HTTPException(status_code=409, detail="接龙已进入新一轮，请按最新读音提交")
     used: List[str] = list(st.get("used") or [])
     entries: List[dict] = list(st.get("entries") or [])
     eliminated: List[dict] = list(st.get("eliminated") or [])
@@ -463,13 +479,13 @@ async def chain_answer(room_id: UUID, req: ChainAnswer,
     st["entries"] = entries[-40:]
     st["eliminated"] = eliminated[-20:]
     st["scores"] = scores
-    st["round"] = int(st.get("round") or 1) + 1
-    game.state_json = st
-    await db.commit()
+    st["round"] = current_round + 1
 
     if ended_reason:
-        await _finish_chain(db, room, game, ended_reason)
+        await _finish_chain(db, room, game, ended_reason, final_state=st)
     else:
+        game.state_json = st
+        await db.commit()
         # 别人接着答题时，把最新读音推给所有打开面板的人（否则会拿旧读音去接）
         await _push_chain_update(db, room, game, "update")
 
@@ -534,18 +550,12 @@ class FeihuaStart(BaseModel):
 
 
 class FeihuaAnswer(BaseModel):
+    game_id: UUID | None = None
     verse: str = Field(..., min_length=1, max_length=40)
 
 
 def _feihua_expires_at(game: FeihuaGame) -> datetime:
-    st = dict(game.state_json or {})
-    exp = _parse_dt(st.get("expires_at"))
-    if exp is None:
-        base = game.created_at or utc_now()
-        if base.tzinfo is None:
-            base = base.replace(tzinfo=timezone.utc)
-        exp = base + timedelta(minutes=FEIHUA_DEFAULT_MINUTES)
-    return exp
+    return _expires_at((game.state_json or {}).get("expires_at"), game.created_at, FEIHUA_DEFAULT_MINUTES)
 
 
 def _feihua_is_expired(game: FeihuaGame) -> bool:
@@ -556,12 +566,13 @@ def _feihua_remaining_seconds(game: FeihuaGame) -> int:
     return max(0, int((_feihua_expires_at(game) - utc_now()).total_seconds()))
 
 
-async def _active_feihua(db: AsyncSession, room_id: UUID) -> Optional[FeihuaGame]:
-    return (await db.execute(
-        select(FeihuaGame).where(
-            FeihuaGame.room_id == room_id, FeihuaGame.status == "playing"
-        ).order_by(desc(FeihuaGame.created_at)).limit(1)
-    )).scalar_one_or_none()
+async def _active_feihua(db: AsyncSession, room_id: UUID, *, lock: bool = False) -> Optional[FeihuaGame]:
+    query = select(FeihuaGame).where(
+        FeihuaGame.room_id == room_id, FeihuaGame.status == "playing"
+    ).order_by(desc(FeihuaGame.created_at)).limit(1)
+    if lock:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    return await db.scalar(query)
 
 
 def _feihua_rows(st: dict) -> List[dict]:
@@ -622,9 +633,16 @@ async def _push_feihua_update(db: AsyncSession, room: GroupRoom, game: FeihuaGam
 
 async def _finish_feihua(db: AsyncSession, room: GroupRoom, game: FeihuaGame,
                          reason: str = "timeout") -> Optional[List[dict]]:
-    """结算并播报前三名；条件 UPDATE 保证并发下只结算一次。"""
-    from sqlalchemy import update as _update
-
+    """与答题共用行锁，等待未完成的答题后再读取最终成绩。"""
+    locked = await db.scalar(
+        select(FeihuaGame)
+        .where(FeihuaGame.id == game.id, FeihuaGame.status == "playing")
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked is None:
+        return None
+    game = locked
     st = dict(game.state_json or {})
     rows = _feihua_rows(st)
     stamp = utc_now()
@@ -637,18 +655,10 @@ async def _finish_feihua(db: AsyncSession, room: GroupRoom, game: FeihuaGame,
         "ended_at": stamp.isoformat(),
         "duration_minutes": st.get("duration_minutes") or FEIHUA_DEFAULT_MINUTES,
     }
-    res = await db.execute(
-        _update(FeihuaGame)
-        .where(FeihuaGame.id == game.id, FeihuaGame.status == "playing")
-        .values(status="ended", ended_at=stamp, state_json=st)
-    )
-    await db.commit()
-    if not res.rowcount:
-        return None
-
     game.status = "ended"
     game.ended_at = stamp
     game.state_json = st
+    await db.commit()
     await _bot_say(
         db, room, "feihua",
         {"kind": "end", "reason": reason, "flag": st.get("flag"),
@@ -728,6 +738,11 @@ async def feihua_try_verse(db: AsyncSession, room: GroupRoom, user: User, text: 
     flag = st.get("flag") or ""
     if not flag or flag not in poetry.normalize(text):
         return None
+    # 普通聊天不加锁；只有候选诗句才需要与面板答题串行。
+    expected = game.id
+    game = await _active_feihua(db, room.id, lock=True)
+    if not game or game.id != expected:
+        return None
     if _feihua_is_expired(game):
         await _finish_feihua(db, room, game, "timeout")
         return None
@@ -757,7 +772,9 @@ async def feihua_state(room_id: UUID, user: User = Depends(get_current_active_us
         "presets": list(FEIHUA_PRESET_MINUTES),
         "default_minutes": FEIHUA_DEFAULT_MINUTES,
         "flags": poetry.available_flags(60),
-        "poetry": poetry.stats(),
+        # 诗库规模是静态数据，前端面板并不消费，不要放进轮询响应里：
+        # 每次统计都要扫 80 万行 verses，会把事件循环卡住 200ms 以上。
+        # 需要时从 POST /feihua/start 或运维侧读取即可（stats() 已进程内缓存）。
     }
 
     game = await _active_feihua(db, room_id)
@@ -798,7 +815,7 @@ async def feihua_flags(room_id: UUID, q: Optional[str] = None,
 async def feihua_start(room_id: UUID, req: Optional[FeihuaStart] = None,
                        user: User = Depends(get_current_active_user),
                        db: AsyncSession = Depends(get_db)):
-    room = await _room(db, room_id)
+    room = await _room(db, room_id, lock=True)
 
     minutes = int((req.duration_minutes if req else None) or FEIHUA_DEFAULT_MINUTES)
     minutes = max(1, min(FEIHUA_MAX_MINUTES, minutes))
@@ -813,8 +830,7 @@ async def feihua_start(room_id: UUID, req: Optional[FeihuaStart] = None,
     now = utc_now()
     expires_at = now + timedelta(minutes=minutes)
 
-    old = await _active_feihua(db, room_id)
-    if old:
+    while old := await _active_feihua(db, room_id, lock=True):
         if not _feihua_is_expired(old):
             left = max(1, _feihua_remaining_seconds(old) // 60)
             raise HTTPException(
@@ -822,6 +838,7 @@ async def feihua_start(room_id: UUID, req: Optional[FeihuaStart] = None,
                 detail=f"本群已有一局飞花令进行中（剩余约 {left} 分钟），先结束再开新局",
             )
         await _finish_feihua(db, room, old, "timeout")
+        room = await _room(db, room_id, lock=True)
 
     library_count = poetry.flag_count(flag)
     st = {
@@ -865,7 +882,9 @@ async def feihua_answer(room_id: UUID, req: FeihuaAnswer,
                         user: User = Depends(get_current_active_user),
                         db: AsyncSession = Depends(get_db)):
     room = await _room(db, room_id)
-    game = await _active_feihua(db, room_id)
+    game = await _active_feihua(db, room_id, lock=True)
+    if req.game_id is not None and (not game or game.id != req.game_id):
+        raise HTTPException(status_code=409, detail="飞花令已换局，请按新令字作答")
     if not game:
         raise HTTPException(status_code=400, detail="当前没有进行中的飞花令，先在工具箱里开局")
     if _feihua_is_expired(game):
@@ -931,40 +950,148 @@ async def fortune_status(room_id: UUID, user: User = Depends(get_current_active_
             "remaining": max(0, FORTUNE_DAILY_LIMIT - used)}
 
 
+async def _fortune_member(db: AsyncSession, room_id: UUID, user_id: UUID) -> GroupMember:
+    member = await db.scalar(select(GroupMember).where(
+        GroupMember.room_id == room_id, GroupMember.user_id == user_id,
+    ))
+    if member is None:
+        raise HTTPException(status_code=403, detail="加入群聊后才能参与每日求签")
+    return member
+
+
+async def _fortune_draws(db: AsyncSession, user_id: UUID, day: str) -> list[DailyFortuneDraw]:
+    return list((await db.scalars(select(DailyFortuneDraw).where(
+        DailyFortuneDraw.user_id == user_id, DailyFortuneDraw.draw_date == day,
+    ).order_by(DailyFortuneDraw.occurrence))).all())
+
+
+def _fortune_view(draw: DailyFortuneDraw) -> dict:
+    return {**draw.result_json, "draw_id": str(draw.id), "date": draw.draw_date,
+            "occurrence": draw.occurrence}
+
+
+async def _own_fortune(db: AsyncSession, draw_id: UUID, user_id: UUID, day: str, *, lock: bool = False):
+    query = select(DailyFortuneDraw).where(
+        DailyFortuneDraw.id == draw_id, DailyFortuneDraw.user_id == user_id,
+        DailyFortuneDraw.draw_date == day,
+    )
+    draw = await db.scalar(query.with_for_update() if lock else query)
+    if draw is None:
+        raise HTTPException(status_code=404, detail="只能使用自己今天抽到的签")
+    return draw
+
+
+@router.get("/{room_id}/fortune/today")
+async def my_daily_fortunes(room_id: UUID, user: User = Depends(get_current_active_user),
+                            db: AsyncSession = Depends(get_db)):
+    member = await _fortune_member(db, room_id, user.id)
+    day = _today()
+    draws = await _fortune_draws(db, user.id, day)
+    share_ids = [uuid.uuid5(draw.id, str(room_id)) for draw in draws]
+    shared = set((await db.scalars(select(GroupMessage.id).where(GroupMessage.id.in_(share_ids)))).all()) if share_ids else set()
+    return {
+        "draws": [{**_fortune_view(draw), "shared": share_id in shared}
+                  for draw, share_id in zip(draws, share_ids)],
+        "remaining": max(0, FORTUNE_DAILY_LIMIT - len(draws)),
+        "ring_tier": member.fortune_ring_tier if member.fortune_ring_date == day else None,
+    }
+
+
 @router.post("/{room_id}/fortune")
 async def draw_daily_fortune(room_id: UUID, user: User = Depends(get_current_active_user),
                              db: AsyncSession = Depends(get_db)):
-    """每人每天限两次；结果由服务端决定，前端不能指定。"""
+    """次数跨群共享，按用户加锁以串行处理同时发来的求签。"""
+    member = await _fortune_member(db, room_id, user.id)
+    # FOR NO KEY UPDATE 串行化求签，同时允许群消息插入检查用户外键。
+    await db.scalar(select(User.id).where(User.id == user.id).with_for_update(key_share=True))
     day = _today()
-    rows = (await db.execute(
-        select(DailyFortuneDraw).where(
-            DailyFortuneDraw.user_id == user.id, DailyFortuneDraw.draw_date == day
-        )
-    )).scalars().all()
+    rows = await _fortune_draws(db, user.id, day)
     if len(rows) >= FORTUNE_DAILY_LIMIT:
-        raise HTTPException(status_code=429, detail="今天已经求过两次签啦，明天再来～")
-    seed = int(uuid.uuid4().int % (2 ** 31))
-    result = draw_fortune(seed)
+        raise HTTPException(status_code=429, detail="今天已经求过两次签，可以回看今天的签")
+
+    result = draw_fortune(uuid.uuid4().int % (2 ** 31))
     draw = DailyFortuneDraw(
         id=uuid.uuid4(), user_id=user.id, draw_date=day,
         occurrence=len(rows) + 1, tier=result["tier"], result_json=result,
     )
     db.add(draw)
-    # 求签也计入群经验：每天最多两次，避免刷分
+    await db.flush()
+
     from app.routers.chat import award_group_exp_flat
-    member = (await db.execute(
-        select(GroupMember).where(GroupMember.room_id == room_id, GroupMember.user_id == user.id)
-    )).scalar_one_or_none()
-    exp_info = await award_group_exp_flat(db, member, FORTUNE_GROUP_EXP) if member else {
-        "gain": 0, "group_level": 0, "level_up": False, "daily_left": 0,
-    }
+    exp_info = await award_group_exp_flat(db, member, FORTUNE_GROUP_EXP)
     await db.commit()
-    return {**result, "remaining": FORTUNE_DAILY_LIMIT - len(rows) - 1,
-            "date": day, "occurrence": draw.occurrence,
+    return {**_fortune_view(draw), "remaining": FORTUNE_DAILY_LIMIT - len(rows) - 1,
             "exp_gained": int(exp_info.get("gain") or 0),
             "group_level": int(exp_info.get("group_level") or 0),
             "level_up": bool(exp_info.get("level_up")),
             "daily_exp_left": int(exp_info.get("daily_left") or 0)}
+
+
+@router.post("/{room_id}/fortune/{draw_id}/share")
+async def share_daily_fortune(room_id: UUID, draw_id: UUID, user: User = Depends(get_current_active_user),
+                              db: AsyncSession = Depends(get_db)):
+    from app.routers.chat import _check_group_mute, next_seq_id, push_group_event
+
+    room = await _room(db, room_id)
+    member = await _fortune_member(db, room_id, user.id)
+    mute_reason = await _check_group_mute(room, user, member)
+    if mute_reason:
+        raise HTTPException(status_code=403, detail=mute_reason)
+    draw = await _own_fortune(db, draw_id, user.id, _today(), lock=True)
+    message_id = uuid.uuid5(draw.id, str(room_id))
+    msg = await db.get(GroupMessage, message_id)
+    already_shared = msg is not None
+    if msg is None:
+        result = dict(draw.result_json)
+        msg = GroupMessage(
+            id=message_id, room_id=room.id, sender_id=user.id, msg_type="fortune_card",
+            content=json.dumps({**result, "date": draw.draw_date, "text": f"每日求签 · {result['label']}"}, ensure_ascii=False),
+            seq_id=await next_seq_id(),
+        )
+        db.add(msg)
+        await db.commit()
+    elif msg.is_recalled:
+        return {"already_shared": True}
+
+    frame = {
+        "type": "group_msg", "room_id": str(room.id), "msg_id": str(msg.id),
+        "sender_id": str(user.id), "sender_username": user.username, "sender_nickname": user.nickname,
+        "sender_avatar": user.avatar_url or "", "sender_level": user.level,
+        "content": msg.content, "msg_type": msg.msg_type, "seq_id": msg.seq_id,
+        "is_recalled": False, "created_at": msg.created_at.isoformat(),
+    }
+    if not already_shared:
+        await push_group_event(db, room.id, room.is_public, frame, extra_target_id=str(user.id))
+    return {"already_shared": already_shared, "message": {**frame, "id": str(msg.id)}}
+
+
+class FortuneRingUpdate(BaseModel):
+    draw_id: UUID | None
+
+
+@router.put("/{room_id}/fortune/ring")
+async def update_fortune_ring(room_id: UUID, req: FortuneRingUpdate,
+                              user: User = Depends(get_current_active_user), db: AsyncSession = Depends(get_db)):
+    from app.routers.chat import push_group_event
+
+    room = await _room(db, room_id)
+    member = await _fortune_member(db, room_id, user.id)
+    day = _today()
+    tier = None
+    if req.draw_id is not None:
+        draw = await _own_fortune(db, req.draw_id, user.id, day)
+        if draw.tier not in FORTUNE_TIERS:
+            raise HTTPException(status_code=400, detail="这支签没有可佩戴的描边")
+        tier = draw.tier
+
+    member.fortune_ring_tier = tier
+    member.fortune_ring_date = day if tier else None
+    await db.commit()
+    ring = {"ring_tier": tier, "date": member.fortune_ring_date}
+    await push_group_event(db, room.id, room.is_public, {
+        "type": "group_fortune_ring", "room_id": str(room.id), "user_id": str(user.id), **ring,
+    }, extra_target_id=str(user.id))
+    return ring
 
 
 # ==================== 群投票 ====================
@@ -976,6 +1103,15 @@ class PollCreate(BaseModel):
     is_anonymous: bool = False
     max_choices: int = Field(1, ge=1, le=12)
     duration_hours: int = Field(72, ge=1, le=24 * 30)
+
+
+class PollUpdateReq(BaseModel):
+    title: Optional[str] = Field(None, min_length=2, max_length=200)
+    description: Optional[str] = Field(None, max_length=1000)
+    options: Optional[List[str]] = None
+    is_multiple: Optional[bool] = None
+    is_anonymous: Optional[bool] = None
+    max_choices: Optional[int] = Field(None, ge=1, le=12)
 
 
 class PollVoteReq(BaseModel):
@@ -1029,7 +1165,7 @@ async def _poll_result(db: AsyncSession, p: GroupPoll, user: User, detail: bool 
 @router.post("/{room_id}/polls")
 async def create_poll(room_id: UUID, req: PollCreate,
                       user: User = Depends(get_current_active_user), db: AsyncSession = Depends(get_db)):
-    await _room(db, room_id)
+    room = await _room(db, room_id)
     if not await _is_manager(db, room_id, user):
         raise HTTPException(status_code=403, detail="仅群主或管理员可发起群投票")
     clean = [o.strip()[:200] for o in req.options if o.strip()]
@@ -1048,7 +1184,68 @@ async def create_poll(room_id: UUID, req: PollCreate,
     for i, text in enumerate(clean):
         db.add(GroupPollOption(poll_id=p.id, option_text=text, sort_order=i))
     await db.commit()
+    from app.routers.chat import push_group_event
+    await push_group_event(db, room.id, room.is_public, {
+        "type": "group_poll_created", "poll_id": str(p.id), "title": p.title,
+    })
     return {"ok": True, "id": str(p.id)}
+
+
+@router.patch("/{room_id}/polls/{poll_id}")
+async def update_poll(room_id: UUID, poll_id: UUID, req: PollUpdateReq,
+                      user: User = Depends(get_current_active_user), db: AsyncSession = Depends(get_db)):
+    p = (await db.execute(
+        select(GroupPoll).where(GroupPoll.id == poll_id, GroupPoll.room_id == room_id)
+    )).scalar_one_or_none()
+    if not p:
+        raise HTTPException(status_code=404, detail="投票不存在")
+    if not await _is_manager(db, room_id, user):
+        raise HTTPException(status_code=403, detail="仅群主或管理员可修改投票")
+    if _expired(p):
+        raise HTTPException(status_code=400, detail="投票已结束，无法修改")
+    if req.title is not None:
+        p.title = req.title.strip()
+    if req.description is not None:
+        p.description = req.description
+    if req.is_anonymous is not None:
+        p.is_anonymous = req.is_anonymous
+    if req.is_multiple is not None:
+        p.is_multiple = req.is_multiple
+    if not p.is_multiple:
+        p.max_choices = 1
+    elif req.max_choices is not None:
+        p.max_choices = min(req.max_choices, 12)
+    if req.options is not None:
+        clean = [item.strip()[:200] for item in req.options if item.strip()]
+        if len(clean) < 2:
+            raise HTTPException(status_code=400, detail="至少需要两个有效选项")
+        votes = int(await db.scalar(
+            select(func.count()).select_from(GroupPollVote).where(GroupPollVote.poll_id == poll_id)
+        ) or 0)
+        if votes:
+            raise HTTPException(status_code=400, detail="已有成员投票，不能再修改选项")
+        await db.execute(GroupPollOption.__table__.delete().where(GroupPollOption.poll_id == poll_id))
+        for index, text in enumerate(clean):
+            db.add(GroupPollOption(poll_id=poll_id, option_text=text, sort_order=index))
+    await db.commit()
+    return await _poll_result(db, p, user)
+
+
+@router.delete("/{room_id}/polls/{poll_id}")
+async def delete_poll(room_id: UUID, poll_id: UUID,
+                      user: User = Depends(get_current_active_user), db: AsyncSession = Depends(get_db)):
+    p = (await db.execute(
+        select(GroupPoll).where(GroupPoll.id == poll_id, GroupPoll.room_id == room_id)
+    )).scalar_one_or_none()
+    if not p:
+        raise HTTPException(status_code=404, detail="投票不存在")
+    if not await _is_manager(db, room_id, user):
+        raise HTTPException(status_code=403, detail="仅群主或管理员可删除投票")
+    await db.execute(GroupPollVote.__table__.delete().where(GroupPollVote.poll_id == poll_id))
+    await db.execute(GroupPollOption.__table__.delete().where(GroupPollOption.poll_id == poll_id))
+    await db.delete(p)
+    await db.commit()
+    return {"ok": True}
 
 
 @router.get("/{room_id}/polls")
@@ -1165,3 +1362,49 @@ async def poll_report(room_id: UUID, poll_id: UUID,
             + (f"「{top['text']}」以 {top['votes']} 票（{top['percentage']}%）领先。" if top and top["votes"] else "暂无有效票数。")
         ),
     }
+
+@router.get("/{room_id}/game-overview")
+async def game_overview(room_id: UUID, response: Response, user: User = Depends(get_current_active_user),
+                        db: AsyncSession = Depends(get_db)):
+    """Public game summaries for a group member; no histories or private answers."""
+    from app.routers.draw_guess import DrawGuessBoard, _now as draw_now_ms, _viewer
+    from app.routers.undercover import UndercoverGame, SPEECH_PHASES, VOTE_PHASES
+
+    await _viewer(room_id, response, db, user)
+    now = int(utc_now().timestamp())
+    # DrawGuess stores Unix milliseconds; the other games use Unix seconds.
+    now_ms = draw_now_ms()
+    games = []
+    drawings = (await db.execute(select(
+        DrawGuessBoard.id, DrawGuessBoard.drawer_id, DrawGuessBoard.state["names"], DrawGuessBoard.ends_at,
+    ).where(DrawGuessBoard.room_id == room_id, DrawGuessBoard.ends_at > now_ms,
+            DrawGuessBoard.state["ended_reason"].astext.is_(None)).order_by(DrawGuessBoard.ends_at))).all()
+    for board_id, drawer, names, ends_at in drawings:
+        names = names or {}
+        games.append({"kind": "draw", "id": str(board_id), "host": names.get(str(drawer), "群友"),
+                      "players": len(names), "remaining": (ends_at - now_ms + 999) // 1000})
+    for model, kind, default_minutes, field in (
+        (IdiomChainGame, "chain", CHAIN_DEFAULT_MINUTES, "current_char"),
+        (FeihuaGame, "feihua", FEIHUA_DEFAULT_MINUTES, "flag"),
+    ):
+        game = (await db.execute(select(
+            model.id, model.created_at, model.state_json["expires_at"].as_string(), model.state_json[field].as_string(),
+        ).where(model.room_id == room_id, model.status == "playing")
+         .order_by(model.created_at.desc()).limit(1))).first()
+        if game:
+            game_id, created_at, deadline, prompt = game
+            remaining = int(_expires_at(deadline, created_at, default_minutes).timestamp()) - now
+            if remaining > 0:
+                games.append({"kind": kind, "id": str(game_id), "prompt": prompt, "remaining": remaining})
+    phases = {"lobby"} | SPEECH_PHASES | VOTE_PHASES
+    sessions = (await db.execute(select(
+        UndercoverGame.id, UndercoverGame.state["host"], UndercoverGame.state["players"],
+        UndercoverGame.state["phase"].astext, UndercoverGame.state["mode"].astext,
+    ).where(UndercoverGame.room_id == room_id, UndercoverGame.state["phase"].astext.in_(phases),
+            UndercoverGame.state["deadline"].astext.cast(BigInteger) > now)
+      .order_by(UndercoverGame.created_at.desc(), UndercoverGame.id.desc()))).all()
+    for game_id, host, players, phase, mode in sessions:
+        games.append({"kind": "undercover", "id": str(game_id), "host": players.get(host, "群友"),
+                      "players": len(players), "phase": phase, "mode": mode or "free",
+                      "joined": str(user.id) in players})
+    return {"games": games}

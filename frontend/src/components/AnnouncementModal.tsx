@@ -1,3 +1,4 @@
+import { useMotionProfile } from '../utils/motion';
 import React, { useState, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -9,12 +10,19 @@ import {
   Calendar,
   Search,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
+  MessageCircle,
+  Send,
+  CornerDownRight,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import { MarkdownImage } from './MarkdownImage';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
 import { apiClient } from '../api/client';
 import type { AnnouncementItem } from './AnnouncementTicker';
+import type { UserProfile } from '../types';
 
 interface Props {
   isOpen: boolean;
@@ -23,6 +31,8 @@ interface Props {
   onAcknowledge?: () => void;
   activeAnnouncements?: AnnouncementItem[];
   initialSelectedId?: number;
+  user?: UserProfile | null;
+  onRequireAuth?: () => void;
 }
 
 export const AnnouncementModal: React.FC<Props> = ({
@@ -31,13 +41,77 @@ export const AnnouncementModal: React.FC<Props> = ({
   onAcknowledge,
   activeAnnouncements = [],
   initialSelectedId,
+  user = null,
+  onRequireAuth,
 }) => {
+  const motionProfile = useMotionProfile();
   const [activeTab, setActiveTab] = useState<'current' | 'history'>('current');
   const [historyList, setHistoryList] = useState<AnnouncementItem[]>([]);
   const [selectedAnnouncement, setSelectedAnnouncement] = useState<AnnouncementItem | null>(null);
   const [loadingHistory, setLoadingHistory] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [filterLevel, setFilterLevel] = useState<string>('all');
+
+  type AnnouncementComment = {
+    id: string;
+    author: string;
+    content: string;
+    createdAt: string;
+    replies: { id: string; author: string; content: string; createdAt: string }[];
+  };
+  const [announcementComments, setAnnouncementComments] = useState<AnnouncementComment[]>([]);
+  const [commentsExpanded, setCommentsExpanded] = useState(false);
+  const [openReplies, setOpenReplies] = useState<Record<string, boolean>>({});
+  const [commentDraft, setCommentDraft] = useState('');
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const commentsKey = selectedAnnouncement ? `dc:announcement-comments:${selectedAnnouncement.id}` : '';
+
+  useEffect(() => {
+    if (!commentsKey) {
+      setAnnouncementComments([]);
+      setCommentsExpanded(false);
+      return;
+    }
+    try {
+      const raw = window.localStorage.getItem(commentsKey);
+      setAnnouncementComments(raw ? JSON.parse(raw) : []);
+    } catch {
+      setAnnouncementComments([]);
+    }
+    setCommentsExpanded(false);
+    setOpenReplies({});
+    setCommentDraft('');
+    setReplyDrafts({});
+  }, [commentsKey]);
+
+  const saveAnnouncementComments = (next: AnnouncementComment[]) => {
+    setAnnouncementComments(next);
+    if (commentsKey) {
+      try { window.localStorage.setItem(commentsKey, JSON.stringify(next)); } catch {}
+    }
+  };
+  const commentAuthor = user?.nickname || user?.username || '社区成员';
+  const submitAnnouncementComment = () => {
+    if (!user) { onRequireAuth?.(); return; }
+    const content = commentDraft.trim().slice(0, 500);
+    if (!content) return;
+    saveAnnouncementComments([
+      ...announcementComments,
+      { id: `${Date.now()}`, author: commentAuthor, content, createdAt: new Date().toISOString(), replies: [] },
+    ]);
+    setCommentDraft('');
+    setCommentsExpanded(true);
+  };
+  const submitAnnouncementReply = (commentId: string) => {
+    if (!user) { onRequireAuth?.(); return; }
+    const content = (replyDrafts[commentId] || '').trim().slice(0, 300);
+    if (!content) return;
+    saveAnnouncementComments(announcementComments.map((comment) => comment.id === commentId
+      ? { ...comment, replies: [...comment.replies, { id: `${Date.now()}`, author: commentAuthor, content, createdAt: new Date().toISOString() }] }
+      : comment));
+    setReplyDrafts((prev) => ({ ...prev, [commentId]: '' }));
+    setOpenReplies((prev) => ({ ...prev, [commentId]: true }));
+  };
 
   // 当弹窗打开时，根据传入的 initialSelectedId 设置选中的公告
   useEffect(() => {
@@ -188,8 +262,9 @@ export const AnnouncementModal: React.FC<Props> = ({
                 </div>
 
                 <button
+                  aria-label="关闭公告" type="button"
                   onClick={onClose}
-                  className="wb-pressable p-1.5 rounded-full hover:bg-wb-bg-subtle text-wb-text-muted hover:text-wb-text-primary transition-colors"
+                  className="wb-icon-action wb-pressable p-1.5 rounded-full hover:bg-wb-bg-subtle text-wb-text-muted hover:text-wb-text-primary transition-colors"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -214,8 +289,8 @@ export const AnnouncementModal: React.FC<Props> = ({
                     {activeTab === 'current' && (
                       <motion.div
                         layoutId="announcement-tab-active"
-                        className="absolute inset-0 bg-wb-text-primary rounded-capsule shadow-xs"
-                        transition={{ type: 'spring', stiffness: 500, damping: 35 }}
+                        className="wb-lens wb-lens-ink absolute inset-0 bg-wb-text-primary rounded-capsule shadow-xs"
+                        transition={motionProfile.spring({ type: 'spring', stiffness: 500, damping: 35 })}
                       />
                     )}
                     <span className="relative z-10">当前公告 {activeAnnouncements.length > 0 && `(${activeAnnouncements.length})`}</span>
@@ -232,8 +307,8 @@ export const AnnouncementModal: React.FC<Props> = ({
                     {activeTab === 'history' && (
                       <motion.div
                         layoutId="announcement-tab-active"
-                        className="absolute inset-0 bg-wb-text-primary rounded-capsule shadow-xs"
-                        transition={{ type: 'spring', stiffness: 500, damping: 35 }}
+                        className="wb-lens wb-lens-ink absolute inset-0 bg-wb-text-primary rounded-capsule shadow-xs"
+                        transition={motionProfile.spring({ type: 'spring', stiffness: 500, damping: 35 })}
                       />
                     )}
                     <span className="relative z-10 flex items-center gap-1.5">
@@ -293,7 +368,7 @@ export const AnnouncementModal: React.FC<Props> = ({
                     <div className="prose prose-sm dark:prose-invert max-w-none text-wb-text-primary leading-relaxed text-xs sm:text-sm">
                       <ReactMarkdown
                         remarkPlugins={[remarkGfm, remarkBreaks]}
-                        components={{
+                        components={{ img: MarkdownImage,
                           h1: ({ children }) => (
                             <h3 className="text-base font-bold text-wb-text-primary mt-4 mb-2">
                               {children}
@@ -350,6 +425,38 @@ export const AnnouncementModal: React.FC<Props> = ({
                       </ReactMarkdown>
                     </div>
 
+
+                    <section className="mt-5 rounded-2xl border border-wb-border-subtle bg-wb-bg-subtle/45 p-3.5 sm:p-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <h3 className="flex items-center gap-1.5 text-sm font-bold text-wb-text-primary"><MessageCircle className="h-4 w-4" />公告讨论</h3>
+                          <p className="mt-1 text-2xs text-wb-text-muted">有疑问可以直接留言，评论默认折叠，回复会收在对应楼层下。</p>
+                        </div>
+                        <button type="button" onClick={() => setCommentsExpanded((value) => !value)} className="inline-flex items-center gap-1 rounded-full border border-wb-border-subtle px-2.5 py-1 text-2xs font-semibold text-wb-text-secondary hover:bg-wb-bg-surface">
+                          {commentsExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                          {commentsExpanded ? '收起评论' : `评论（${announcementComments.length}）`}
+                        </button>
+                      </div>
+                      {commentsExpanded && (
+                        <div className="mt-3 space-y-2.5">
+                          {announcementComments.length === 0 ? <div className="rounded-xl border border-dashed border-wb-border-subtle px-3 py-4 text-center text-xs text-wb-text-muted">还没有评论，欢迎提问</div> : announcementComments.map((comment) => (
+                            <article key={comment.id} className="rounded-xl border border-wb-border-subtle bg-wb-bg-surface p-3">
+                              <div className="flex items-center justify-between gap-2 text-2xs text-wb-text-muted"><span className="font-semibold text-wb-text-secondary">{comment.author}</span><time>{formatTime(comment.createdAt)}</time></div>
+                              <p className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-relaxed text-wb-text-primary">{comment.content}</p>
+                              <button type="button" onClick={() => setOpenReplies((prev) => ({ ...prev, [comment.id]: !prev[comment.id] }))} className="mt-2 inline-flex items-center gap-1 text-2xs font-semibold text-wb-brand hover:underline">
+                                <CornerDownRight className="h-3 w-3" />{openReplies[comment.id] ? '收起回复' : `回复（${comment.replies.length}）`}
+                              </button>
+                              {openReplies[comment.id] && <div className="mt-2 space-y-2 border-l-2 border-wb-border-subtle pl-3">
+                                {comment.replies.map((reply) => <div key={reply.id} className="rounded-lg bg-wb-bg-subtle/60 px-2.5 py-2"><div className="flex justify-between gap-2 text-2xs text-wb-text-muted"><span className="font-semibold text-wb-text-secondary">{reply.author}</span><time>{formatTime(reply.createdAt)}</time></div><p className="mt-1 text-xs leading-relaxed text-wb-text-primary">{reply.content}</p></div>)}
+                                <div className="flex items-center gap-2"><input value={replyDrafts[comment.id] || ''} onChange={(event) => setReplyDrafts((prev) => ({ ...prev, [comment.id]: event.target.value }))} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submitAnnouncementReply(comment.id); } }} maxLength={300} placeholder={user ? '回复这条评论…' : '登录后参与回复'} className="min-w-0 flex-1 rounded-lg border border-wb-border-subtle bg-wb-bg-surface px-2.5 py-1.5 text-xs outline-none focus:border-wb-brand" /><button type="button" onClick={() => submitAnnouncementReply(comment.id)} className="rounded-lg bg-wb-text-primary p-2 text-wb-bg-page" aria-label="发送回复"><Send className="h-3.5 w-3.5" /></button></div>
+                              </div>}
+                            </article>
+                          ))}
+                          <div className="flex items-end gap-2 pt-1"><textarea value={commentDraft} onChange={(event) => setCommentDraft(event.target.value)} maxLength={500} rows={2} placeholder={user ? '在公告里提问或分享你的想法…' : '登录后可以发表评论'} className="min-h-[56px] min-w-0 flex-1 resize-none rounded-xl border border-wb-border-subtle bg-wb-bg-surface px-3 py-2 text-xs outline-none focus:border-wb-brand" /><button type="button" onClick={submitAnnouncementComment} className="inline-flex items-center gap-1.5 rounded-xl bg-wb-text-primary px-3 py-2 text-xs font-semibold text-wb-bg-page"><Send className="h-3.5 w-3.5" />发布</button></div>
+                        </div>
+                      )}
+                    </section>
+
                     {/* 移动端多条公告快速切换 */}
                     {activeAnnouncements.length > 1 && (
                       <div className="pt-4 border-t border-wb-border-subtle flex items-center justify-between">
@@ -391,12 +498,13 @@ export const AnnouncementModal: React.FC<Props> = ({
                         value={searchQuery}
                         onChange={(e) => setSearchQuery(e.target.value)}
                         placeholder="搜索历史更新日志、功能升级或公告关键词..."
-                        className="w-full h-8 pl-8 pr-3 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle text-xs text-wb-text-primary focus:outline-none focus:border-wb-text-primary placeholder:text-wb-text-muted"
+                        className="w-full min-h-9 pl-8 pr-10 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle text-xs text-wb-text-primary focus:outline-none focus:border-wb-text-primary placeholder:text-wb-text-muted"
                       />
                       {searchQuery && (
                         <button
+                          aria-label="清空公告搜索" type="button"
                           onClick={() => setSearchQuery('')}
-                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-wb-text-muted hover:text-wb-text-primary"
+                          className="wb-icon-action absolute right-0.5 top-1/2 -translate-y-1/2 text-wb-text-muted hover:text-wb-text-primary"
                         >
                           <X className="w-3 h-3" />
                         </button>

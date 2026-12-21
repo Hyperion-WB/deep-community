@@ -1,3 +1,4 @@
+import { useMotionProfile } from '../utils/motion';
 import React, { createContext, useContext, useState, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { CheckCircle2, AlertTriangle, XCircle, Info, X } from 'lucide-react';
@@ -60,6 +61,7 @@ export const useToast = () => {
 };
 
 export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const motionProfile = useMotionProfile();
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const removeToast = useCallback((id: string) => {
@@ -123,8 +125,8 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               initial={{ opacity: 0, y: -20, scale: 0.9 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: -16, scale: 0.95 }}
-              transition={{ type: 'spring', stiffness: 450, damping: 32 }}
-              className="pointer-events-auto flex items-center gap-2.5 px-4 py-2.5 max-w-sm sm:max-w-md bg-wb-bg-surface/96 backdrop-blur-2xl border border-wb-border-strong rounded-capsule shadow-[0_10px_30px_rgba(0,0,0,0.18)] dark:shadow-[0_14px_36px_rgba(0,0,0,0.6)] text-xs text-wb-text-primary select-none font-sans"
+              transition={motionProfile.spring({ type: 'spring', stiffness: 450, damping: 32 })}
+              className="wb-toast pointer-events-auto flex items-center gap-2.5 px-4 py-2.5 max-w-sm sm:max-w-md bg-wb-bg-surface/96 backdrop-blur-2xl border border-wb-border-strong rounded-capsule shadow-[0_10px_30px_rgba(0,0,0,0.18)] dark:shadow-[0_14px_36px_rgba(0,0,0,0.6)] text-xs text-wb-text-primary select-none font-sans"
             >
               {getIcon(item.type)}
               <span className="font-medium leading-relaxed break-words">{item.message}</span>

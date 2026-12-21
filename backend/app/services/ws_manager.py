@@ -19,6 +19,7 @@ class ConnectionManager:
     def __init__(self):
         self.active_connections: Dict[str, Set[WebSocket]] = {}
         self.subscriptions: Dict[str, Set[str]] = {}
+        self.battle_rooms: Dict[str, Set[str]] = {}
         self.instance_id = uuid.uuid4().hex
         self._redis = None
         self._fanout_task: Optional[asyncio.Task] = None
@@ -122,6 +123,11 @@ class ConnectionManager:
             }, ensure_ascii=False))
         except Exception:
             pass
+
+    async def broadcast_battle(self, match_id: str, message: dict):
+        targets = self.room_subscribers(f"battle:{match_id}")
+        await self._deliver_local(message, targets)
+        await self._publish(message, targets)
 
     async def _deliver_local(self, message: dict, targets: Optional[Iterable[str]] = None):
         """仅投递给本进程内的连接；targets=None 表示广播给本进程全部在线连接"""

@@ -1,3 +1,4 @@
+import { useConfirm } from './ConfirmModal';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Award, Loader2, Plus, Search, Trash2 } from 'lucide-react';
 import { apiClient } from '../api/client';
@@ -39,6 +40,7 @@ const TIER_LABEL = ['铜', '银', '金', '钻'];
 
 export const MedalAdminPanel: React.FC = () => {
   const toast = useToast();
+  const confirm = useConfirm();
   const [defs, setDefs] = useState<Def[]>([]);
   const [grants, setGrants] = useState<GrantRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -148,7 +150,7 @@ export const MedalAdminPanel: React.FC = () => {
   };
 
   const handleDeleteDef = async (definition: Def) => {
-    if (!window.confirm(`确认删除自定义勋章「${definition.name}」？已颁发的记录也会一并移除。`)) return;
+    if (!(await confirm({ title: '删除自定义勋章', description: `确认删除「${definition.name}」？已颁发的记录也会一并移除。`, confirmText: '删除', danger: true }))) return;
     try {
       await apiClient.delete(`/admin/achievements/defs/${encodeURIComponent(definition.code)}`);
       toast.success(`已删除「${definition.name}」`);
@@ -199,7 +201,7 @@ export const MedalAdminPanel: React.FC = () => {
   };
 
   const handleRevoke = async (row: GrantRow) => {
-    if (!window.confirm(`确认撤销 @${row.username} 的「${row.name}」？`)) return;
+    if (!(await confirm({ title: '撤销勋章', description: `确认撤销 @${row.username} 的「${row.name}」？`, confirmText: '撤销', danger: true }))) return;
     try {
       await apiClient.post('/admin/achievements/revoke', { user_id: row.user_id, code: row.code });
       toast.success('已撤销');
@@ -241,7 +243,7 @@ export const MedalAdminPanel: React.FC = () => {
               type="button"
               disabled={searching}
               onClick={handleFindUser}
-              className="wb-pressable px-3 py-2 rounded-xl border border-wb-border-strong bg-wb-bg-subtle text-wb-text-primary text-xs font-semibold flex items-center gap-1 disabled:opacity-50"
+              className="wb-control wb-pressable px-3 rounded-xl border border-wb-border-strong bg-wb-bg-subtle text-wb-text-primary text-xs font-semibold flex items-center gap-1 disabled:opacity-50"
             >
               {searching ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -303,7 +305,7 @@ export const MedalAdminPanel: React.FC = () => {
             type="button"
             disabled={granting}
             onClick={handleGrant}
-            className="wb-pressable px-4 py-2 rounded-capsule bg-wb-text-primary text-wb-bg-page text-xs font-bold disabled:opacity-50 flex items-center gap-1.5"
+            className="wb-control wb-control-capsule wb-pressable px-4 rounded-capsule bg-wb-text-primary text-wb-bg-page text-xs font-bold disabled:opacity-50 flex items-center gap-1.5"
           >
             {granting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
             颁发
@@ -373,7 +375,7 @@ export const MedalAdminPanel: React.FC = () => {
             type="button"
             disabled={creating}
             onClick={handleCreate}
-            className="wb-pressable px-4 py-2 rounded-capsule bg-wb-text-primary text-wb-bg-page text-xs font-bold disabled:opacity-50 flex items-center gap-1.5"
+            className="wb-control wb-control-capsule wb-pressable px-4 rounded-capsule bg-wb-text-primary text-wb-bg-page text-xs font-bold disabled:opacity-50 flex items-center gap-1.5"
           >
             {creating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
             创建
@@ -442,7 +444,7 @@ export const MedalAdminPanel: React.FC = () => {
             type="button"
             disabled={!target || settingTitle}
             onClick={handleSetTitle}
-            className="wb-pressable px-4 py-2 rounded-capsule bg-wb-text-primary text-wb-bg-page text-xs font-bold disabled:opacity-50"
+            className="wb-control wb-control-capsule wb-pressable px-4 rounded-capsule bg-wb-text-primary text-wb-bg-page text-xs font-bold disabled:opacity-50"
           >
             {settingTitle ? '设置中…' : target ? `应用到 @${target.username}` : '请先查找用户'}
           </button>

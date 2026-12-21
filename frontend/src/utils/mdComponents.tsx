@@ -7,6 +7,7 @@
  * 分享给详情页两处视图与编辑器预览，保证三处渲染一致。
  */
 export const mdTableComponents = {
+  a: ({ children, href, node: _node, ...props }: any) => <a href={href} {...props}>{children}</a>,
   table: ({ children, ...props }: any) => (
     <div className="wb-md-table-wrap">
       <table className="wb-md-table" {...props}>{children}</table>

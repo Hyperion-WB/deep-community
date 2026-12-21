@@ -6,13 +6,14 @@ import time
 import uuid
 from uuid import UUID, uuid4
 from datetime import datetime, timezone, timedelta, date
-from typing import Annotated, List, Optional, Any, Union
+from typing import Annotated, List, Optional, Any, Union, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, or_, and_, desc, delete, func, update, true
+from sqlalchemy import select, or_, and_, desc, delete, func, update, true, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import selectinload
-from app.core.database import get_db, AsyncSessionLocal
+from sqlalchemy.orm import joinedload, selectinload
+from app.core.database import get_db, AsyncSessionLocal, get_redis
+from app.core.cache import get_cached_json, set_cached_json
 from app.core.security import decode_token
 from app.models.chat import (
     Conversation,
@@ -28,6 +29,9 @@ from app.models.chat import (
     GroupSpecialBadge,
 )
 from app.models.user import User, Follow, UserBlock
+from app.models.post import Post
+from app.models.game_platform import BattleMatch, BattleSpectatorSession
+from app.core.timezone import SITE_TZ, utc_now
 from app.models.system import Notification
 from app.schemas.interaction import (
     ConversationResponse,
@@ -71,12 +75,46 @@ ACTIVITY_MSG_TYPES = ("chain", "poll", "fortune", "feihua")
 # 群聊消息分页默认大小，前端据此判断是否还有更早历史
 GROUP_PAGE_SIZE = 50
 
-def _preview_text(content: str, limit: int = 50) -> str:
+_GROUP_PREVIEW_LABELS = {
+    "chain": "成语接龙", "feihua": "飞花令", "poll": "群投票", "fortune": "每日求签",
+    "fortune_card": "签文分享", "post_share": "文章分享", "dice": "掷骰子", "checkin": "群签到",
+}
+
+
+def _group_card_preview(kind: str, content: str, limit: int) -> str:
+    # Resolve the type before truncation. Never persist a fragment of a card payload as a reply.
+    label = "[" + _GROUP_PREVIEW_LABELS[kind] + "]"
+    raw = (content or "").strip()
+    detail = ""
+    if raw.startswith(("{", "[")):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return label[:limit]
+        if isinstance(data, dict):
+            if kind == "dice":
+                points = data.get("points")
+                if type(points) is int and 1 <= points <= 6:
+                    detail = f"{points} 点"
+            else:
+                for key in ("title", "label", "headline", "name", "user_word", "word", "text"):
+                    value = data.get(key)
+                    if isinstance(value, str) and value.strip() and not value.lstrip().startswith(("{", "[")):
+                        detail = value
+                        break
+    elif kind in {"checkin", "fortune", "poll"}:
+        detail = raw
+    return (label + " " + " ".join(detail.split())).strip()[:limit]
+
+
+def _preview_text(content: str, limit: int = 50, *, msg_type: str | None = None) -> str:
     """会话列表预览：先把图片/表情地址折叠成占位词，再截断。
 
     之前直接 clean_content[:50]，图片 URL 被截成半截 /uploads/2026/... 路径，
     前端正则（要求以扩展名结尾）匹配不上，列表里就露出了一串存储路径。
     """
+    if msg_type in _GROUP_PREVIEW_LABELS:
+        return _group_card_preview(msg_type, content, limit)
     import re as _re
     c = (content or "").strip()
     if not c:
@@ -199,7 +237,9 @@ async def _group_reply_snapshot(db, room_id, reply_id):
     if not row:
         return None, "", ""
     origin, sender = row
-    return origin.id, (sender.nickname or sender.username), _reply_snippet_of(origin.content)
+    snippet = (_preview_text(origin.content, msg_type=origin.msg_type)
+               if origin.msg_type in _GROUP_PREVIEW_LABELS else _reply_snippet_of(origin.content))
+    return origin.id, (sender.nickname or sender.username), snippet
 
 
 async def _direct_reply_snapshot(db, conversation_id, reply_id):
@@ -229,7 +269,8 @@ _BEIJING_TZ = timezone(timedelta(hours=8))
 
 
 # ---- 群聊独立等级 / 经验 / 铭牌 ----
-GROUP_LEVEL_MAX = 20
+GROUP_LEVEL_MAX = 50
+GROUP_HUMAN_LEVEL_MAX = GROUP_LEVEL_MAX - 1
 # 升级所需经验：1→2 100、2→3 150、3→4 200、4→5 200，此后每级固定 200
 GROUP_LEVEL_STEPS = [100, 150] + [200] * 60
 GROUP_DAILY_MSG_CAP = 20        # 每日计分发言条数
@@ -240,7 +281,13 @@ GROUP_BADGE_NAMES = [
     "刚来蹭网", "潜水观光", "偶尔冒泡", "水群新兵", "稳定出没",
     "话题搭子", "吃瓜选手", "消息机器", "群聊常客", "活跃选手",
     "话题发动机", "楼王预备役", "抬杠大师", "爆料观察员", "气氛支柱",
-    "常驻原住民", "群里老面孔", "传说路人", "群内传说", "次元锚点",
+    "常驻原住民", "群里老面孔", "传说路人", "群内传说", "星火巡游",
+    "晴海报信", "茶楼说书", "竹间知音", "月下领航", "云台执笔",
+    "熔金旅人", "青岚守望", "夜航观星", "飞花掌柜", "长街拾光",
+    "霓光织手", "深海听潮", "绛雪来客", "山门领路", "层云放歌",
+    "琥珀见证", "松风信使", "长夜点灯", "赤霞奏鸣", "镜湖浮影",
+    "苍穹引路", "玫瑰星轨", "银湾归帆", "极光漫游", "曙光织梦",
+    "云外踏歌", "余晖收藏", "流光见证", "天幕点星", "次元锚点",
 ]
 
 
@@ -248,7 +295,7 @@ def group_level_of(exp: int) -> int:
     """按阶梯阈值算群等级：100 / 150 / 200 / 200 / 200…"""
     left = max(0, int(exp or 0))
     lvl = 1
-    while lvl < GROUP_LEVEL_MAX:
+    while lvl < GROUP_HUMAN_LEVEL_MAX:
         need = GROUP_LEVEL_STEPS[min(lvl - 1, len(GROUP_LEVEL_STEPS) - 1)]
         if left < need:
             break
@@ -257,21 +304,23 @@ def group_level_of(exp: int) -> int:
     return lvl
 
 
-def group_level_progress(exp: int) -> dict:
+def group_level_progress(exp: int, *, is_bot: bool = False) -> dict:
     """当前等级、本级已得经验、升下一级所需经验，供前端展示进度。"""
+    if is_bot:
+        return {"level": GROUP_LEVEL_MAX, "in_level": 0, "need": 0, "total": int(exp or 0)}
     left = max(0, int(exp or 0))
     lvl = 1
-    while lvl < GROUP_LEVEL_MAX:
+    while lvl < GROUP_HUMAN_LEVEL_MAX:
         need = GROUP_LEVEL_STEPS[min(lvl - 1, len(GROUP_LEVEL_STEPS) - 1)]
         if left < need:
             break
         left -= need
         lvl += 1
-    need = GROUP_LEVEL_STEPS[min(lvl - 1, len(GROUP_LEVEL_STEPS) - 1)] if lvl < GROUP_LEVEL_MAX else 0
+    need = GROUP_LEVEL_STEPS[min(lvl - 1, len(GROUP_LEVEL_STEPS) - 1)] if lvl < GROUP_HUMAN_LEVEL_MAX else 0
     return {"level": lvl, "in_level": left, "need": need, "total": int(exp or 0)}
 
 
-def group_badge_of(member: Optional[GroupMember]) -> tuple:
+def group_badge_of(member: Optional[GroupMember], *, is_bot: bool = False) -> tuple:
     """返回 (配色用的等级 id, 展示文字)。
 
     规则（v2）：
@@ -280,7 +329,7 @@ def group_badge_of(member: Optional[GroupMember]) -> tuple:
     """
     if not member:
         return 1, GROUP_BADGE_NAMES[0]
-    lvl = group_level_of(getattr(member, "group_exp", 0))
+    lvl = GROUP_LEVEL_MAX if is_bot else group_level_of(getattr(member, "group_exp", 0))
     special = (getattr(member, "special_badge_name", None) or "").strip()
     if special:
         return lvl, special[:32]
@@ -306,7 +355,7 @@ def _sync_group_level(member: Optional[GroupMember]) -> tuple[int, bool]:
     return lvl, lvl > before
 
 
-async def award_group_exp(db: AsyncSession, member: Optional[GroupMember], content: str = "") -> dict:
+async def _award_group_exp_db(db: AsyncSession, member: Optional[GroupMember], content: str = "") -> dict:
     """群聊经验：每日发言条数 + 互动次数(@) + 互动热度(长内容)，线性累积但每日封顶。"""
     if not member:
         return {"gain": 0, "group_exp": 0, "group_level": 1, "level_up": False, "daily_left": 0}
@@ -386,7 +435,7 @@ def _match_checkin_slot(slots, hm: str):
     return "", False
 
 
-async def award_group_exp_flat(db: AsyncSession, member: Optional[GroupMember], amount: int) -> dict:
+async def _award_group_exp_flat_db(db: AsyncSession, member: Optional[GroupMember], amount: int) -> dict:
     """按固定值发群经验（接龙 / 飞花令 / 求签等），同样受每日经验上限约束。
 
     返回值带上本次实得经验、发完后的等级与今日剩余额度：
@@ -422,6 +471,223 @@ async def award_group_exp_flat(db: AsyncSession, member: Optional[GroupMember], 
         "daily_left": max(0, GROUP_DAILY_EXP_CAP - int(member.today_exp_gained or 0)),
         "capped": False,
     }
+
+
+_GM_STATS_PREFIX = "cache:gmstats:"
+_GM_STATS_TTL = 7 * 24 * 3600
+
+_GM_APPLY_LUA = """
+local d = redis.call('HGET', KEYS[1], 'date')
+if d ~= ARGV[1] then
+  redis.call('DEL', KEYS[1])
+  redis.call('HSET', KEYS[1], 'date', ARGV[1])
+end
+local earned = math.max(tonumber(redis.call('GET', KEYS[2]) or '0'), tonumber(ARGV[7]))
+local gain = math.min(tonumber(ARGV[2]), math.max(0, tonumber(ARGV[8]) - earned))
+redis.call('HINCRBY', KEYS[1], 'exp', gain)
+redis.call('HINCRBY', KEYS[1], 'msgs', ARGV[3])
+redis.call('HINCRBY', KEYS[1], 'earned', gain)
+redis.call('HINCRBY', KEYS[1], 'inter', ARGV[4])
+redis.call('HINCRBY', KEYS[1], 'heat', ARGV[5])
+redis.call('EXPIRE', KEYS[1], ARGV[6])
+redis.call('SET', KEYS[2], earned + gain, 'EX', ARGV[6])
+return {gain, earned + gain}
+"""
+
+_GM_DRAIN_LUA = """
+local v = redis.call('HGETALL', KEYS[1])
+redis.call('DEL', KEYS[1])
+return v
+"""
+
+
+def _gm_stats_key(member_id) -> str:
+    return f"{_GM_STATS_PREFIX}{member_id}"
+
+
+async def _read_gm_pending(member_id) -> dict:
+    redis = get_redis()
+    if not redis:
+        return {}
+    try:
+        raw = await redis.hgetall(_gm_stats_key(member_id))
+    except Exception:
+        return {}
+    if not raw:
+        return {}
+    out = {"date": raw.get("date", "")}
+    for field in ("exp", "msgs", "earned", "inter", "heat"):
+        try:
+            out[field] = int(raw.get(field, 0) or 0)
+        except Exception:
+            out[field] = 0
+    return out
+
+
+async def _add_gm_pending(member_id, today: str, *, exp, earned, msgs=0, inter=0, heat=0) -> tuple[int, int] | None:
+    redis = get_redis()
+    if not redis:
+        return None
+    try:
+        # 单日计数独立于缓冲哈希，定时落库期间仍然能原子校验额度。
+        gain, total = await redis.eval(
+            _GM_APPLY_LUA, 2, _gm_stats_key(member_id), f"cache:gmquota:{member_id}:{today}",
+            today, int(exp), int(msgs), int(inter), int(heat), _GM_STATS_TTL, int(earned), GROUP_DAILY_EXP_CAP,
+        )
+        return int(gain), int(total)
+    except Exception:
+        return None
+
+
+async def award_group_exp(db: AsyncSession, member: Optional[GroupMember], content: str = "") -> dict:
+    """群聊经验：写入 Redis 缓冲，由定时任务每 30 秒批量落库。
+
+    过去每条群消息都会 UPDATE group_members 一次（252 行的表累计 114 万次更新，
+    触发 4000+ 次 autovacuum）。现在单条消息只做一次 Redis HINCRBY，
+    读取时用「DB 值 + 未落库缓冲」计算当前经验/等级，展示最多滞后 30 秒。
+    """
+    if not member:
+        return {"gain": 0, "group_exp": 0, "group_level": 1, "level_up": False, "daily_left": 0}
+    today = _group_today()
+    today_str = str(today)
+    pending = await _read_gm_pending(member.id)
+    same_day = pending.get("date") == today_str
+    db_msgs = (getattr(member, "today_msg_count", 0) or 0) if getattr(member, "today_exp_date", None) == today else 0
+    db_earned = (getattr(member, "today_exp_gained", 0) or 0) if getattr(member, "today_exp_date", None) == today else 0
+    base_exp = int(getattr(member, "group_exp", 0) or 0)
+    p_msgs = pending.get("msgs", 0) if same_day else 0
+    p_earned = pending.get("earned", 0) if same_day else 0
+    p_exp = pending.get("exp", 0) if same_day else 0
+
+    msgs = db_msgs + p_msgs
+    earned = db_earned + p_earned
+    effective_exp = base_exp + p_exp
+
+    gain = 0
+    add_msgs = 0
+    add_inter = 0
+    add_heat = 0
+    if msgs < GROUP_DAILY_MSG_CAP:
+        add_msgs = 1
+        gain += 2
+    if "@" in (content or ""):
+        add_inter = 1
+        gain += 1
+    heat = min(3, len(content or "") // 50)
+    if heat:
+        add_heat = heat
+        gain += heat
+
+    recorded = await _add_gm_pending(
+        member.id, today_str, exp=gain, earned=earned, msgs=add_msgs, inter=add_inter, heat=add_heat,
+    )
+    if recorded is None:
+        # Redis 不可用时退回原来的逐条写库，保证经验不丢
+        return await _award_group_exp_db(db, member, content)
+
+    gain, total_today = recorded
+    level_before = group_level_of(effective_exp)
+    level_after = group_level_of(effective_exp + gain)
+    return {
+        "gain": gain,
+        "group_exp": effective_exp + gain,
+        "group_level": level_after,
+        "level_up": level_after > level_before,
+        "daily_left": max(0, GROUP_DAILY_EXP_CAP - total_today),
+        "capped": gain == 0 and total_today >= GROUP_DAILY_EXP_CAP,
+    }
+
+
+async def award_group_exp_flat(db: AsyncSession, member: Optional[GroupMember], amount: int) -> dict:
+    """固定群经验（接龙/飞花令/求签）：同样走 Redis 缓冲，受每日上限约束。"""
+    if not member or amount <= 0:
+        return {"gain": 0, "group_exp": 0, "group_level": 1, "level_up": False, "daily_left": 0}
+    today = _group_today()
+    today_str = str(today)
+    pending = await _read_gm_pending(member.id)
+    same_day = pending.get("date") == today_str
+    db_earned = (getattr(member, "today_exp_gained", 0) or 0) if getattr(member, "today_exp_date", None) == today else 0
+    base_exp = int(getattr(member, "group_exp", 0) or 0)
+    p_earned = pending.get("earned", 0) if same_day else 0
+    p_exp = pending.get("exp", 0) if same_day else 0
+    effective_exp = base_exp + p_exp
+    earned = db_earned + p_earned
+    recorded = await _add_gm_pending(member.id, today_str, exp=amount, earned=earned)
+    if recorded is None:
+        return await _award_group_exp_flat_db(db, member, amount)
+    gain, total_today = recorded
+    level_before = group_level_of(effective_exp)
+    level_after = group_level_of(effective_exp + gain)
+    return {
+        "gain": gain,
+        "group_exp": effective_exp + gain,
+        "group_level": level_after,
+        "level_up": level_after > level_before,
+        "daily_left": max(0, GROUP_DAILY_EXP_CAP - total_today),
+        "capped": gain == 0 and total_today >= GROUP_DAILY_EXP_CAP,
+    }
+
+
+async def flush_group_stats(limit: int = 300) -> int:
+    """把 Redis 里累计的群经验/计数批量写回 group_members（每 30 秒一次）。"""
+    redis = get_redis()
+    if not redis:
+        return 0
+    keys = []
+    try:
+        async for key in redis.scan_iter(match=f"{_GM_STATS_PREFIX}*", count=limit):
+            keys.append(key)
+            if len(keys) >= limit:
+                break
+    except Exception:
+        return 0
+    if not keys:
+        return 0
+
+    applied = 0
+    async with AsyncSessionLocal() as db:
+        for key in keys:
+            try:
+                raw = await redis.eval(_GM_DRAIN_LUA, 1, key)
+            except Exception:
+                continue
+            if not raw:
+                continue
+            data = dict(zip(raw[::2], raw[1::2]))
+            try:
+                member_id = UUID(key.rsplit(":", 1)[-1])
+            except (ValueError, TypeError):
+                continue
+            member = await db.get(GroupMember, member_id)
+            if not member:
+                continue
+            today = _group_today()
+            date = data.get("date", "")
+            today_str = str(today)
+            exp = int(data.get("exp", 0) or 0)
+            inter = int(data.get("inter", 0) or 0)
+            heat = int(data.get("heat", 0) or 0)
+            if date == today_str:
+                msgs = int(data.get("msgs", 0) or 0)
+                earned = int(data.get("earned", 0) or 0)
+                if getattr(member, "today_exp_date", None) == today:
+                    member.today_msg_count = (member.today_msg_count or 0) + msgs
+                    member.today_exp_gained = (member.today_exp_gained or 0) + earned
+                else:
+                    member.today_exp_date = today
+                    member.today_msg_count = msgs
+                    member.today_exp_gained = earned
+            else:
+                member.today_exp_date = today
+                member.today_msg_count = 0
+                member.today_exp_gained = 0
+            member.group_exp = (member.group_exp or 0) + exp
+            member.interaction_count = (member.interaction_count or 0) + inter
+            member.heat_score = (member.heat_score or 0) + heat
+            member.group_level = group_level_of(member.group_exp)
+            applied += 1
+        await db.commit()
+    return applied
 
 
 async def maybe_group_checkin(db: AsyncSession, room: GroupRoom,
@@ -461,15 +727,14 @@ async def maybe_group_checkin(db: AsyncSession, room: GroupRoom,
 
     # 每天打卡经验上限 10 分：后续打卡只记次数
     today_exp = sum(int(r.exp or 0) for r in rows)
-    bonus = max(0, min(CHECKIN_EXP_PER_TIME, CHECKIN_DAILY_EXP_CAP - today_exp))
+    requested = max(0, min(CHECKIN_EXP_PER_TIME, CHECKIN_DAILY_EXP_CAP - today_exp))
+    reward = await award_group_exp_flat(db, member, requested) if requested else {}
+    bonus = int(reward.get("gain", 0))
 
     db.add(GroupCheckin(
         id=uuid4(), room_id=room.id, user_id=member.user_id,
         checkin_date=today, occurrence=used + 1, slot_name=slot_name, exp=bonus,
     ))
-    if bonus > 0:
-        member.group_exp = (getattr(member, "group_exp", 0) or 0) + bonus
-        _sync_group_level(member)
     return "checkin", bonus, used + 1, ""
 
 
@@ -744,6 +1009,7 @@ async def notify_group_members_changed(db: AsyncSession, room_id: UUID, is_publi
 @router.get("/unread-count")
 async def get_total_unread_count(
     muted: str = Query("", max_length=2000),
+    refresh: int = Query(0),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
@@ -762,6 +1028,14 @@ async def get_total_unread_count(
         except (ValueError, TypeError):
             continue
 
+    # 未读数被导航栏、聊天页、通知抽屉多处轮询；5 秒缓存足够，
+    # 能挡掉同一用户短时间内重复的 count 查询。
+    cache_key = f"cache:chat:unread:{user.id}"
+    if not muted_ids and not refresh:
+        cached = await get_cached_json(cache_key)
+        if cached is not None:
+            return {"unread_count": int(cached)}
+
     query = (
         select(func.count(Message.id))
         .join(Conversation, Message.conversation_id == Conversation.id)
@@ -775,22 +1049,30 @@ async def get_total_unread_count(
     )
     private_cnt = (await db.execute(query)).scalar() or 0
 
-    # 群聊未读：只统计加入(或上次已读)之后、非本人发送的消息
-    group_cnt = (await db.execute(
-        select(func.count(GroupMessage.id))
-        .join(GroupMember, and_(
-            GroupMember.room_id == GroupMessage.room_id,
-            GroupMember.user_id == user.id
-        ))
-        .where(
-            GroupMessage.sender_id != user.id,
-            GroupMessage.msg_type.notin_(ACTIVITY_MSG_TYPES),
-            GroupMessage.created_at > func.coalesce(GroupMember.last_read_at, GroupMember.joined_at),
-            ~GroupMessage.room_id.in_(muted_ids) if muted_ids else true(),
-        )
-    )).scalar() or 0
+    # 群聊未读：按成员房间逐个子查询，避免把全表 group_messages 扫一遍。
+    # 之前的 JOIN + count 会走 Seq Scan（实测 5.8 万行约 100ms），
+    # 改成相关子查询后可命中 (room_id, created_at) 索引（约 4ms）。
+    muted_clause = "AND m.room_id <> ALL(CAST(:muted AS uuid[]))" if muted_ids else ""
+    group_cnt = await db.scalar(text(f"""
+        SELECT COALESCE(SUM(c), 0) FROM (
+            SELECT (
+                SELECT count(*)
+                FROM group_messages gm
+                WHERE gm.room_id = m.room_id
+                  AND gm.sender_id <> m.user_id
+                  AND gm.msg_type NOT IN ('chain', 'poll', 'fortune', 'feihua')
+                  AND gm.created_at > COALESCE(m.last_read_at, m.joined_at)
+            ) AS c
+            FROM group_members m
+            WHERE m.user_id = :uid
+            {muted_clause}
+        ) s
+    """), {"uid": user.id, "muted": muted_ids}) or 0
 
-    return {"unread_count": private_cnt + group_cnt}
+    total_unread = private_cnt + group_cnt
+    if not muted_ids:
+        await set_cached_json(cache_key, total_unread, ttl=5)
+    return {"unread_count": total_unread}
 
 @router.get("/conversations", response_model=List[ConversationResponse])
 async def list_conversations(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
@@ -928,7 +1210,9 @@ async def get_messages(
     page: int = Query(1, ge=1),
     size: int = Query(30, ge=1, le=100),
     user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    mark_read: bool = True,
+    before_message_id: Optional[UUID] = None,
 ):
     conv_q = select(Conversation).where(Conversation.id == conv_id)
     conv = (await db.execute(conv_q)).scalar_one_or_none()
@@ -946,39 +1230,58 @@ async def get_messages(
     my_cleared_at = getattr(conv, _cleared_flag_for(conv, user.id))
     if my_cleared_at:
         m_query = m_query.where(Message.created_at > my_cleared_at)
+    if before_message_id is not None:
+        anchor = await db.scalar(select(Message).where(
+            Message.id == before_message_id, Message.conversation_id == conv_id,
+        ))
+        if not anchor or (my_cleared_at and anchor.created_at <= my_cleared_at):
+            return []
+        earlier = and_(Message.seq_id.is_(None), Message.id < anchor.id)
+        if anchor.seq_id is not None:
+            earlier = or_(
+                Message.seq_id.is_(None), Message.seq_id < anchor.seq_id,
+                and_(Message.seq_id == anchor.seq_id, Message.id < anchor.id),
+            )
+        m_query = m_query.where(or_(
+            Message.created_at < anchor.created_at,
+            and_(Message.created_at == anchor.created_at, earlier),
+        ))
+        offset = 0
     m_query = m_query.order_by(
-        Message.created_at.desc(), Message.seq_id.desc().nulls_last()
+        Message.created_at.desc(), Message.seq_id.desc().nulls_last(), Message.id.desc()
     ).offset(offset).limit(size)
     res = await db.execute(m_query)
     messages = res.scalars().all()
     # 按时间正序返回给前端渲染
     messages.reverse()
 
-    # 自动将对方发来的未读消息标记为已读
-    mark_stmt = (
-        update(Message)
-        .where(Message.conversation_id == conv_id, Message.sender_id != user.id, Message.is_read == False)
-        .values(is_read=True)
-    )
-    await db.execute(mark_stmt)
-
-    # 同步将对应的私信通知标记为已读
-    notif_stmt = (
-        update(Notification)
-        .where(
-            Notification.receiver_id == user.id,
-            Notification.target_id == conv_id,
-            Notification.action_type == "chat_message",
-            Notification.is_read == False
+    if mark_read and before_message_id is None:
+        # 兼容仍由首次读取消息触发已读的旧客户端。
+        mark_stmt = (
+            update(Message)
+            .where(Message.conversation_id == conv_id, Message.sender_id != user.id, Message.is_read == False)
+            .values(is_read=True)
         )
-        .values(is_read=True)
-    )
-    await db.execute(notif_stmt)
-    await db.commit()
+        await db.execute(mark_stmt)
+
+        # 同步将对应的私信通知标记为已读
+        notif_stmt = (
+            update(Notification)
+            .where(
+                Notification.receiver_id == user.id,
+                Notification.target_id == conv_id,
+                Notification.action_type == "chat_message",
+                Notification.is_read == False
+            )
+            .values(is_read=True)
+        )
+        await db.execute(notif_stmt)
+        await db.commit()
 
     return [
         MessageResponse(
             id=m.id,
+            client_msg_id=m.client_msg_id if m.sender_id == user.id else None,
             conversation_id=m.conversation_id,
             sender_id=m.sender_id,
             msg_type=m.msg_type,
@@ -1079,6 +1382,18 @@ async def get_recalled_message_original(
         raise HTTPException(status_code=400, detail="该消息未撤回")
     return {"content": msg.content or ""}
 
+def _outgoing_message_id(scope: str, target_id: UUID, user_id: UUID, token: str | None) -> UUID:
+    if not token:
+        return uuid.uuid4()
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"deepcommunity:{scope}:{target_id}:{user_id}:{token}")
+
+
+async def _lock_outgoing_message(db: AsyncSession, message_id: UUID) -> None:
+    from sqlalchemy import text
+
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": str(message_id)})
+
+
 @router.post("/{conv_id}/messages", response_model=MessageResponse)
 async def send_message_http(
     conv_id: UUID,
@@ -1086,15 +1401,25 @@ async def send_message_http(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """HTTP 方式发送私信消息 (WebSocket 故障或断开时的无缝降级通道)"""
+    """提交私信，按客户端发送编号去重。"""
     conv_q = select(Conversation).where(Conversation.id == conv_id)
     conv = (await db.execute(conv_q)).scalar_one_or_none()
     if not conv or (conv.user_small_id != user.id and conv.user_big_id != user.id):
         raise HTTPException(status_code=403, detail="无权在该会话发送消息")
 
+    message_id = _outgoing_message_id("direct", conv_id, user.id, req.client_msg_id)
+    if req.client_msg_id:
+        await _lock_outgoing_message(db, message_id)
+        existing = await db.get(Message, message_id)
+        if existing:
+            return MessageResponse.model_validate(existing, from_attributes=True)
+
     content = req.content.strip()
     if not content:
         raise HTTPException(status_code=400, detail="消息内容不能为空")
+
+    if len(content) > MAX_MESSAGE_LEN:
+        raise HTTPException(400, f"单条消息不能超过 {MAX_MESSAGE_LEN} 个字符")
 
     receiver_id = conv.user_big_id if conv.user_small_id == user.id else conv.user_small_id
 
@@ -1141,6 +1466,8 @@ async def send_message_http(
     )
 
     new_msg = Message(
+        client_msg_id=req.client_msg_id,
+        id=message_id,
         conversation_id=conv_id,
         sender_id=user.id,
         content=clean_content,
@@ -1187,6 +1514,7 @@ async def send_message_http(
         pass
 
     return MessageResponse(
+        client_msg_id=new_msg.client_msg_id,
         id=new_msg.id,
         conversation_id=new_msg.conversation_id,
         sender_id=new_msg.sender_id,
@@ -1321,6 +1649,7 @@ async def list_group_rooms(
             select(
                 GroupMessage.room_id.label("room_id"),
                 GroupMessage.content.label("content"),
+                GroupMessage.msg_type.label("msg_type"),
                 GroupMessage.created_at.label("created_at"),
                 GroupMessage.is_recalled.label("is_recalled"),
                 func.row_number().over(
@@ -1641,7 +1970,8 @@ async def update_group_info(
         is_member=my_m is not None or (room.creator_id == user.id),
         my_role=my_m.role if my_m else ("owner" if (is_super or room.creator_id == user.id) else None),
         has_pending_apply=False,
-        last_message_preview=("[该消息已撤回]" if last_m and last_m.is_recalled else _preview_text(last_m.content if last_m else "")),
+        last_message_preview=("[该消息已撤回]" if last_m and last_m.is_recalled else
+                              _preview_text(last_m.content if last_m else "", msg_type=last_m.msg_type if last_m else None)),
         last_message_at=last_m.created_at if last_m else room.created_at,
         created_at=room.created_at
     )
@@ -2106,7 +2436,7 @@ async def list_group_members(
     # 查询成员列表并预加载用户资料
     q = (
         select(GroupMember)
-        .options(selectinload(GroupMember.user))
+        .options(joinedload(GroupMember.user))
         .where(GroupMember.room_id == room_id)
         .order_by(GroupMember.joined_at.asc())
     )
@@ -2149,12 +2479,14 @@ async def list_group_members(
             joined_at=m.joined_at,
             is_bot=bool(getattr(m.user, "is_bot", False)),
             # 等级以 exp 推导为准，避免历史行的 group_level 停留在旧值（列表与等级榜对不上）
-            group_level=group_level_of(getattr(m, "group_exp", 0)),
+            group_level=group_badge_of(m, is_bot=m.user.is_bot)[0],
             group_exp=int(getattr(m, "group_exp", 0) or 0),
             badge_id=getattr(m, "badge_id", None),
-            badge_name=group_badge_of(m)[1],
+            badge_name=group_badge_of(m, is_bot=m.user.is_bot)[1],
             special_badge_name=getattr(m, "special_badge_name", None),
             badge_kind="special" if (getattr(m, "special_badge_name", None) or "").strip() else "level",
+            fortune_ring_tier=m.fortune_ring_tier,
+            fortune_ring_date=m.fortune_ring_date,
             muted_until=getattr(m, "muted_until", None),
         )
         for m in members_sorted if m.user
@@ -2494,12 +2826,14 @@ async def get_group_messages(
     return [
         GroupMessageResponse(
             id=m.id,
+            client_msg_id=m.client_msg_id if m.sender_id == user.id else None,
             room_id=m.room_id,
             sender_id=m.sender_id,
             sender_username=m.sender.username if m.sender else "已注销用户",
             sender_nickname=m.sender.nickname if m.sender else None,
             sender_avatar=m.sender.avatar_url if m.sender else "",
             sender_level=m.sender.level if m.sender else 1,
+            sender_is_bot=bool(m.sender and m.sender.is_bot),
             content="[该消息已撤回]" if getattr(m, 'is_recalled', False) else m.content,
             msg_type=getattr(m, 'msg_type', 'text') or 'text',
             seq_id=getattr(m, 'seq_id', None),
@@ -2518,7 +2852,8 @@ async def get_group_messages(
 async def mark_group_read(
     room_id: UUID,
     user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    through_message_id: Optional[UUID] = None,
 ):
     """将指定群聊标记为已读（更新成员的最后阅读时间，用于未读数计算）"""
     room = (await db.execute(select(GroupRoom).where(GroupRoom.id == room_id))).scalar_one_or_none()
@@ -2530,9 +2865,91 @@ async def mark_group_read(
         # 非群成员没有未读概念，直接返回成功，避免前端轮询报错
         return {"success": True}
 
-    member.last_read_at = datetime.now(timezone.utc)
-    await db.commit()
+    # 客户端只确认已展示的消息；兼容未传消息 ID 的旧客户端。
+    through = datetime.now(timezone.utc)
+    if through_message_id is not None:
+        through = await db.scalar(select(GroupMessage.created_at).where(
+            GroupMessage.room_id == room_id, GroupMessage.id == through_message_id,
+        ))
+        if through is None:
+            raise HTTPException(status_code=404, detail="已读消息不存在")
+
+    # 多设备请求可能乱序到达。按消息时间单调推进，重复上报不写库。
+    if through > (member.last_read_at or member.joined_at):
+        await db.execute(
+            update(GroupMember)
+            .where(
+                GroupMember.id == member.id,
+                func.coalesce(GroupMember.last_read_at, GroupMember.joined_at) < through,
+            )
+            .values(last_read_at=through)
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+    # 已读后清掉该用户的未读缓存，下一次轮询立即拿到新数字，不等 5 秒 TTL
+    redis = get_redis()
+    if redis:
+        try:
+            await redis.delete(f"cache:chat:unread:{user.id}")
+        except Exception:
+            pass
     return {"success": True}
+
+@router.post("/groups/{room_id}/share-post")
+async def share_post_to_group(
+    room_id: UUID,
+    payload: dict,
+    user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """把文章以卡片消息分享到群聊。"""
+    room = (await db.execute(select(GroupRoom).where(GroupRoom.id == room_id))).scalar_one_or_none()
+    if not room:
+        raise HTTPException(status_code=404, detail="群聊频道不存在")
+    member = await get_group_member(db, room_id, user.id)
+    if not member and room.creator_id != user.id and not _is_site_admin(user):
+        raise HTTPException(status_code=403, detail="请先加入该群聊后再分享")
+
+    post_id = payload.get("post_id")
+    if not post_id:
+        raise HTTPException(status_code=400, detail="缺少文章 ID")
+    try:
+        post_uuid = UUID(str(post_id))
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="文章 ID 无效")
+    post = (await db.execute(
+        select(Post).where(Post.id == post_uuid, Post.status == "published")
+    )).scalar_one_or_none()
+    if not post:
+        raise HTTPException(status_code=404, detail="文章不存在或未发布")
+    author = await db.get(User, post.author_id)
+    summary = (post.content_md or "").replace("#", "").replace("*", "").strip()[:100]
+    content = json.dumps({
+        "post_id": str(post.id),
+        "title": post.title,
+        "author": author.nickname or author.username if author else "社区用户",
+        "avatar": author.avatar_url or "" if author else "",
+        "summary": summary,
+    }, ensure_ascii=False)
+
+    msg = GroupMessage(
+        id=uuid.uuid4(), room_id=room_id, sender_id=user.id,
+        content=content, msg_type="post_share", seq_id=await next_seq_id(),
+        is_recalled=False, created_at=utc_now(),
+    )
+    db.add(msg)
+    await db.commit()
+    await db.refresh(msg)
+    await push_group_event(db, room_id, room.is_public, {
+        "type": "group_msg", "room_id": str(room_id), "msg_id": str(msg.id),
+        "sender_id": str(user.id), "sender_username": user.username,
+        "sender_nickname": user.nickname, "sender_avatar": user.avatar_url or "",
+        "sender_level": user.level, "content": content, "msg_type": "post_share",
+        "seq_id": msg.seq_id, "is_recalled": False, "is_mention_all": False,
+        "created_at": format_utc_iso(msg.created_at),
+    }, extra_target_id=str(user.id))
+    return {"ok": True, "msg_id": str(msg.id)}
+
 
 @router.post("/groups/{room_id}/messages/{msg_id}/recall")
 async def recall_group_message(
@@ -2683,6 +3100,13 @@ async def send_group_message_http(
         else:
             raise HTTPException(status_code=403, detail="您不是该私密好友群成员，无权发送消息")
 
+    message_id = _outgoing_message_id("group", room_id, user.id, req.client_msg_id)
+    if req.client_msg_id:
+        await _lock_outgoing_message(db, message_id)
+        existing = await db.get(GroupMessage, message_id)
+        if existing:
+            return _group_send_response(existing, user)
+
     # 禁言校验（与 WS 通道共用）
     mute_err = await _check_group_mute(room, user, member)
     if mute_err:
@@ -2730,7 +3154,8 @@ async def send_group_message_http(
     )
 
     new_msg = GroupMessage(
-        id=uuid.uuid4(),
+        client_msg_id=req.client_msg_id,
+        id=message_id,
         room_id=room_id,
         sender_id=user.id,
         content=clean_content,
@@ -2746,9 +3171,6 @@ async def send_group_message_http(
     checkin_type, checkin_exp, checkin_n, _checkin_reason = await maybe_group_checkin(db, room, member, clean_content)
     new_msg.msg_type = checkin_type
     db.add(new_msg)
-    if member:
-        # 自己发言等同于已读该群，避免自己触发自己的未读红点
-        member.last_read_at = datetime.now(timezone.utc)
     # 打卡消息本身不再重复计发言经验（打卡经验单独结算）
     exp_info = {"gain": 0, "level_up": False}
     if checkin_type != "checkin":
@@ -2776,8 +3198,8 @@ async def send_group_message_http(
         "reply_snippet": reply_snippet,
         "created_at": format_utc_iso(new_msg.created_at),
         # 群等级/经验随消息一起下发：前端可即时更新铭牌，不必等重新拉成员列表
-        "sender_group_level": group_level_of(getattr(member, "group_exp", 0)) if member else 1,
-        "sender_group_exp": int(getattr(member, "group_exp", 0) or 0) if member else 0,
+        "sender_group_level": int(exp_info.get("group_level") or (group_level_of(getattr(member, "group_exp", 0)) if member else 1)),
+        "sender_group_exp": int(exp_info.get("group_exp") or (getattr(member, "group_exp", 0) if member else 0)),
         "sender_exp_gain": int(exp_info.get("gain") or 0),
         "sender_level_up": bool(exp_info.get("level_up")),
         "checkin_exp": int(checkin_exp or 0),
@@ -2801,7 +3223,12 @@ async def send_group_message_http(
             db, room, user, clean_content, new_msg.id, user.nickname or user.username
         )
 
+    return _group_send_response(new_msg, user)
+
+
+def _group_send_response(new_msg: GroupMessage, user: User) -> GroupMessageResponse:
     return GroupMessageResponse(
+        client_msg_id=new_msg.client_msg_id,
         id=new_msg.id,
         room_id=new_msg.room_id,
         sender_id=user.id,
@@ -3299,8 +3726,6 @@ async def _handle_group_message(websocket: WebSocket, user_uuid: UUID, data: dic
         checkin_type, checkin_exp, checkin_n, _checkin_reason = await maybe_group_checkin(db, room, member, clean_content)
         new_msg.msg_type = checkin_type
         db.add(new_msg)
-        if member:
-            member.last_read_at = datetime.now(timezone.utc)
         exp_info = {"gain": 0, "level_up": False}
         if checkin_type != "checkin":
             exp_info = await award_group_exp(db, member, clean_content)
@@ -3326,8 +3751,8 @@ async def _handle_group_message(websocket: WebSocket, user_uuid: UUID, data: dic
             "reply_sender": reply_sender,
             "reply_snippet": reply_snippet,
             "created_at": format_utc_iso(new_msg.created_at),
-            "sender_group_level": group_level_of(getattr(member, "group_exp", 0)) if member else 1,
-            "sender_group_exp": int(getattr(member, "group_exp", 0) or 0) if member else 0,
+            "sender_group_level": int(exp_info.get("group_level") or (group_level_of(getattr(member, "group_exp", 0)) if member else 1)),
+            "sender_group_exp": int(exp_info.get("group_exp") or (getattr(member, "group_exp", 0) if member else 0)),
             "sender_exp_gain": int(exp_info.get("gain") or 0),
             "sender_level_up": bool(exp_info.get("level_up")),
             "checkin_exp": int(checkin_exp or 0),
@@ -3369,10 +3794,50 @@ async def _handle_typing(user_uuid: UUID, data: dict):
     await ws_manager.broadcast_typing(str(user_uuid), str(receiver_uuid), str(conv_id))
 
 
-async def _subscribe_room(user_uuid: UUID, room_id_str: Optional[str]) -> Optional[str]:
+async def _subscribe_room(user_uuid: UUID, room_id_str: Optional[str], send_json=None, websocket=None) -> Optional[str]:
     """订阅房间推送。返回房间 ID 表示成功；私密群非成员直接拒绝订阅。"""
     if not room_id_str:
         return None
+    if str(room_id_str).startswith("battle:"):
+        try:
+            match_id = UUID(str(room_id_str).split(":", 1)[1])
+        except (ValueError, TypeError):
+            return None
+        async with AsyncSessionLocal() as db:
+            match = await db.get(BattleMatch, match_id)
+            if not match or match.status != "playing" or user_uuid in (match.inviter_id, match.invitee_id):
+                return None
+            if match.game_code not in ("gomoku", "xiangqi"):
+                return None
+            session = await db.scalar(select(BattleSpectatorSession).where(
+                BattleSpectatorSession.match_id == match_id,
+                BattleSpectatorSession.user_id == user_uuid,
+                BattleSpectatorSession.left_at.is_(None),
+            ).with_for_update())
+            if not session:
+                return None
+            now = utc_now()
+            if session.last_seen_at < now - timedelta(minutes=2):
+                session.joined_at = now
+            if session.last_seen_at < now - timedelta(seconds=20):
+                session.last_seen_at = now
+                await db.flush()
+            spectator_count = await db.scalar(select(func.count()).select_from(BattleSpectatorSession).where(
+                BattleSpectatorSession.match_id == match_id,
+                BattleSpectatorSession.left_at.is_(None),
+                BattleSpectatorSession.last_seen_at >= now - timedelta(minutes=2),
+            ))
+            await db.commit()
+        battle_room = f"battle:{match_id}"
+        ws_manager.unsubscribe_all(str(user_uuid), except_room_id=battle_room)
+        ws_manager.subscribe(str(user_uuid), battle_room)
+        if send_json is not None:
+            await send_json({"type": "battle_snapshot", "match_id": str(match_id), "payload": {
+                "board_state": match.board_state, "move_seq": match.move_seq,
+                "status": match.status, "game_code": match.game_code,
+                "spectator_count": int(spectator_count or 0),
+            }})
+        return f"battle:{match_id}"
     try:
         room_id = UUID(str(room_id_str))
     except (ValueError, TypeError):
@@ -3474,15 +3939,38 @@ async def chat_websocket_endpoint(websocket: WebSocket):
                     await _handle_typing(user_uuid, data)
 
                 # 3. 房间订阅（公开频道非成员也可以实时接收）
-                elif msg_type == "join_group":
-                    joined = await _subscribe_room(user_uuid, data.get("room_id"))
-                    await _ws_send(websocket, {"type": "joined_group", "room_id": joined})
+                elif msg_type in ("join_group", "battle_subscribe"):
+                    room = f"battle:{data.get('match_id')}" if msg_type == "battle_subscribe" else (data.get("group_id") or data.get("room_id"))
+                    joined = await _subscribe_room(user_uuid, room, lambda payload: _ws_send(websocket, payload))
+                    await _ws_send(websocket, {"type": "joined_group", "room_id": joined, "group_id": data.get("group_id")})
 
-                # 4. 退出房间订阅
+                # 退出房间订阅
                 elif msg_type == "leave_group":
-                    ws_manager.unsubscribe(str(user_uuid), str(data.get("room_id") or ""))
+                    ws_manager.unsubscribe(str(user_uuid), str(data.get("room_id") or data.get("group_id") or ""))
+                elif msg_type == "battle_ping":
+                    await _ws_send(websocket, {"type": "pong", "match_id": data.get("match_id")})
 
-                # 4. 发送群聊消息
+                # 发送观战聊天
+                elif msg_type == "spectator_chat":
+                    match_id = data.get("match_id")
+                    if getattr(current_user, "status", "") == "probation":
+                        await _ws_error(websocket, "见习期内暂未开放观战聊天权限", data.get("client_msg_id"))
+                        continue
+                    if not match_id or ws_manager.room_subscribers(f"battle:{match_id}").isdisjoint({str(user_uuid)}):
+                        await _ws_error(websocket, "请先进入该棋局观战再发言", data.get("client_msg_id"))
+                        continue
+                    try:
+                        from app.routers.battles import spectator_chat as send_spectator_chat
+                        async with AsyncSessionLocal() as battle_db:
+                            response = await send_spectator_chat(
+                                uuid.UUID(str(match_id)), {"message": data.get("message", "")},
+                                current_user, battle_db,
+                            )
+                        await _ws_send(websocket, {"type": "spectator_chat_ack", "match_id": str(match_id), **response})
+                    except HTTPException as exc:
+                        await _ws_error(websocket, exc.detail, data.get("client_msg_id"))
+
+                # 发送群聊消息
                 elif msg_type == "group_msg":
                     # HTTP 群聊用 get_current_active_user（拒绝见习期），WS 必须一致，
                     # 否则见习生可以绕过 HTTP 限制直接通过长连接发言
@@ -3517,10 +4005,78 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _group_search_filters(sender, day_from, day_until, kind):
+    if day_from and day_until and day_from > day_until:
+        raise HTTPException(422, "开始日期不能晚于结束日期")
+    filters = []
+    sender = sender.strip()
+    if sender.startswith("@") and sender[1:].strip():
+        filters.append(User.username == sender[1:].strip())
+    elif sender:
+        filters.append(or_(User.username.icontains(sender, autoescape=True),
+                           User.nickname.icontains(sender, autoescape=True)))
+    try:
+        if day_from:
+            start = datetime.combine(day_from, datetime.min.time(), SITE_TZ)
+            filters.append(GroupMessage.created_at >= start.astimezone(timezone.utc))
+        if day_until:
+            end = datetime.combine(day_until + timedelta(days=1), datetime.min.time(), SITE_TZ)
+            filters.append(GroupMessage.created_at < end.astimezone(timezone.utc))
+    except (OverflowError, ValueError):
+        raise HTTPException(422, "请检查查询日期")
+    # 现在的聊天附件是正文后另起一行的上传路径，历史记录仍有单独的 image 类型。
+    body = func.lower(GroupMessage.content)
+    if kind == "image":
+        attachment = body.regexp_match(r"(^|\s)(https?://[^/\s]+)?/uploads/(?!stickers/)[\w/.-]+\.(webp|gif|png|jpe?g)(\?|\s|$)")
+        filters.append(or_(GroupMessage.msg_type == "image", and_(GroupMessage.msg_type == "text", attachment)))
+    elif kind == "link":
+        link = body.regexp_match(r"https?://[^/\s]+(/(?!uploads/)|\s|$|\?)")
+        filters.append(or_(GroupMessage.msg_type == "post_share", and_(GroupMessage.msg_type == "text", link)))
+    return filters
+
+
+async def _search_window(db, model, scope, keyword, around_id, limit, *, filters=(), before_id=None):
+    """Restrict both halves and the anchor to the same visible conversation."""
+    from sqlalchemy import tuple_
+    seq = func.coalesce(model.seq_id, -1)
+    keys = (model.created_at, seq, model.id)
+    query = select(model, User).join(User, User.id == model.sender_id).where(
+        *scope, model.is_recalled.is_(False))
+    if not around_id:
+        if not keyword.strip() and not filters:
+            raise HTTPException(422, "请输入搜索词或选择筛选条件")
+        if before_id:
+            anchor = (await db.execute(query.where(model.id == before_id))).one_or_none()
+            if not anchor:
+                raise HTTPException(409, "结果已变化，请重新搜索")
+            tail = anchor[0]
+            pivot = tuple_(tail.created_at, tail.seq_id if tail.seq_id is not None else -1, tail.id)
+            query = query.where(tuple_(*keys) < pivot)
+        if keyword.strip():
+            pattern = f"%{_escape_like(keyword.strip())}%"
+            query = query.where(model.content.ilike(pattern, escape=chr(92)))
+        return (await db.execute(query.where(*filters).order_by(*(k.desc() for k in keys)).limit(limit))).all()
+    anchor = (await db.execute(query.where(model.id == around_id))).one_or_none()
+    if not anchor:
+        raise HTTPException(404, "原消息已不可见")
+    message = anchor[0]
+    pivot = tuple_(message.created_at, message.seq_id if message.seq_id is not None else -1, message.id)
+    before = (await db.execute(query.where(tuple_(*keys) < pivot)
+                               .order_by(*(k.desc() for k in keys)).limit(10))).all()
+    after = (await db.execute(query.where(tuple_(*keys) > pivot).order_by(*keys).limit(10))).all()
+    return [*reversed(before), anchor, *after]
+
+
 @router.get("/groups/{room_id}/messages/search")
 async def search_group_messages(
     room_id: UUID,
-    q: str = Query(..., min_length=1, max_length=50),
+    sender: Annotated[str, Query(max_length=64)] = "",
+    day_from: date | None = None,
+    day_until: date | None = None,
+    kind: Literal["all", "image", "link"] = "all",
+    before_id: UUID | None = None,
+    q: str = Query("", max_length=50),
+    around_id: Optional[UUID] = None,
     limit: int = Query(30, ge=1, le=100),
     request: Request = None,
     user: User = Depends(get_current_user),
@@ -3544,18 +4100,9 @@ async def search_group_messages(
                                    client_ip=request.client.host if request and request.client else ""):
         await db.commit()
 
-    pattern = f"%{_escape_like(q.strip())}%"
-    rows = (await db.execute(
-        select(GroupMessage, User)
-        .join(User, User.id == GroupMessage.sender_id)
-        .where(
-            GroupMessage.room_id == room_id,
-            GroupMessage.is_recalled.is_(False),
-            GroupMessage.content.ilike(pattern),
-        )
-        .order_by(GroupMessage.seq_id.desc())
-        .limit(limit)
-    )).all()
+    filters = [] if around_id else _group_search_filters(sender, day_from, day_until, kind)
+    rows = await _search_window(db, GroupMessage, [GroupMessage.room_id == room_id], q, around_id, limit,
+                                filters=filters, before_id=before_id)
 
     return [
         {
@@ -3577,8 +4124,10 @@ async def search_group_messages(
 @router.get("/conversations/{conv_id}/messages/search")
 async def search_private_messages(
     conv_id: UUID,
-    q: str = Query(..., min_length=1, max_length=50),
+    q: str = Query("", max_length=50),
+    around_id: Optional[UUID] = None,
     limit: int = Query(30, ge=1, le=100),
+    before_id: Optional[UUID] = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -3587,38 +4136,21 @@ async def search_private_messages(
     if not conv or (conv.user_small_id != user.id and conv.user_big_id != user.id):
         raise HTTPException(status_code=403, detail="无权查看该会话")
 
+    if getattr(conv, _deleted_flag_for(conv, user.id)):
+        return []
     peer_id = conv.user_big_id if conv.user_small_id == user.id else conv.user_small_id
-    peer = (await db.execute(select(User).where(User.id == peer_id))).scalar_one_or_none()
-
-    pattern = f"%{_escape_like(q.strip())}%"
-    rows = (await db.execute(
-        select(Message)
-        .where(
-            Message.conversation_id == conv_id,
-            Message.is_recalled.is_(False),
-            Message.content.ilike(pattern),
-        )
-        .order_by(Message.seq_id.desc())
-        .limit(limit)
-    )).scalars().all()
-
-    return [
-        {
-            "id": str(m.id),
-            "content": m.content,
-            "seq_id": m.seq_id,
-            "created_at": format_utc_iso(m.created_at),
-            "sender_username": peer.username if (peer and m.sender_id == peer_id) else user.username,
-            "sender_nickname": (
-                (peer.nickname if peer else "") or ""
-                if m.sender_id == peer_id
-                else (user.nickname or user.username)
-            ),
-            "conversation_id": str(conv_id),
-            "conversation_name": (peer.nickname or peer.username) if peer else "",
-        }
-        for m in rows
-    ]
+    peer = await db.get(User, peer_id)
+    scope = [Message.conversation_id == conv_id]
+    cleared = getattr(conv, _cleared_flag_for(conv, user.id))
+    if cleared:
+        scope.append(Message.created_at > cleared)
+    rows = await _search_window(db, Message, scope, q, around_id, limit, before_id=before_id)
+    return [{"id": str(m.id), "content": m.content, "seq_id": m.seq_id,
+             "created_at": format_utc_iso(m.created_at), "sender_username": sender.username,
+             "sender_nickname": sender.nickname or sender.username,
+             "conversation_id": str(conv_id),
+             "conversation_name": (peer.nickname or peer.username) if peer else ""}
+            for m, sender in rows]
 
 
 @router.get("/mentions")
@@ -3685,10 +4217,11 @@ async def list_group_badges(
     user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """20 级默认铭牌（前端按等级渲染对应颜色与发光效果）。"""
+    """群等级铭牌；50 级保留给群内 AI。"""
     return {
         "names": GROUP_BADGE_NAMES,
         "max_level": GROUP_LEVEL_MAX,
+        "human_max_level": GROUP_HUMAN_LEVEL_MAX,
         "step_exp": GROUP_LEVEL_STEPS[2],
         "items": [
             {"level": i + 1, "badge_id": i + 1, "name": GROUP_BADGE_NAMES[i],
@@ -3909,16 +4442,16 @@ async def group_level_leaderboard(
         select(GroupMember.group_exp).where(GroupMember.room_id == room_id, GroupMember.user_id == user.id)
     )).scalar_one_or_none()
     rows = (await db.execute(
-        select(GroupMember, User.username, User.nickname, User.avatar_url)
+        select(GroupMember, User.username, User.nickname, User.avatar_url, User.is_bot)
         .join(User, User.id == GroupMember.user_id)
         .where(GroupMember.room_id == room_id)
-        .order_by(desc(GroupMember.group_exp))
+        .order_by(desc(User.is_bot), desc(GroupMember.group_exp))
         .limit(20)
     )).all()
     items = []
-    for i, (member, username, nickname, avatar) in enumerate(rows):
-        progress = group_level_progress(member.group_exp)
-        badge_id, badge_name = group_badge_of(member)
+    for i, (member, username, nickname, avatar, is_bot) in enumerate(rows):
+        progress = group_level_progress(member.group_exp, is_bot=is_bot)
+        badge_id, badge_name = group_badge_of(member, is_bot=is_bot)
         items.append({
             "rank": i + 1, "user_id": str(member.user_id), "username": username,
             "nickname": nickname or username, "avatar_url": avatar or "",
@@ -3950,8 +4483,6 @@ async def roll_group_dice(
         content=content, msg_type="dice", seq_id=await next_seq_id(),
     )
     db.add(msg)
-    if member:
-        member.last_read_at = datetime.now(timezone.utc)
     exp_info = await award_group_exp(db, member, content)
     await db.commit()
     await db.refresh(msg)
@@ -3962,8 +4493,8 @@ async def roll_group_dice(
         "sender_level": user.level, "content": content, "msg_type": "dice",
         "seq_id": msg.seq_id, "is_recalled": False, "is_mention_all": False,
         "created_at": format_utc_iso(msg.created_at),
-        "sender_group_level": group_level_of(getattr(member, "group_exp", 0)) if member else 1,
-        "sender_group_exp": int(getattr(member, "group_exp", 0) or 0) if member else 0,
+        "sender_group_level": int(exp_info.get("group_level") or (group_level_of(getattr(member, "group_exp", 0)) if member else 1)),
+        "sender_group_exp": int(exp_info.get("group_exp") or (getattr(member, "group_exp", 0) if member else 0)),
         "sender_exp_gain": int(exp_info.get("gain") or 0),
         "sender_level_up": bool(exp_info.get("level_up")),
         "checkin_exp": 0,

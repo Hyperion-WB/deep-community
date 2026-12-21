@@ -1,3 +1,4 @@
+import { useConfirm } from './ConfirmModal';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
@@ -22,6 +23,7 @@ import type { FriendLink } from '../types';
  */
 export const FriendLinksPanel: React.FC = () => {
   const toast = useToast();
+  const confirm = useConfirm();
   const [links, setLinks] = useState<FriendLink[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -155,7 +157,7 @@ export const FriendLinksPanel: React.FC = () => {
   };
 
   const handleDelete = async (link: FriendLink) => {
-    if (!window.confirm(`确认删除「${link.site_name}」？`)) return;
+    if (!(await confirm({ title: '删除友链', description: `确认删除「${link.site_name}」？`, confirmText: '删除', danger: true }))) return;
     try {
       await apiClient.delete(`/admin/links/${link.id}`);
       toast.success('已删除');
@@ -280,7 +282,7 @@ export const FriendLinksPanel: React.FC = () => {
             type="button"
             onClick={handleCreate}
             disabled={saving}
-            className="wb-pressable inline-flex items-center gap-1.5 px-4 py-2 rounded-capsule bg-wb-text-primary text-wb-bg-page text-xs font-semibold disabled:opacity-50"
+            className="wb-control wb-control-capsule wb-pressable inline-flex items-center gap-1.5 px-4 rounded-capsule bg-wb-text-primary text-wb-bg-page text-xs font-semibold disabled:opacity-50"
           >
             {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
             添加
@@ -329,7 +331,7 @@ export const FriendLinksPanel: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => handleApprove(link)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-wb-success/10 text-wb-success text-2xs font-semibold hover:bg-wb-success/20"
+                      className="wb-control wb-control-sm inline-flex items-center gap-1 px-2.5 rounded-lg bg-wb-success/10 text-wb-success text-2xs font-semibold hover:bg-wb-success/20"
                     >
                       <Check className="w-3 h-3" /> 通过
                     </button>
@@ -339,7 +341,7 @@ export const FriendLinksPanel: React.FC = () => {
                         setRejectingId(rejectingId === link.id ? null : link.id);
                         setRejectReason('');
                       }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-wb-danger/10 text-wb-danger text-2xs font-semibold hover:bg-wb-danger/20"
+                      className="wb-control wb-control-sm inline-flex items-center gap-1 px-2.5 rounded-lg bg-wb-danger/10 text-wb-danger text-2xs font-semibold hover:bg-wb-danger/20"
                     >
                       <X className="w-3 h-3" /> 拒绝
                     </button>
@@ -480,7 +482,7 @@ export const FriendLinksPanel: React.FC = () => {
                 >
                   改为通过
                 </button>
-                <button type="button" onClick={() => handleDelete(link)} className="p-1 text-wb-text-muted hover:text-wb-danger shrink-0">
+                <button aria-label="删除友情链接" type="button" onClick={() => handleDelete(link)} className="wb-icon-action p-1 text-wb-text-muted hover:text-wb-danger shrink-0">
                   <Trash2 className="w-3 h-3" />
                 </button>
               </div>

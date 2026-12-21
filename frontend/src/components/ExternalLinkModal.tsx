@@ -67,11 +67,18 @@ export function trimUrlEnding(value: string) {
   return value.slice(0, end);
 }
 
+export function isSingleHttpLink(text: string) {
+  const value = text.trim();
+  if (!HTTP_URL_RE.test(value)) return false;
+  return value.match(TEXT_URL_RE)?.[0] === value && trimUrlEnding(value) === value && !!parseHttpUrl(value);
+}
+
 // 从全文识别 URL；折叠时只对完整落在可见范围内的 URL 提供跳转。
 export function renderPlainTextLinks(
   text: string,
   renderText: (value: string) => React.ReactNode,
   visibleEnd = text.length,
+  renderLink?: (url: URL) => React.ReactNode,
 ): React.ReactNode[] {
   const parts: React.ReactNode[] = [];
   let offset = 0;
@@ -79,14 +86,17 @@ export function renderPlainTextLinks(
     const start = match.index;
     if (start >= visibleEnd) break;
     const url = trimUrlEnding(match[0]);
-    if (!parseHttpUrl(url)) continue;
+    const parsedUrl = parseHttpUrl(url);
+    if (!parsedUrl) continue;
     if (start > offset) parts.push(<React.Fragment key={`text-${offset}`}>{renderText(text.slice(offset, start))}</React.Fragment>);
     const end = start + url.length;
     if (end > visibleEnd) {
       parts.push(text.slice(start, visibleEnd));
       return parts;
     }
-    parts.push(
+    parts.push(renderLink ? (
+      <React.Fragment key={`link-${start}`}>{renderLink(parsedUrl)}</React.Fragment>
+    ) : (
       <button
         key={`link-${start}`}
         type="button"
@@ -98,8 +108,8 @@ export function renderPlainTextLinks(
         className="inline cursor-pointer break-all text-left text-inherit underline underline-offset-2 hover:opacity-75 select-none"
       >
         {url}
-      </button>,
-    );
+      </button>
+    ));
     offset = end;
   }
   if (offset < visibleEnd) parts.push(<React.Fragment key={`text-${offset}`}>{renderText(text.slice(offset, visibleEnd))}</React.Fragment>);
@@ -225,7 +235,7 @@ export const ExternalLinkModal: React.FC = () => {
               )}
 
               {/* 按钮群组: 严格使用社区统一的胶囊规范 */}
-              <div className="flex items-center justify-end gap-2.5">
+              <div className="wb-action-row wb-action-row--capsule justify-end">
                 <button
                   type="button"
                   onClick={handleClose}

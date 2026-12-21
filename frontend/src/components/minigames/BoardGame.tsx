@@ -1,3 +1,4 @@
+import { ActionMenu } from '../ActionMenu';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { apiClient } from '../../api/client';
@@ -17,6 +18,12 @@ interface Props {
   onActiveMatch: (id: string | null) => void;
   onResult: (id: string) => void;
   refreshBattles: () => void;
+  liveMatches: Match[];
+  onSpectate: (matchId: string) => void;
+  spectatingMatchId?: string | null;
+  setSpectatingMatchId?: (matchId: string | null) => void;
+  onSpectatorExit?: () => void;
+  onLiveMatchesRefresh?: () => void;
 }
 
 const GOMOKU_N = 15;
@@ -145,6 +152,7 @@ export interface BattleNudge {
 
 export interface Match {
   id: string;
+  observing?: boolean;
   game_code: string;
   status: string;
   created_at: string | null;
@@ -167,6 +175,7 @@ export interface Match {
   invitee_id: string;
   inviter_name?: string;
   invitee_name?: string;
+  spectator_count?: number;
   first_player_id?: string | null;
   red_id?: string | null;
   black_id?: string | null;
@@ -180,10 +189,14 @@ export interface Match {
 }
 
 export const BoardGame: React.FC<Props> = ({
-  gameCode, loggedIn, myId, matches, activeSnapshot, initialMatch, onActiveMatch, onResult, refreshBattles,
+  gameCode, loggedIn, myId, matches, activeSnapshot, initialMatch, onActiveMatch, onResult, refreshBattles, liveMatches, onSpectate, spectatingMatchId, setSpectatingMatchId, onSpectatorExit, onLiveMatchesRefresh,
 }) => {
   const [mode, setMode] = useState<'online' | 'practice'>(loggedIn ? 'online' : 'practice');
   const [active, setActive] = useState<Match | null>(null);
+  const [spectatorChat, setSpectatorChat] = useState<Array<{ sender: string; message: string }>>([]);
+  const [spectatorDraft, setSpectatorDraft] = useState('');
+  const [spectatorNotice, setSpectatorNotice] = useState('');
+  const socketRef = useRef<WebSocket | null>(null);
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<any[]>([]);
   const [notice, setNotice] = useState('');
@@ -216,20 +229,32 @@ export const BoardGame: React.FC<Props> = ({
   const seenResultsRef = useRef<Set<string>>(new Set());
   const bannerTimerRef = useRef<number | null>(null);
   const cardTimerRef = useRef<number | null>(null);
-  const nudgeMenuRef = useRef<HTMLDivElement | null>(null);
+  const nudgeTrigger = useRef<HTMLButtonElement | null>(null);
   // 服务端给出的「对方已思考秒数」+ 本地时钟起点：
   // 避免本机时钟与服务端有偏差时倒计时乱跳，同时每秒本地自增。
   const idleBaseRef = useRef<{ seconds: number; wall: number }>({ seconds: 0, wall: Date.now() });
 
   const openMatch = useCallback((match: Match | null) => {
+    const closingObservedMatchId = !match && activeRef.current?.observing ? activeRef.current.id : null;
     activeRef.current = match;
+    if (closingObservedMatchId) {
+      void apiClient.post(`/battles/${closingObservedMatchId}/spectator-leave`).catch(() => undefined);
+      onLiveMatchesRefresh?.();
+    }
     setActive(match);
+    if (!match?.observing) setSpectatingMatchId?.(null);
     setSel(null);
     onActiveMatch(match && (match.status === "playing" || match.status === "pending") ? match.id : null);
-  }, [onActiveMatch]);
+  }, [onActiveMatch, setSpectatingMatchId, onLiveMatchesRefresh]);
 
   const syncActive = useCallback((next: Match) => {
     const prev = activeRef.current;
+    if (prev?.observing && next.id === prev.id) {
+      const observed = { ...prev, ...next, observing: true };
+      activeRef.current = observed;
+      setActive(observed);
+      return;
+    }
     if (!prev || prev.id !== next.id || next.move_seq < prev.move_seq || prev.status === "finished") return;
     if (next.status === "pending" && prev.status !== "pending") return;
 
@@ -253,9 +278,10 @@ export const BoardGame: React.FC<Props> = ({
 
   // 每秒走一次：驱动「对方思考 N 秒」与提醒冷却倒计时
   useEffect(() => {
+    if (mode !== "online" || active?.status !== "playing" || active.observing) return;
     const timer = window.setInterval(() => setClock(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [mode, active?.status, active?.observing]);
 
   // 互动预置文案只拉一次（服务端校验 preset_id，前端不做自由输入）
   useEffect(() => {
@@ -344,23 +370,6 @@ export const BoardGame: React.FC<Props> = ({
     setCooldownUntil(0);
   }, [active?.id]);
 
-  // 点面板外 / Esc 收起互动面板
-  useEffect(() => {
-    if (!nudgeOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (!nudgeMenuRef.current?.contains(e.target as Node)) setNudgeOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setNudgeOpen(false);
-    };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [nudgeOpen]);
-
   useEffect(() => () => {
     if (bannerTimerRef.current) window.clearTimeout(bannerTimerRef.current);
     if (cardTimerRef.current) window.clearTimeout(cardTimerRef.current);
@@ -371,6 +380,80 @@ export const BoardGame: React.FC<Props> = ({
     setMode("online");
     openMatch(initialMatch);
   }, [initialMatch, gameCode, loggedIn, openMatch]);
+
+  useEffect(() => {
+    if (active?.observing && active.status === 'finished') onSpectatorExit?.();
+  }, [active?.status, active?.observing, onSpectatorExit]);
+
+  useEffect(() => {
+    if (!spectatingMatchId || !active?.observing || active.status === 'finished') return;
+    const matchId = spectatingMatchId;
+    setSpectatorChat([]);
+    setSpectatorNotice('');
+    let closed = false;
+    let connection: WebSocket | null = null;
+    let reconnect: number | undefined;
+    let lastFrame = 0;
+    const base = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/$/, '');
+    const wsBase = base.startsWith('https:') ? base.replace(/^https:/, 'wss:') : base.startsWith('http:') ? base.replace(/^http:/, 'ws:') : `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}${base}`;
+    const updateBoard = (next: Partial<Match>) => {
+      const current = activeRef.current;
+      if (closed || !current?.observing || current.id !== matchId || current.status === 'finished') return;
+      if (next.move_seq !== undefined && next.move_seq < current.move_seq) return;
+      activeRef.current = { ...current, ...next, observing: true };
+      setActive(activeRef.current);
+    };
+    const heartbeat = async () => {
+      try {
+        const result = await apiClient.post(`/battles/${matchId}/spectator-heartbeat`);
+        if (result.data.match) updateBoard(result.data.match);
+      } catch { /* 等待下次重连或心跳 */ }
+    };
+    const connect = () => {
+      const token = localStorage.getItem('access_token');
+      if (!token || closed) return;
+      const socket = new WebSocket(`${wsBase}/chat/ws`, ['access_token', token]);
+      connection = socket;
+      socket.onopen = () => {
+        lastFrame = Date.now();
+        socketRef.current = socket;
+        socket.send(JSON.stringify({ type: 'battle_subscribe', match_id: matchId }));
+      };
+      socket.onmessage = (event) => {
+        lastFrame = Date.now();
+        try {
+          const data = JSON.parse(event.data);
+          if ((data.type === 'battle_update' || data.type === 'battle_snapshot') && data.match_id === matchId) {
+            updateBoard(data.payload);
+          } else if (data.type === 'spectator_chat' && data.match_id === matchId) {
+            setSpectatorChat((items) => [...items.slice(-49), { sender: data.sender, message: data.message }]);
+          } else if (data.type === 'error') {
+            setSpectatorNotice(data.detail || '发送失败，请稍后重试');
+          }
+        } catch { /* 忽略无效的实时消息 */ }
+      };
+      socket.onclose = (event) => {
+        if (socketRef.current === socket) socketRef.current = null;
+        if (!closed && event.code !== 4003) reconnect = window.setTimeout(connect, 3000);
+      };
+      socket.onerror = () => socket.close();
+    };
+    connect();
+    const timer = window.setInterval(() => {
+      if (connection?.readyState === WebSocket.OPEN) {
+        if (Date.now() - lastFrame > 75000) connection.close();
+        else connection.send(JSON.stringify({ type: 'battle_ping', match_id: matchId }));
+      }
+      void heartbeat();
+    }, 30000);
+    return () => {
+      closed = true;
+      window.clearInterval(timer);
+      window.clearTimeout(reconnect);
+      socketRef.current = null;
+      connection?.close();
+    };
+  }, [spectatingMatchId, active?.id, active?.observing, active?.status]);
 
   useEffect(() => {
     if (mode !== "online" || !active) return;
@@ -441,9 +524,16 @@ export const BoardGame: React.FC<Props> = ({
         from_x: from?.[0], from_y: from?.[1],
       });
       syncActive(res.data);
-      if (res.data.status === "finished") onResult(res.data.id);
-      refreshBattles();
-    } catch (err: any) { setNotice(err?.response?.data?.detail || '走子失败'); }
+      if (res.data.status === "finished") refreshBattles();
+    } catch (err: any) {
+      if (err?.response?.status === 409) {
+        try {
+          const snapshot = await apiClient.get<Match>(`/battles/${active.id}`, { params: { include_moves: false } });
+          syncActive(snapshot.data);
+        } catch { /* 常规同步仍会重拉棋局 */ }
+      }
+      setNotice(err?.response?.data?.detail || '走子失败');
+    }
     finally { busy.current = false; }
   };
 
@@ -616,7 +706,7 @@ export const BoardGame: React.FC<Props> = ({
   const isTicTacToe = gameCode === 'tictactoe';
   const cols = isXiangqi ? XIANGQI_X : isTicTacToe ? TTT_N : GOMOKU_N;
   const rows = isXiangqi ? XIANGQI_Y : isTicTacToe ? TTT_N : GOMOKU_N;
-  const myTurn = mode === 'practice' || !active || active.status !== 'playing'
+  const myTurn = active?.observing || mode === 'practice' || !active || active.status !== 'playing'
     ? true : active.turn_user_id === myId;
 
   // 最近一手：对方刚落的高亮闪 3 次后保持静态，直到自己落子把它“顶掉”
@@ -628,7 +718,7 @@ export const BoardGame: React.FC<Props> = ({
   const idleSeconds = idleBaseRef.current.seconds + Math.max(0, clock - idleBaseRef.current.wall) / 1000;
   const nudgeIdleNeed = active?.nudge_idle_seconds ?? 10;
   const cooldownLeft = Math.max(0, Math.ceil((cooldownUntil - clock) / 1000));
-  const canNudge = mode === 'online' && active?.status === 'playing' && !myTurn
+  const canNudge = mode === 'online' && !active?.observing && active?.status === 'playing' && !myTurn
     && idleSeconds >= nudgeIdleNeed && cooldownLeft <= 0 && !nudging;
 
   // 胜负卡片文案：胜利 / 失败 / 和棋
@@ -676,8 +766,51 @@ export const BoardGame: React.FC<Props> = ({
         {notice && <span className="text-3xs text-wb-text-muted">{notice}</span>}
       </div>
 
+      {active?.observing && (
+        <section className="space-y-2 rounded-2xl border border-wb-info/30 bg-wb-info/5 p-3">
+          <div className="flex items-center justify-between text-2xs">
+            <strong className="text-wb-info">
+              {active.status === 'finished' ? '观战结束' : `观战中 · ${liveMatches.find((match) => match.id === active.id)?.spectator_count ?? active.spectator_count ?? 1} 人围观`}
+            </strong>
+            <button type="button" onClick={() => { openMatch(null); onSpectatorExit?.(); }} className="rounded-capsule bg-wb-bg-subtle px-2 py-1">离开观战</button>
+          </div>
+          <div className="max-h-28 space-y-1 overflow-y-auto text-2xs" aria-live="polite">
+            {spectatorChat.map((item, index) => <p key={`${index}-${item.sender}`}><b>{item.sender}：</b>{item.message}</p>)}
+            {!spectatorChat.length && <p className="text-wb-text-muted">观战交流仅当前对局可见</p>}
+          </div>
+          {active.status !== 'finished' && <form className="flex gap-2" onSubmit={(event) => {
+            event.preventDefault();
+            const message = spectatorDraft.trim();
+            if (!message || !spectatingMatchId) return;
+            const socket = socketRef.current;
+            if (!socket || socket.readyState !== WebSocket.OPEN) {
+              setSpectatorNotice('观战连接尚未就绪，请稍后重试');
+              return;
+            }
+            socket.send(JSON.stringify({ type: 'spectator_chat', match_id: spectatingMatchId, message }));
+            setSpectatorDraft('');
+            setSpectatorNotice('');
+          }}>
+            <input value={spectatorDraft} onChange={(event) => setSpectatorDraft(event.target.value.slice(0, 200))}
+              maxLength={200} placeholder="说点观战心得" className="min-w-0 flex-1 rounded-xl border border-wb-border-subtle bg-wb-bg-page px-3 py-2 text-xs" />
+            <button type="submit" className="rounded-xl bg-wb-brand px-3 py-2 text-xs text-white">发送</button>
+          </form>}
+          {spectatorNotice && <p role="status" className="text-2xs text-wb-danger">{spectatorNotice}</p>}
+        </section>
+      )}
       {mode === 'online' && (
         <div className="space-y-2">
+          {loggedIn && gameCode !== 'tictactoe' && liveMatches.filter((match) => match.game_code === gameCode).length > 0 && (
+            <section className="space-y-1 rounded-xl border border-wb-border-subtle p-2" aria-label="正在进行的公开棋局">
+              <p className="text-3xs font-semibold text-wb-text-secondary">正在进行 · 可围观</p>
+              {liveMatches.filter((match) => match.game_code === gameCode).slice(0, 8).map((match) => (
+                <div key={match.id} className="flex items-center gap-2 text-2xs">
+                  <span className="flex-1 truncate text-wb-text-primary">{match.inviter_name} 对 {match.invitee_name} · 第 {match.move_seq} 手 · {match.spectator_count || 0} 人围观</span>
+                  <button type="button" onClick={() => onSpectate(match.id)} className="rounded-capsule bg-wb-brand px-2 py-1 text-white">围观</button>
+                </div>
+              ))}
+            </section>
+          )}
           {!loggedIn ? (
             <p className="text-2xs text-wb-text-muted">登录后才能邀请站内用户对战</p>
           ) : !active ? (
@@ -763,7 +896,11 @@ export const BoardGame: React.FC<Props> = ({
                     本局{active.first_player_id === myId ? '你' : '对方'}先手
                   </span>
                 )}
-                <button onClick={() => openMatch(null)} className="ml-auto px-2 py-1 rounded-capsule bg-wb-bg-subtle">返回列表</button>
+                {active.observing ? (
+                  <button onClick={() => { openMatch(null); onSpectatorExit?.(); }} className="ml-auto px-2 py-1 rounded-capsule bg-wb-bg-subtle">返回观战列表</button>
+                ) : (
+                  <button onClick={() => openMatch(null)} className="ml-auto px-2 py-1 rounded-capsule bg-wb-bg-subtle">返回列表</button>
+                )}
                 {active.status === "pending" && active.invitee_id === myId && (
                   <>
                     <button onClick={() => void respond(active, "accept")} className="px-2 py-1 rounded-capsule bg-wb-success text-white">接受</button>
@@ -773,7 +910,7 @@ export const BoardGame: React.FC<Props> = ({
                 {active.status === "pending" && active.inviter_id === myId && (
                   <button onClick={() => void respond(active, "cancel")} className="px-2 py-1 rounded-capsule bg-wb-bg-subtle">取消邀请</button>
                 )}
-                {active.status === 'playing' && (
+                {active.status === 'playing' && !active.observing && (
                   <button onClick={() => void resign()} className="px-2 py-1 rounded-capsule text-wb-danger border border-wb-danger/30">认输</button>
                 )}
               </div>
@@ -807,8 +944,8 @@ export const BoardGame: React.FC<Props> = ({
               {active.status === 'playing' && !myTurn && (
                 <div className="flex items-center gap-2 flex-wrap text-3xs">
                   <span className="text-wb-text-muted">对方已思考 {Math.floor(idleSeconds)}s</span>
-                  <div className="relative" ref={nudgeMenuRef}>
-                    <button
+                  <div className="relative">
+                    <button ref={nudgeTrigger}
                       type="button"
                       disabled={!canNudge}
                       onClick={() => setNudgeOpen((v) => !v)}
@@ -831,10 +968,7 @@ export const BoardGame: React.FC<Props> = ({
                       <span className="ml-1">▾</span>
                     </button>
                     {nudgeOpen && (
-                      <div
-                        role="menu"
-                        className="absolute bottom-full left-0 mb-1.5 z-30 w-60 max-h-[46vh] overflow-y-auto p-1.5 rounded-xl bg-wb-bg-surface border border-wb-border-strong shadow-2xl space-y-1"
-                      >
+                      <ActionMenu trigger={nudgeTrigger} setOpen={setNudgeOpen} width={240} label="催一催">
                         {nudgePresets.length === 0 && (
                           <p className="px-1.5 py-1 text-3xs text-wb-text-muted">互动文案加载中…</p>
                         )}
@@ -862,7 +996,7 @@ export const BoardGame: React.FC<Props> = ({
                             </div>
                           );
                         })}
-                      </div>
+                      </ActionMenu>
                     )}
                   </div>
                   {cooldownLeft > 0 && <span className="text-wb-text-muted">刚刚提醒过，稍等一下</span>}
@@ -912,7 +1046,7 @@ export const BoardGame: React.FC<Props> = ({
           ) : (
             <div className="grid gap-0 mx-auto rounded-lg overflow-hidden border-2 border-wb-border-strong" style={{
               gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
-              width: isTicTacToe ? 260 : 420,
+              width: `min(100%, ${isTicTacToe ? 260 : 420}px)`,
               background: '#e8c98f',
             }}>
               {Array.from({ length: rows * cols }, (_, i) => {

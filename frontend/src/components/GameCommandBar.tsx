@@ -12,6 +12,7 @@ import { Terminal, ArrowRight, X } from 'lucide-react';
 const COMMANDS: Record<string, string> = {
   '404': '/404', 'game': '/404', 'go 404': '/404', 'go game': '/404',
   '游戏': '/404', '摸鱼': '/404', '游乐场': '/404', '404游戏': '/404',
+  '斗地主': '/404?game=doudizhu', 'doudizhu': '/404?game=doudizhu',
 };
 
 interface Props {

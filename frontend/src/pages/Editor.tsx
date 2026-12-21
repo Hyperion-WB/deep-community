@@ -1,26 +1,35 @@
+import { BookCoverField } from '../components/BookCoverField';
+import { useMotionProfile } from '../utils/motion';
+import { useDisclosureMotion, usePanelChange } from '../hooks/useInteractionMotion';
 import React, { lazy, Suspense, useDeferredValue, useState, useEffect, useRef, useMemo } from 'react';
 import ReactMarkdown from 'react-markdown';
+import { MarkdownImage } from '../components/MarkdownImage';
 import remarkGfm from 'remark-gfm';
 import { mdTableComponents } from '../utils/mdComponents';
 import remarkBreaks from 'remark-breaks';
+import { remarkRichTypography } from '../utils/richMarkdown';
 import { Image as ImageIcon, Images, ChevronLeft, ChevronRight, ChevronDown, X, Send, BarChart2, Plus, Trash2, Tag, MessageSquare, ShieldCheck, Bold, Italic, Heading2, Quote, Code, List, CheckSquare, Link as LinkIcon, Table as TableIcon, Eye, Edit3, Columns2, RotateCcw, Sparkles, Newspaper, FolderOpen, Save, Clock, FileText } from 'lucide-react';
-import { apiClient, UPLOAD_TIMEOUT } from '../api/client';
-import type { UserProfile } from '../types';
+import { apiClient, authSnapshot, sameAuthSession, UPLOAD_TIMEOUT } from '../api/client';
+import { createDraftBackup, draftQueueFor } from '../utils/editorBackup';
+import type { PostDeclaration, UserProfile } from '../types';
+import { chapterTitle, type BookDraft, type BookSummary } from '../types/books';
 import { CustomDropdown, type DropdownOption } from '../components/CustomDropdown';
 import { CodeBlock } from '../components/CodeBlock';
 import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmModal';
 import { DraftManagerModal, type DraftItem } from '../components/DraftManagerModal';
+import { NovelBatchModal } from '../components/NovelBatchModal';
 import { EmojiToolbarButton } from '../components/EmojiToolbarButton';
 import { extractTitleFromContent, getTodayDateString } from '../utils/format';
+import { stripRichTypography } from '../utils/richMarkdown';
 import { precompressImage, validateUploadFile } from '../utils/imageCompress';
-
 interface Props {
   user: UserProfile | null;
-  onSuccess: (postId: string) => void;
+  onSuccess: (postId: string, bookId?: string) => void;
   onRequireAuth: () => void;
   initialMode?: 'post' | 'daily';
   initialDraftId?: string | null;
+  initialBook?: string | null;
   onClearInitialDraftId?: () => void;
 }
 
@@ -31,27 +40,42 @@ const editorViews = [
   { id: 'preview', label: '预览', Icon: Eye },
   { id: 'split', label: '分栏', Icon: Columns2 },
 ] as const;
+const editorOrder = editorViews.map(view => view.id);
 
 const articleTemplates = [
   { label: '技术分享', description: '背景、实现和总结', markdown: '## 背景\n\n介绍问题与目标。\n\n## 实现思路\n\n记录关键步骤与示例。\n\n## 总结\n\n补充收获与相关资源。' },
   { label: '问题求助', description: '现象、复现和已尝试的方法', markdown: '## 问题描述\n\n描述现象和预期结果。\n\n## 复现步骤\n\n1. 说明运行环境。\n2. 列出复现步骤。\n\n## 已尝试的方法\n\n- 补充排查过程。' },
-  { label: '社区日报', description: '要闻、开源动态和阅读推荐', markdown: '## 今日要闻\n\n- **要闻标题**：简要说明与来源。\n\n## 开源动态\n\n- **项目名称**：更新亮点与项目链接。\n\n## 推荐阅读\n\n- 补充文章及推荐理由。' },
+  { label: '项目复盘', description: '目标、取舍、结果和改进', markdown: '## 项目目标\n\n说明背景与预期成果。\n\n## 关键决策\n\n记录方案、取舍与遇到的问题。\n\n## 结果与改进\n\n补充验证结果和下一步行动。' },
+  { label: '开源项目介绍', description: '用途、快速上手与贡献方式', markdown: '## 项目简介\n\n说明项目适用的场景。\n\n## 快速上手\n\n补充安装步骤和一个最小示例。\n\n## 参与贡献\n\n分享仓库地址、文档和待办事项。' },
+  { label: '工具实测', description: '使用场景、对比和结论', markdown: '## 使用场景\n\n说明要解决的需求和测试环境。\n\n## 实测过程\n\n记录测试步骤、结果和限制。\n\n## 使用建议\n\n补充适用人群及选择依据。' },
+  { label: '经验手记', description: '经历、发现与可复用做法', markdown: '## 事情的起因\n\n记录这次经历和当时的困惑。\n\n## 实践与发现\n\n分享尝试过的方法与获得的反馈。\n\n## 可以复用的做法\n\n整理下次可以直接采用的经验。' },
 ];
 
-const articleStatements = [
-  { label: '原创声明', markdown: '> **创作声明**：本文为原创内容，转载请注明作者和来源。' },
-  { label: '转载声明', markdown: '> **转载声明**：原作者：待填写 · 原文链接：待填写。' },
-  { label: '翻译声明', markdown: '> **翻译声明**：本文译自原文，原作者和出处：待填写。' },
-];
+const dailyTemplate = { label: '社区日报', description: '要闻、开源动态和阅读推荐', markdown: '## 今日要闻\n\n- **要闻标题**：简要说明与来源。\n\n## 开源动态\n\n- **项目名称**：更新亮点与项目链接。\n\n## 推荐阅读\n\n- 补充文章及推荐理由。' };
+
+function readDeclaration(value: unknown): PostDeclaration {
+  return value === 'original' || value === 'repost' || value === 'ai_assisted' ? value : '';
+}
 
 function readDraftMarkdown(content: string, format?: string) {
   return format === 'plain' ? content.replace(/[!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~]/g, '\\$&') : content;
 }
 
 const editorTabs = 'inline-flex flex-wrap gap-0.5 rounded-xl border border-wb-border-subtle bg-wb-bg-subtle p-0.5';
-const editorTab = 'inline-flex min-h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium text-wb-text-secondary transition-colors hover:text-wb-text-primary aria-pressed:bg-wb-bg-elevated aria-pressed:text-wb-text-primary aria-pressed:shadow-sm';
+const editorTab = 'wb-control wb-control-sm inline-flex min-h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium text-wb-text-secondary transition-colors hover:text-wb-text-primary aria-pressed:bg-wb-bg-elevated aria-pressed:text-wb-text-primary aria-pressed:shadow-sm';
+const bookField = 'w-full rounded-lg border border-wb-border-subtle bg-wb-bg-elevated px-3 py-2 text-sm text-wb-text-primary';
+
+function blankBook(bookId?: string | null): BookDraft {
+  return {
+    kind: bookId && bookId !== 'new' ? 'chapter' : 'short',
+    book_id: bookId && bookId !== 'new' ? bookId : undefined,
+    title: '', description: '', source_type: '', source_note: '', source_ack: false,
+    request_id: globalThis.crypto?.randomUUID?.(),
+  };
+}
 
 const previewComponents = {
+  img: MarkdownImage,
   ...mdTableComponents,
   pre({ children, ...props }: React.ComponentProps<'pre'>) {
     if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(children)) {
@@ -67,8 +91,8 @@ const MarkdownPreview = React.memo(function MarkdownPreview({ title, markdown }:
     <div className="wb-author-pane-body overflow-auto px-4 py-5 md:px-6" tabIndex={0} aria-label="Markdown 预览内容">
       {title.trim() && <h2 className="mb-5 border-b border-wb-border-subtle pb-3 text-xl font-bold text-wb-text-primary">{title}</h2>}
       {markdown.trim() ? (
-        <div className="wb-author-prose prose max-w-none">
-          <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]} components={previewComponents}>{markdown}</ReactMarkdown>
+        <div className="wb-article-prose wb-rich-typography prose max-w-none">
+          <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks, remarkRichTypography]} components={previewComponents}>{markdown}</ReactMarkdown>
         </div>
       ) : <p className="py-12 text-center text-sm text-wb-text-muted">写下正文后，排版会显示在这里。</p>}
     </div>
@@ -81,27 +105,80 @@ export const Editor: React.FC<Props> = ({
   onRequireAuth,
   initialMode = 'post',
   initialDraftId,
+  initialBook,
   onClearInitialDraftId,
 }) => {
   const toast = useToast();
   const confirm = useConfirm();
   const isSuperAdmin = user?.role === 'super_admin' || user?.role === 'admin';
   const effectiveMode = initialMode === 'daily' && isSuperAdmin ? 'daily' : 'post';
-  const draftKey = (name: string) => `draft_${effectiveMode === 'daily' ? 'daily_' : ''}${name}_${user?.id || 'anon'}`;
+  const draftKey = (name: string) => `draft_${initialBook ? `book_${initialBook}_` : effectiveMode === 'daily' ? 'daily_' : ''}${name}_${user?.id || 'anon'}`;
+  const draftListKey = `geek_community_drafts_v2:${user?.id || 'anon'}`;
+  const [localBackupFailed, setLocalBackupFailed] = useState(false);
+  const [localBackupTime, setLocalBackupTime] = useState<string | null>(null);
+  const editorMountedRef = useRef(true);
+  const backupRef = useRef<ReturnType<typeof createDraftBackup> | null>(null);
+  if (!backupRef.current) backupRef.current = createDraftBackup({
+    setItem: (key, value) => localStorage.setItem(key, value),
+    removeItem: key => localStorage.removeItem(key),
+  }, ok => {
+    // 草稿箱更新器也可能触发写入。状态更新延至提交之后，避免在 React render 阶段重入。
+    queueMicrotask(() => {
+      if (!editorMountedRef.current) return;
+      setLocalBackupFailed(!ok);
+      if (ok) setLocalBackupTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    });
+  });
+  const backup = backupRef.current;
+  const writeLocal = (key: string, value: string | null, immediate = false) => {
+    backup.schedule({ [key]: value });
+    return immediate ? backup.flush() : true;
+  };
+  const readLocal = (key: string) => {
+    try { return localStorage.getItem(key); } catch { return null; }
+  };
+  useEffect(() => {
+    editorMountedRef.current = true;
+    const flush = () => { backup.flush(); };
+    const hidden = () => { if (document.hidden) flush(); };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', hidden);
+    return () => {
+      editorMountedRef.current = false;
+      flush();
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', hidden);
+    };
+  }, [backup]);
   const [title, setTitle] = useState('');
   const [contentMd, setContentMd] = useState('');
+  const charCount = useMemo(() => stripRichTypography(contentMd).length, [contentMd]);
   const previewMarkdown = useDeferredValue(contentMd);
   const previewTitle = useDeferredValue(title);
   const insertMenuRef = useRef<HTMLDetailsElement>(null);
   const [categoryId, setCategoryId] = useState<number>(effectiveMode === 'daily' ? 2 : 1);
+  const [serverCategories, setServerCategories] = useState<{ id: number; slug: string; name: string; description?: string; icon?: string }[]>([]);
+  const shareCategoryId = serverCategories.find(category => category.slug === 'share')?.id;
+  const isShareCategory = shareCategoryId != null && Number(shareCategoryId) === Number(categoryId);
+  const [linkedBookId, setLinkedBookId] = useState<string | null>(() => initialDraftId ? null : readLocal(draftKey('linked_book')));
+  const isNewBookEntry = isShareCategory && !linkedBookId;
+  const restoreLinkedBook = (id?: string | null) => {
+    setLinkedBookId(id || null);
+    writeLocal(draftKey('linked_book'), id || null);
+  };
   const [postType, setPostType] = useState<'post' | 'news'>(effectiveMode === 'daily' ? 'news' : 'post');
+  const [declaration, setDeclaration] = useState<PostDeclaration>('');
+  const updateDeclaration = (value: unknown) => {
+    const next = readDeclaration(value);
+    setDeclaration(next);
+    writeLocal(draftKey('declaration'), next || null);
+  };
   const [commentPolicy, setCommentPolicy] = useState('open');
   // 定时发布：后端现已支持 status=scheduled + scheduled_at，前端补齐入口
   const [scheduleEnabled, setScheduleEnabled] = useState(false);
   const [scheduledAt, setScheduledAt] = useState('');
 
-  // 编辑器设置快照：云端草稿只存 comment_policy / scheduled_at，
-  // 投票配置等纯前端设置按「用户 + 草稿」存本地，刷新或切草稿后恢复
+  // 云端有投票配置时优先使用；旧草稿仍可读取用户隔离的本地快照。
   const editorSettingsKey = (draftId?: string | null) =>
     `geek_editor_settings_${user?.id || 'guest'}_${draftId || 'current'}`;
   const applyEditorSettings = (v: any) => {
@@ -114,6 +191,7 @@ export const Editor: React.FC<Props> = ({
     if (Array.isArray(v.pollOptions)) setPollOptions(v.pollOptions);
     if (typeof v.pollIsMultiple === 'boolean') setPollIsMultiple(v.pollIsMultiple);
     if (typeof v.pollMaxChoices === 'number') setPollMaxChoices(v.pollMaxChoices);
+    if (typeof v.pollDays === 'number') setPollDays(v.pollDays);
   };
   const [tags, setTags] = useState<string[]>([]);
   const [tagInput, setTagInput] = useState('');
@@ -123,22 +201,52 @@ export const Editor: React.FC<Props> = ({
     submittingRef.current = submitting;
   }, [submitting]);
   const [viewMode, setViewMode] = useState<typeof editorViews[number]['id']>('split');
+  const paneMotion = usePanelChange<HTMLDivElement>(viewMode, editorOrder);
   // 好文分享：原创 / 转载 + 来源 + 承诺书
-  const [sourceType, setSourceType] = useState<'original' | 'repost' | ''>('');
-  const [sourceNote, setSourceNote] = useState('');
-  const [sourceAck, setSourceAck] = useState(false);
+  const [book, setBook] = useState<BookDraft>(() => {
+    if (!initialDraftId) {
+      try {
+        const saved = localStorage.getItem(draftKey('book'));
+        if (saved) return JSON.parse(saved) as BookDraft;
+      } catch {}
+    }
+    return blankBook(initialBook);
+  });
+  const { source_type: sourceType, source_note: sourceNote, source_ack: sourceAck } = book;
+  const setSourceType = (value: BookDraft['source_type']) => setBook(previous => ({ ...previous, source_type: value, source_ack: false }));
+  const setSourceNote = (value: string) => setBook(previous => ({ ...previous, source_note: value }));
+  const setSourceAck = (value: boolean) => setBook(previous => ({ ...previous, source_ack: value }));
+  const [myBooks, setMyBooks] = useState<BookSummary[]>([]);
+  const [bookListStatus, setBookListStatus] = useState<'loading' | 'loaded' | 'error'>('loading');
+  const chosenBook = myBooks.find(item => item.id === book.book_id);
+  const [coverUploading, setCoverUploading] = useState(false);
+  const [bookListAttempt, retryBookList] = useState(0);
+  useEffect(() => {
+    if (!isNewBookEntry || book.kind !== 'chapter' || !user?.id) return;
+    const controller = new AbortController();
+    setBookListStatus('loading');
+    apiClient.get<BookSummary[]>('/books/mine', { signal: controller.signal }).then(response => {
+      setMyBooks(response.data);
+      setBookListStatus('loaded');
+    }).catch(() => {
+      if (!controller.signal.aborted) setBookListStatus('error');
+    });
+    return () => controller.abort();
+  }, [isNewBookEntry, book.kind, user?.id, bookListAttempt]);
+
+  useEffect(() => {
+    if (isNewBookEntry) writeLocal(draftKey('book'), JSON.stringify(book));
+  }, [book, isNewBookEntry]);
   const [editorMode, setEditorMode] = useState<'markdown' | 'rich'>(
-    () => localStorage.getItem('wb_editor_format') === 'rich' ? 'rich' : 'markdown'
+    () => readLocal('wb_editor_format') === 'rich' ? 'rich' : 'markdown'
   );
   const switchEditorMode = (mode: typeof editorMode) => {
     setEditorMode(mode);
-    localStorage.setItem('wb_editor_format', mode);
+    writeLocal('wb_editor_format', mode, true);
   };
   const [lastSavedTime, setLastSavedTime] = useState<string | null>(null);
 
   // 服务端分类动态加载
-  const [serverCategories, setServerCategories] = useState<any[]>([]);
-
   useEffect(() => {
     apiClient.get('/posts/categories').then((res) => {
       if (Array.isArray(res.data) && res.data.length > 0) {
@@ -147,8 +255,16 @@ export const Editor: React.FC<Props> = ({
     }).catch(() => {});
   }, []);
 
+  useEffect(() => {
+    if (initialBook && shareCategoryId && !initialDraftId) setCategoryId(shareCategoryId);
+  }, [initialBook, shareCategoryId, initialDraftId]);
+
   // 多草稿箱管理
   const [isDraftModalOpen, setIsDraftModalOpen] = useState(false);
+  const [batchOpen, setBatchOpen] = useState(false);
+  const batchTarget = book.kind === 'short' ? { kind: 'short' as const }
+    : book.kind === 'chapter' && chosenBook && !chosenBook.completed
+      ? { kind: 'chapter' as const, bookId: chosenBook.id, bookTitle: chosenBook.title } : null;
 
   // 持久化 currentDraftId：从 localStorage 恢复，避免页面切换后丢失导致重复创建草稿
   const [currentDraftId, setCurrentDraftIdRaw] = useState<string | null>(() => {
@@ -162,12 +278,42 @@ export const Editor: React.FC<Props> = ({
   const currentDraftIdRef = useRef<string | null>(currentDraftId);
   // 自动保存代次：每次内容变更 +1，发布成功后也 +1；响应回来时若代次已变则丢弃
   const autosaveGenerationRef = useRef(0);
+  const serial = draftQueueFor(draftKey('cloud_queue'));
+  const draftSessionRef = useRef(readLocal(draftKey('session')) || globalThis.crypto?.randomUUID?.() || Math.random().toString(36));
+  const persistDraftSession = () => {
+    // 明确的新建/换稿会生成新代次，普通页面返回保持代次不变。
+    draftSessionRef.current = globalThis.crypto?.randomUUID?.() || Math.random().toString(36);
+    writeLocal(draftKey('session'), draftSessionRef.current, true);
+  };
+  useEffect(() => {
+    if (!readLocal(draftKey('session'))) writeLocal(draftKey('session'), draftSessionRef.current, true);
+  }, []);
+  const pendingCloudRef = useRef<(() => Promise<boolean>) | null>(null);
+  const cloudTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const explicitCloudRef = useRef(false);
+  const cloudStatusRef = useRef<'saved' | 'syncing' | 'idle' | 'error'>('idle');
+  const [cloudRetry, setCloudRetry] = useState(0);
+  const cancelCloudPending = () => {
+    autosaveGenerationRef.current++;
+    if (cloudTimerRef.current !== undefined) clearTimeout(cloudTimerRef.current);
+    cloudTimerRef.current = undefined;
+    pendingCloudRef.current = null;
+  };
+  const flushCloudPending = async () => {
+    if (cloudTimerRef.current !== undefined) clearTimeout(cloudTimerRef.current);
+    cloudTimerRef.current = undefined;
+    const pending = pendingCloudRef.current;
+    pendingCloudRef.current = null;
+    if (pending) await pending();
+    await serial.drain();
+    return cloudStatusRef.current === 'saved' || cloudStatusRef.current === 'idle';
+  };
 
 
   // 跨标签页草稿同步：另一个标签保存/删除草稿时，本页列表跟随更新，避免后写覆盖先写
   useEffect(() => {
     const onStorageSync = (e: StorageEvent) => {
-      if (e.key !== 'geek_community_drafts_v1' || !e.newValue) return;
+      if (e.key !== draftListKey || !e.newValue) return;
       try {
         const list = JSON.parse(e.newValue);
         if (Array.isArray(list)) {
@@ -187,17 +333,17 @@ export const Editor: React.FC<Props> = ({
   const setCurrentDraftId = (id: string | null) => {
     currentDraftIdRef.current = id;
     setCurrentDraftIdRaw(id);
-    if (id) {
-      localStorage.setItem(draftKey('cloud_id'), id);
-    } else {
-      localStorage.removeItem(draftKey('cloud_id'));
-    }
+    writeLocal(draftKey('cloud_id'), id, true);
   };
 
   const [multiDrafts, setMultiDrafts] = useState<DraftItem[]>(() => {
     try {
-      const stored = localStorage.getItem('geek_community_drafts_v1');
-      return stored ? JSON.parse(stored) : [];
+      const stored = readLocal(draftListKey);
+      if (stored) return JSON.parse(stored);
+      // 旧缓存未标记账号。只可恢复被本账号专属 cloud_id 明确引用的草稿。
+      const provenId = readLocal(draftKey('cloud_id'));
+      const legacy = JSON.parse(readLocal('geek_community_drafts_v1') || '[]');
+      return provenId && Array.isArray(legacy) ? legacy.filter((item: DraftItem) => item.id === provenId) : [];
     } catch {
       return [];
     }
@@ -205,7 +351,7 @@ export const Editor: React.FC<Props> = ({
 
   // 仅写入 localStorage，不再额外 setState（避免在 setMultiDrafts 回调中双重 setState 反模式）
   const persistDraftsToStorage = (items: DraftItem[]) => {
-    localStorage.setItem('geek_community_drafts_v1', JSON.stringify(items));
+    writeLocal(draftListKey, JSON.stringify(items), true);
   };
 
   // 直接设置 multiDrafts 并持久化（用于非 setMultiDrafts 回调的场景）
@@ -217,20 +363,26 @@ export const Editor: React.FC<Props> = ({
   // 自动从服务端同步草稿（以服务端云端草稿为唯一真值，合并未同步的本地离线草稿）
   const fetchCloudDrafts = async () => {
     if (!user) return;
+    const scope = authSnapshot();
     try {
       const res = await apiClient.get('/posts/drafts');
-      if (Array.isArray(res.data)) {
+      if (editorMountedRef.current && sameAuthSession(scope) && Array.isArray(res.data)) {
         const cloudItems: DraftItem[] = res.data.map((item: any) => ({
           id: item.id,
           title: item.title,
           contentMd: readDraftMarkdown(item.content_md || '', item.content_type),
           categoryId: item.category_id || 1,
           postType: item.post_type || 'post',
+          declaration: readDeclaration(item.declaration),
           tags: item.tags || [],
+          imageUrls: item.image_urls || [],
+          book: item.book,
+          poll: item.poll_draft,
+          linkedBookId: item.book_id,
           updatedAt: item.updated_at
             ? new Date(item.updated_at).toLocaleDateString() + ' ' + new Date(item.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
             : '刚刚',
-          charCount: item.char_count || item.content_md?.length || 0,
+          charCount: item.char_count ?? stripRichTypography(item.content_md || '').length,
           source: 'cloud',
         }));
 
@@ -249,52 +401,70 @@ export const Editor: React.FC<Props> = ({
 
   useEffect(() => {
     fetchCloudDrafts();
-  }, [user]);
+  }, [user?.id]);
 
   // 在原草稿基础上保存修改（安全同步对应草稿，绝不覆盖其他草稿）
   const handleUpdateCurrentDraft = async () => {
-    if (!title.trim() && !contentMd.trim()) {
+
+    if (!title.trim() && !contentMd.trim() && !hasPollText) {
       toast.warning('请先输入标题或正文再保存');
       return;
     }
-    if (!currentDraftId) {
-      handleSaveCurrentAsNewDraft();
-      return;
+    if (explicitCloudRef.current || submittingRef.current) return;
+    if (!currentDraftIdRef.current) {
+      await flushCloudPending();
+      if (!currentDraftIdRef.current) { void handleSaveCurrentAsNewDraft(); return; }
     }
-
+    explicitCloudRef.current = true;
+    cancelCloudPending();
+    const revision = documentRevision.current;
+    const generation = autosaveGenerationRef.current;
+    const scope = authSnapshot();
     const nowStr = new Date().toLocaleDateString() + ' ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(currentDraftId);
-
     try {
+      await serial.run(async () => {
+      if (revision !== documentRevision.current || !sameAuthSession(scope)) return;
+      const activeDraftId = currentDraftIdRef.current;
+      const isUuid = activeDraftId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(activeDraftId);
       const res = await apiClient.post('/posts/draft/save', {
-        draft_id: isUuid ? currentDraftId : undefined,
+        poll_draft: pollDraft,
+        draft_id: isUuid ? activeDraftId : undefined,
         title: title.trim() || '未命名草稿',
         content_md: contentMd.trim(),
         content_type: 'markdown',
         category_id: categoryId,
         post_type: postType,
+        declaration,
         tags,
         // 相册一并存进草稿，避免「上传图 → 存草稿 → 发布」丢图
         image_urls: albumImagesRef.current,
+        book: isNewBookEntry ? book : null,
       });
 
-      const actualId = res.data?.draft_id || currentDraftId;
+      if (!editorMountedRef.current || revision !== documentRevision.current || !sameAuthSession(scope)) return;
+      const actualId = res.data?.draft_id || activeDraftId;
+      if (!actualId) throw new Error('未取得云端草稿编号');
       setCurrentDraftId(actualId);
 
       const updatedItem: DraftItem = {
+        poll: pollDraft,
         id: actualId,
         title: title.trim() || '未命名草稿',
         contentMd: contentMd.trim(),
         categoryId,
         postType,
+        declaration,
         tags,
+        imageUrls: albumImagesRef.current,
+        book: isNewBookEntry ? book : null,
+        linkedBookId,
         updatedAt: nowStr,
-        charCount: contentMd.length,
+        charCount,
         source: 'cloud',
       };
 
       setMultiDrafts((prev) => {
-        const idx = prev.findIndex((d) => d.id === currentDraftId || d.id === actualId);
+        const idx = prev.findIndex((d) => d.id === activeDraftId || d.id === actualId);
         let updated: DraftItem[];
         if (idx !== -1) {
           updated = [...prev];
@@ -309,44 +479,68 @@ export const Editor: React.FC<Props> = ({
       setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
       toast.success('已在原草稿基础上保存更新！');
       setIsDraftModalOpen(false);
+      if (generation === autosaveGenerationRef.current) setCloudSyncStatus('saved');
+      });
     } catch {
+      if (!sameAuthSession(scope)) return;
+      if (generation === autosaveGenerationRef.current) setCloudSyncStatus('error');
       toast.error('保存草稿失败，请稍后重试');
+    } finally {
+      explicitCloudRef.current = false;
     }
   };
 
   // 另存为全新独立草稿（后端生成新 UUID，彻底杜绝串改与复制冲突）
   const handleSaveCurrentAsNewDraft = async () => {
-    if (!title.trim() && !contentMd.trim()) {
+    if (!title.trim() && !contentMd.trim() && !hasPollText) {
       toast.warning('请先输入标题或正文再保存');
       return;
     }
+    if (explicitCloudRef.current || submittingRef.current) return;
+    explicitCloudRef.current = true;
+    cancelCloudPending();
+    const revision = documentRevision.current;
+    const generation = autosaveGenerationRef.current;
+    const scope = authSnapshot();
     const nowStr = new Date().toLocaleDateString() + ' ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
     try {
+      await serial.run(async () => {
+      if (revision !== documentRevision.current || !sameAuthSession(scope)) return;
       // 传递 draft_id=undefined，指示后端创建独立新草稿
       const res = await apiClient.post('/posts/draft/save', {
+        poll_draft: pollDraft,
         title: title.trim() || '未命名草稿',
         content_md: contentMd.trim(),
         content_type: 'markdown',
         category_id: categoryId,
         post_type: postType,
+        declaration,
         tags,
         // 相册一并存进草稿，避免「上传图 → 存草稿 → 发布」丢图
         image_urls: albumImagesRef.current,
+        book: isShareCategory ? { ...book, request_id: undefined } : null,
       });
 
-      const serverDraftId = res.data.draft_id;
+      if (!editorMountedRef.current || revision !== documentRevision.current || !sameAuthSession(scope)) return;
+      const serverDraftId = res.data?.draft_id;
+      if (typeof serverDraftId !== 'string' || !serverDraftId) throw new Error('未取得云端草稿编号');
       setCurrentDraftId(serverDraftId);
+      restoreLinkedBook();
 
       const newDraft: DraftItem = {
+        poll: pollDraft,
         id: serverDraftId,
         title: title.trim() || '未命名草稿',
         contentMd: contentMd.trim(),
         categoryId,
         postType,
+        declaration,
         tags,
+        imageUrls: albumImagesRef.current,
+        book: isShareCategory ? { ...book, request_id: undefined } : null,
         updatedAt: nowStr,
-        charCount: contentMd.length,
+        charCount,
         source: 'cloud',
       };
 
@@ -359,82 +553,135 @@ export const Editor: React.FC<Props> = ({
       setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
       toast.success('已成功保存为新草稿！');
       setIsDraftModalOpen(false);
+      if (generation === autosaveGenerationRef.current) setCloudSyncStatus('saved');
+      });
     } catch {
+      if (!editorMountedRef.current || revision !== documentRevision.current || !sameAuthSession(scope)) return;
+      setCloudSyncStatus('error');
       const localId = Date.now().toString();
       const fallbackDraft: DraftItem = {
+        poll: pollDraft,
         id: localId,
         title: title.trim() || '未命名草稿',
         contentMd: contentMd.trim(),
         categoryId,
         postType,
+        declaration,
         tags,
+        imageUrls: albumImagesRef.current,
+        book: isShareCategory ? { ...book, request_id: globalThis.crypto?.randomUUID?.() } : null,
         updatedAt: nowStr,
-        charCount: contentMd.length,
+        charCount,
         source: 'local',
       };
       setCurrentDraftId(localId);
+      restoreLinkedBook();
       setMultiDrafts((prev) => {
         const updated = [fallbackDraft, ...prev];
         persistDraftsToStorage(updated);
         return updated;
       });
-      toast.warning('云端同步失败，已暂存至本地草稿箱');
+      toast.warning('云端同步失败，已尝试暂存至本地草稿箱');
       setIsDraftModalOpen(false);
+    } finally {
+      explicitCloudRef.current = false;
     }
   };
 
-  const handleLoadDraft = (draft: DraftItem) => {
+  const handleLoadDraft = async (draft: DraftItem) => {
+    if (explicitCloudRef.current || submittingRef.current) return;
+    const localOK = backup.flush();
+    const cloudOK = await flushCloudPending();
+    if ((!cloudOK && user) || (!localOK && !user)) {
+      toast.warning('当前草稿尚未保存成功，请重试后再切换');
+      return;
+    }
+    cancelCloudPending();
     documentRevision.current += 1;
+    persistDraftSession();
     setCurrentDraftId(draft.id);
+    restorePoll();
     setAlbumImages(draft.imageUrls || []);
+    setBook(draft.book || blankBook());
+    restoreLinkedBook(draft.linkedBookId);
     setTitle(draft.title);
     setContentMd(draft.contentMd);
     setCategoryId(draft.categoryId);
     setPostType(draft.postType);
+    updateDeclaration(draft.declaration);
     setTags(draft.tags || []);
     setUserEditedTitle(true);
     try {
       const raw = localStorage.getItem(editorSettingsKey(draft.id));
       if (raw) applyEditorSettings(JSON.parse(raw));
     } catch {}
-    localStorage.setItem(draftKey('title'), draft.title);
-    localStorage.setItem(draftKey('content'), draft.contentMd);
-    localStorage.setItem(draftKey('category'), String(draft.categoryId));
+    if (draft.poll) restorePoll(draft.poll);
+    backup.schedule({ [draftKey('title')]: draft.title, [draftKey('content')]: draft.contentMd,
+      [draftKey('category')]: String(draft.categoryId) });
+    backup.flush();
     setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
     setIsDraftModalOpen(false);
     toast.success(`已载入草稿：《${draft.title || '未命名草稿'}》`);
   };
 
-  const handleStartNewBlank = () => {
+  const handleStartNewBlank = async () => {
+    if (explicitCloudRef.current || submittingRef.current) return;
+    const localOK = backup.flush();
+    const cloudOK = await flushCloudPending();
+    if ((!cloudOK && user) || (!localOK && !user)) {
+      toast.warning('当前草稿尚未保存成功，请重试后再新建');
+      return;
+    }
+    cancelCloudPending();
+    restorePoll();
     documentRevision.current += 1;
+    persistDraftSession();
     setCurrentDraftId(null);
     setTitle('');
     setContentMd('');
+    setBook(blankBook(initialBook));
+    setAlbumImages([]);
+    restorePoll();
+    setScheduleEnabled(false);
+    setScheduledAt('');
+    restoreLinkedBook();
+    writeLocal(draftKey('book'), null, true);
+    updateDeclaration('');
     setTags([]);
     setUserEditedTitle(false);
-    localStorage.removeItem(draftKey('title'));
-    localStorage.removeItem(draftKey('content'));
-    localStorage.removeItem(draftKey('category'));
+    writeLocal(draftKey('title'), null, true);
+    writeLocal(draftKey('content'), null, true);
+    writeLocal(draftKey('category'), null, true);
     setLastSavedTime(null);
+    setLocalBackupTime(null);
     setCloudSyncStatus('idle');
     toast.info('已开启新空白文章创作');
   };
 
   useEffect(() => {
     if (initialDraftId) {
+      const controller = new AbortController();
+      const revision = documentRevision.current;
+      const scope = authSnapshot();
       const loadInitialDraft = async () => {
         try {
-          const res = await apiClient.get(`/posts/${initialDraftId}`);
-          if (res.data) {
+          const res = await apiClient.get(`/posts/${initialDraftId}`, { signal: controller.signal });
+          if (res.data && !controller.signal.aborted && revision === documentRevision.current && sameAuthSession(scope)) {
+            cancelCloudPending();
             const d = res.data;
             documentRevision.current += 1;
+    persistDraftSession();
             setCurrentDraftId(initialDraftId);
+            restorePoll();
             setTitle(d.title || '');
             const markdown = readDraftMarkdown(d.content_md || '', d.content_type);
             setContentMd(markdown);
             setAlbumImages(d.image_urls || []);
+            setBook(d.book_draft || blankBook());
+            restoreLinkedBook(d.book_id);
             if (d.category_id) setCategoryId(d.category_id);
             if (d.post_type) setPostType(d.post_type);
+            updateDeclaration(d.declaration);
             if (Array.isArray(d.tags)) setTags(d.tags);
             setUserEditedTitle(true);
             applyEditorSettings({
@@ -446,22 +693,25 @@ export const Editor: React.FC<Props> = ({
               const raw = localStorage.getItem(editorSettingsKey(initialDraftId));
               if (raw) applyEditorSettings(JSON.parse(raw));
             } catch {}
-            localStorage.setItem(draftKey('title'), d.title || '');
-            localStorage.setItem(draftKey('content'), markdown);
-            if (d.category_id) localStorage.setItem(draftKey('category'), String(d.category_id));
+            if (d.poll_draft) restorePoll(d.poll_draft);
+            backup.schedule({ [draftKey('title')]: d.title || '', [draftKey('content')]: markdown,
+              [draftKey('category')]: d.category_id ? String(d.category_id) : null });
+            backup.flush();
             setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
             toast.success(`已载入草稿：《${d.title || '未命名草稿'}》`);
             onClearInitialDraftId?.();
           }
         } catch {
+          if (controller.signal.aborted || revision !== documentRevision.current || !sameAuthSession(scope)) return;
           const localDraft = multiDrafts.find((item) => item.id === initialDraftId);
           if (localDraft) {
-            handleLoadDraft(localDraft);
+            await handleLoadDraft(localDraft);
             onClearInitialDraftId?.();
           }
         }
       };
       loadInitialDraft();
+      return () => controller.abort();
     }
   }, [initialDraftId]);
 
@@ -475,14 +725,38 @@ export const Editor: React.FC<Props> = ({
       cancelText: '取消',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || explicitCloudRef.current || submittingRef.current) return;
+    explicitCloudRef.current = true;
+    cancelCloudPending();
+    await serial.drain();
+    try {
     setMultiDrafts((prev) => {
       const updated = prev.filter((d) => d.id !== id);
       persistDraftsToStorage(updated);
       return updated;
     });
-    if (currentDraftId === id || currentDraftIdRef.current === id) {
+    const removingCurrent = currentDraftId === id || currentDraftIdRef.current === id;
+    if (removingCurrent) {
+      documentRevision.current += 1;
+    persistDraftSession();
       setCurrentDraftId(null);
+      restoreLinkedBook();
+      restorePoll();
+      setTitle('');
+      setContentMd('');
+      setBook(blankBook(initialBook));
+    setAlbumImages([]);
+    restorePoll();
+    setScheduleEnabled(false);
+    setScheduledAt('');
+      updateDeclaration('');
+      setTags([]);
+      setUserEditedTitle(false);
+      for (const name of ['title', 'content', 'category', 'book', 'meta']) writeLocal(draftKey(name), null);
+      backup.flush();
+      setCloudSyncStatus('idle');
+      setLastSavedTime(null);
+      setLocalBackupTime(null);
     }
     if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
       try {
@@ -492,6 +766,10 @@ export const Editor: React.FC<Props> = ({
       }
     }
     toast.info('草稿已移除');
+    } finally {
+      explicitCloudRef.current = false;
+      if (currentDraftIdRef.current) setCloudRetry(n => n + 1);
+    }
   };
 
   const handleClearAllDrafts = async () => {
@@ -502,10 +780,38 @@ export const Editor: React.FC<Props> = ({
       cancelText: '取消',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || explicitCloudRef.current || submittingRef.current) return;
+    explicitCloudRef.current = true;
+    cancelCloudPending();
+    await serial.drain();
+    try {
     const draftsToDelete = [...multiDrafts];
+    const activeId = currentDraftIdRef.current;
+    if (activeId && !draftsToDelete.some(d => d.id === activeId)) {
+      // 可能刚刚由在途自动保存创建；仍属于本次清空目标。
+      draftsToDelete.push({ id: activeId } as DraftItem);
+    }
+    documentRevision.current += 1;
+    persistDraftSession();
+    setTitle('');
+    setContentMd('');
+    setBook(blankBook(initialBook));
+    setAlbumImages([]);
+    restorePoll();
+    setScheduleEnabled(false);
+    setScheduledAt('');
+    restorePoll();
+    updateDeclaration('');
+    setTags([]);
+    setUserEditedTitle(false);
+    for (const name of ['title', 'content', 'category', 'book', 'meta']) writeLocal(draftKey(name), null);
+    backup.flush();
+    setCloudSyncStatus('idle');
+    setLastSavedTime(null);
+    setLocalBackupTime(null);
     saveMultiDrafts([]);
     setCurrentDraftId(null);
+    restoreLinkedBook();
     toast.info('草稿箱已全部清空');
     for (const d of draftsToDelete) {
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(d.id)) {
@@ -514,14 +820,57 @@ export const Editor: React.FC<Props> = ({
         } catch {}
       }
     }
+    } finally { explicitCloudRef.current = false; }
   };
 
   // 附加投票
   const [enablePoll, setEnablePoll] = useState(false);
+  const pollSection = useRef<HTMLDivElement>(null);
+  const measurePoll = useDisclosureMotion(enablePoll);
   const [pollTitle, setPollTitle] = useState('');
   const [pollOptions, setPollOptions] = useState<string[]>(['', '']);
+  const { lively: animatePollRows } = useMotionProfile();
+  const pollRowPrefix = React.useId();
+  const optionInputs = useRef<(HTMLInputElement | null)[]>([]);
+  const pendingOption = useRef<{ index: number; added: boolean } | null>(null);
+  const changeOptionCount = (remove?: number) => {
+    if (remove === undefined && pollOptions.length < 8) {
+      pendingOption.current = { index: pollOptions.length, added: true };
+      setPollOptions([...pollOptions, '']);
+    } else if (remove !== undefined && pollOptions.length > 2) {
+      pendingOption.current = { index: Math.min(remove, pollOptions.length - 2), added: false };
+      setPollOptions(pollOptions.filter((_, i) => i !== remove));
+    }
+  };
+  React.useLayoutEffect(() => {
+    const target = pendingOption.current;
+    pendingOption.current = null;
+    if (!target || !enablePoll) return;
+    const field = optionInputs.current[target.index];
+    if (!field) return;
+    field.focus({ preventScroll: true });
+    field.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    if (!animatePollRows) return;
+    const animations = optionInputs.current.slice(target.index).map(input => input?.parentElement?.animate?.([
+      { opacity: target.added ? .55 : .85, translate: target.added ? '0 -5px' : '0 5px' },
+      { opacity: 1, translate: 'none' },
+    ], { duration: 150, easing: 'ease-out' }));
+    return () => animations.forEach(animation => animation?.cancel());
+  }, [pollOptions.length, enablePoll, animatePollRows]);
   const [pollIsMultiple, setPollIsMultiple] = useState(false);
   const [pollMaxChoices, setPollMaxChoices] = useState(2);
+  const [pollDays, setPollDays] = useState(7);
+  const pollDraft = { enabled: enablePoll, title: pollTitle, options: pollOptions, is_multiple: pollIsMultiple,
+    max_choices: Math.min(8, Math.max(1, pollMaxChoices)), duration_days: pollDays };
+  const hasPollText = enablePoll && Boolean(pollTitle.trim() || pollOptions.some(option => option.trim()));
+  function restorePoll(value?: DraftItem['poll']) {
+    setEnablePoll(value?.enabled ?? false);
+    setPollTitle(value?.title ?? '');
+    setPollOptions(value?.options ?? ['', '']);
+    setPollIsMultiple(value?.is_multiple ?? false);
+    setPollMaxChoices(value?.max_choices ?? 2);
+    setPollDays(value?.duration_days ?? 7);
+  }
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -533,9 +882,10 @@ export const Editor: React.FC<Props> = ({
     if (initialDraftId) return;
     if (effectiveMode === 'daily') setTags(['每日早报', '前沿架构', '开源快讯']);
 
-    const savedTitle = localStorage.getItem(draftKey('title'));
-    const savedContent = localStorage.getItem(draftKey('content'));
-    const savedCategory = localStorage.getItem(draftKey('category'));
+    const savedTitle = readLocal(draftKey('title'));
+    const savedContent = readLocal(draftKey('content'));
+    const savedCategory = readLocal(draftKey('category'));
+    setDeclaration(readDeclaration(readLocal(draftKey('declaration'))));
     if (savedTitle) {
       setTitle(savedTitle);
       setUserEditedTitle(true);
@@ -560,10 +910,8 @@ export const Editor: React.FC<Props> = ({
     }
     setTitle(resolvedTitle);
     setContentMd(c);
-    localStorage.setItem(draftKey('title'), resolvedTitle);
-    localStorage.setItem(draftKey('content'), c);
-    if (cat) localStorage.setItem(draftKey('category'), String(cat));
-    setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    backup.schedule({ [draftKey('title')]: resolvedTitle, [draftKey('content')]: c,
+      ...(cat ? { [draftKey('category')]: String(cat) } : {}) });
   };
 
   const handleClearDraft = async () => {
@@ -573,18 +921,30 @@ export const Editor: React.FC<Props> = ({
       confirmText: '清空',
       danger: true,
     });
-    if (ok) {
+    if (ok && !explicitCloudRef.current && !submittingRef.current) {
+      cancelCloudPending();
+      await serial.drain();
       documentRevision.current += 1;
+    persistDraftSession();
       // 必须先清除 currentDraftId，否则自动云同步会以旧 ID 将空内容覆盖回服务端
       setCurrentDraftId(null);
       setTitle('');
       setContentMd('');
+      setBook(blankBook(initialBook));
+    setAlbumImages([]);
+    restorePoll();
+    setScheduleEnabled(false);
+    setScheduledAt('');
+      restoreLinkedBook();
+      updateDeclaration('');
       setTags([]);
       setUserEditedTitle(false);
-      localStorage.removeItem(draftKey('title'));
-      localStorage.removeItem(draftKey('content'));
-      localStorage.removeItem(draftKey('category'));
+      writeLocal(draftKey('title'), null, true);
+      writeLocal(draftKey('content'), null, true);
+      writeLocal(draftKey('category'), null, true);
+      writeLocal(draftKey('book'), null, true);
       setLastSavedTime(null);
+      setLocalBackupTime(null);
       setCloudSyncStatus('idle');
     }
   };
@@ -609,8 +969,12 @@ export const Editor: React.FC<Props> = ({
 
   const insertArticleBlock = (markdown: string) => {
     if (insertMenuRef.current) insertMenuRef.current.open = false;
-    const textarea = textareaRef.current;
-    if (!textarea) return;
+    const textarea = editorMode === 'markdown' && viewMode !== 'preview' ? textareaRef.current : null;
+    if (!textarea) {
+      saveToLocal(title, `${contentMd.trimEnd()}${contentMd.trim() ? '\n\n' : ''}${markdown}`, categoryId);
+      if (editorMode === 'markdown') setViewMode('edit');
+      return;
+    }
     const nextLine = contentMd.indexOf('\n', textarea.selectionEnd);
     const position = nextLine === -1 ? contentMd.length : nextLine;
     const before = contentMd.slice(0, position);
@@ -645,6 +1009,7 @@ export const Editor: React.FC<Props> = ({
   // 上传队列：每张图先在本地出预览并显示"压缩/上传"状态，完成后替换成服务器地址
   type AlbumTask = { id: string; file: File; preview: string; status: 'compress' | 'upload' | 'error'; percent?: number };
   const [albumTasks, setAlbumTasks] = useState<AlbumTask[]>([]);
+  const albumFailed = albumTasks.filter(task => task.status === 'error').length;
   const ALBUM_LIMIT = 10;
 
   // 多选上传到相册（批量、带队列与进度，不插入正文）
@@ -826,51 +1191,102 @@ export const Editor: React.FC<Props> = ({
     }
   };
 
-  // 服务端草稿双重自动保存反馈 (防丢失，消除作者焦虑)
-  const [cloudSyncStatus, setCloudSyncStatus] = useState<'saved' | 'syncing' | 'idle'>('idle');
+  // 附件及发布设置也写入本地恢复快照；离线时不会只留下正文却丢失投票或相册。
+  const [metaHydrated, setMetaHydrated] = useState(false);
   useEffect(() => {
-    if (!user || submittingRef.current || (!title.trim() && !contentMd.trim())) {
+    if (!initialDraftId) {
+      try {
+        const snapshot = JSON.parse(readLocal(draftKey('meta')) || 'null');
+        if (snapshot && typeof snapshot === 'object') {
+          if (Array.isArray(snapshot.tags)) setTags(snapshot.tags);
+          if (Array.isArray(snapshot.albumImages)) setAlbumImages(snapshot.albumImages);
+          if (snapshot.postType === 'post' || snapshot.postType === 'news') setPostType(snapshot.postType);
+          applyEditorSettings(snapshot);
+        }
+      } catch {}
+    }
+    setMetaHydrated(true);
+  }, []);
+  useEffect(() => {
+    if (!metaHydrated || initialDraftId) return;
+    writeLocal(draftKey('meta'), JSON.stringify({
+      tags, albumImages, postType, commentPolicy, scheduleEnabled, scheduledAt,
+      enablePoll, pollTitle, pollOptions, pollIsMultiple, pollMaxChoices, pollDays,
+    }));
+  }, [metaHydrated, initialDraftId, tags, albumImages, postType, commentPolicy, scheduleEnabled, scheduledAt,
+    enablePoll, pollTitle, pollOptions, pollIsMultiple, pollMaxChoices, pollDays]);
+
+  // 服务端草稿双重自动保存反馈 (防丢失，消除作者焦虑)
+  const [cloudSyncStatus, rawSetCloudSyncStatus] = useState<'saved' | 'syncing' | 'idle' | 'error'>('idle');
+  const setCloudSyncStatus = (status: typeof cloudSyncStatus) => {
+    cloudStatusRef.current = status;
+    if (editorMountedRef.current) rawSetCloudSyncStatus(status);
+  };
+  useEffect(() => {
+    cancelCloudPending();
+    if (!user || submittingRef.current || initialDraftId || (initialBook && !shareCategoryId) ||
+        (!title.trim() && !contentMd.trim() && !hasPollText && !(isShareCategory && (book.title.trim() || book.description.trim() || book.cover_image)))) {
       setCloudSyncStatus('idle');
       return;
     }
     setCloudSyncStatus('syncing');
     // 代次标记：发布成功后自增，使发布前发出的在途保存响应被丢弃，避免产生"幽灵草稿"
-    const generation = ++autosaveGenerationRef.current;
-    const timer = setTimeout(async () => {
+    const generation = autosaveGenerationRef.current;
+    const revision = documentRevision.current;
+    const session = draftSessionRef.current;
+    const scope = authSnapshot();
+    const run = () => serial.run(async () => {
+      if (!editorMountedRef.current || submittingRef.current || generation !== autosaveGenerationRef.current ||
+          revision !== documentRevision.current || !sameAuthSession(scope) ||
+          (readLocal(draftKey('session')) && readLocal(draftKey('session')) !== session)) return false;
       try {
-        if (submittingRef.current) return;
-        const activeDraftId = currentDraftIdRef.current;
+        const activeDraftId = readLocal(draftKey('cloud_id')) || currentDraftIdRef.current;
         const isUuid = activeDraftId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(activeDraftId);
 
         const res = await apiClient.post('/posts/draft/save', {
+          poll_draft: pollDraft,
           draft_id: isUuid ? activeDraftId : undefined,
           title: title.trim() || '未命名草稿',
           content_md: contentMd.trim(),
           content_type: 'markdown',
           category_id: categoryId,
           post_type: postType,
+          declaration,
           tags: tags,
           image_urls: albumImagesRef.current,
+          book: isNewBookEntry ? book : null,
           comment_policy: commentPolicy,
-          scheduled_at: scheduleEnabled && scheduledAt
+          scheduled_at: !isShareCategory && scheduleEnabled && scheduledAt
             ? new Date(scheduledAt).toISOString()
             : null,
         });
+        if (revision !== documentRevision.current || !sameAuthSession(scope) ||
+            (readLocal(draftKey('session')) && readLocal(draftKey('session')) !== session)) return false;
+        if (!editorMountedRef.current) {
+          // 页切走时已发送的请求可能刚创建草稿。仅当本账号、同一文档代次
+          // 且仍是请求前的草稿槽位时补写返回 ID；下一次挂载的串行保存会复用它。
+          const id = res.data?.draft_id;
+          if (typeof id === 'string' && id && readLocal(draftKey('session')) === session &&
+              readLocal(draftKey('cloud_id')) === activeDraftId) {
+            try { localStorage.setItem(draftKey('cloud_id'), id); } catch {}
+          }
+          return false;
+        }
+        // 同一文档的首次创建仍需接受服务器 ID，即使用户已输入更新内容。
+        // 串行队列的下一次保存使用这个 ID，避免重复创建草稿。
         // 设置也写一份本地快照（含投票配置），刷新/切换草稿后可恢复
         try {
           localStorage.setItem(
-            editorSettingsKey(currentDraftIdRef.current),
+            editorSettingsKey(res.data?.draft_id || activeDraftId),
             JSON.stringify({
               commentPolicy, scheduleEnabled, scheduledAt,
-              enablePoll, pollTitle, pollOptions, pollIsMultiple, pollMaxChoices,
+              enablePoll, pollTitle, pollOptions, pollIsMultiple, pollMaxChoices, pollDays,
             })
           );
         } catch {}
 
-        // 期间内容又变了 / 已发布成功：本次响应过期，直接丢弃
-        if (generation !== autosaveGenerationRef.current) return;
-
         const authoritativeId = res.data?.draft_id;
+        if (typeof authoritativeId !== 'string' || !authoritativeId) throw new Error('未取得云端草稿编号');
         if (authoritativeId) {
           // 如果之前的 ID 不是这个（首次同步或本地草稿升级为云端），统一更新
           if (currentDraftIdRef.current !== authoritativeId) {
@@ -879,14 +1295,19 @@ export const Editor: React.FC<Props> = ({
 
           const nowStr = new Date().toLocaleDateString() + ' ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
           const updatedDraftItem: DraftItem = {
+            poll: pollDraft,
             id: authoritativeId,
             title: title.trim() || '未命名草稿',
             contentMd: contentMd.trim(),
             categoryId,
             postType,
+            declaration,
             tags,
+            imageUrls: albumImagesRef.current,
+            book: isNewBookEntry ? book : null,
+            linkedBookId,
             updatedAt: nowStr,
-            charCount: contentMd.length,
+            charCount,
             source: 'cloud',
           };
 
@@ -905,17 +1326,36 @@ export const Editor: React.FC<Props> = ({
           });
         }
 
-        setCloudSyncStatus('saved');
-        setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+        if (generation === autosaveGenerationRef.current) {
+          setCloudSyncStatus('saved');
+          setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+        }
+        return true;
       } catch {
-        setCloudSyncStatus('idle');
+        if (editorMountedRef.current && revision === documentRevision.current && generation === autosaveGenerationRef.current && sameAuthSession(scope)) {
+          setCloudSyncStatus('error');
+        }
+        return false;
       }
+    });
+    pendingCloudRef.current = run;
+    cloudTimerRef.current = setTimeout(() => {
+      cloudTimerRef.current = undefined;
+      if (pendingCloudRef.current !== run) return;
+      pendingCloudRef.current = null;
+      void run();
     }, 2500);
-    return () => clearTimeout(timer);
+    return () => {
+      if (pendingCloudRef.current === run) {
+        if (cloudTimerRef.current !== undefined) clearTimeout(cloudTimerRef.current);
+        cloudTimerRef.current = undefined;
+        pendingCloudRef.current = null;
+      }
+    };
   }, [
-    title, contentMd, categoryId, tags, user, postType, albumImages,
-    commentPolicy, scheduleEnabled, scheduledAt,
-    enablePoll, pollTitle, pollOptions, pollIsMultiple, pollMaxChoices,
+    title, contentMd, categoryId, tags, user?.id, postType, declaration, albumImages, initialDraftId, submitting, cloudRetry,
+    commentPolicy, scheduleEnabled, scheduledAt, isShareCategory, isNewBookEntry, book, linkedBookId, shareCategoryId, initialBook,
+    enablePoll, pollTitle, pollOptions, pollIsMultiple, pollMaxChoices, pollDays,
   ]);
 
   // 关闭/刷新页面前的未保存提醒：仅在"有内容且最后一轮云端同步未完成"时提示，避免骚扰
@@ -923,17 +1363,28 @@ export const Editor: React.FC<Props> = ({
     const handler = (e: BeforeUnloadEvent) => {
       if (submittingRef.current) return;
       if (!title.trim() && !contentMd.trim()) return;
-      if (cloudSyncStatus === 'saved') return;
+      backup.flush();
+      if (cloudStatusRef.current === 'saved') return;
       e.preventDefault();
       e.returnValue = '';
     };
     window.addEventListener('beforeunload', handler);
     return () => window.removeEventListener('beforeunload', handler);
-  }, [title, contentMd, cloudSyncStatus]);
+  }, [title, contentMd, cloudSyncStatus, backup]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isShareCategory) {
+    if (submittingRef.current) return;
+    if (initialBook && !shareCategoryId) { toast.warning('正在加载好文分享板块'); return; }
+    if (isNewBookEntry) {
+      if (coverUploading) { toast.warning('请等封面上传完成'); return; }
+      if (!title.trim()) { toast.warning(book.kind === 'short' ? '请填写作品名' : '请填写章节标题'); return; }
+      if (book.kind === 'short' && title.trim().length > 100) { toast.warning('作品名最多 100 字'); return; }
+      if (book.kind === 'long' && !book.title.trim()) { toast.warning('请填写书名'); return; }
+      if (book.kind === 'chapter' && (!chosenBook || chosenBook.completed)) {
+        toast.warning('请选择一本连载中的长篇作品');
+        return;
+      }
       if (!sourceType) { toast.warning('好文分享需选择「原创」或「转载」'); return; }
       if (sourceType === 'repost' && sourceNote.trim().length < 2) { toast.warning('转载必须注明文章来源'); return; }
       if (!sourceAck) { toast.warning('请先勾选「我已知晓」承诺书'); return; }
@@ -971,7 +1422,7 @@ export const Editor: React.FC<Props> = ({
     // 定时发布校验：必须选择时间且至少晚于当前 1 分钟（校验必须先于提交锁，避免提前 return 时锁死）
     let publishStatus: 'published' | 'scheduled' = 'published';
     let scheduledIso: string | undefined;
-    if (scheduleEnabled) {
+    if (scheduleEnabled && !isShareCategory) {
       if (!scheduledAt) {
         toast.warning('请选择定时发布的时间');
         return;
@@ -985,12 +1436,16 @@ export const Editor: React.FC<Props> = ({
       scheduledIso = new Date(ts).toISOString();
     }
 
+    if (explicitCloudRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);
+    cancelCloudPending();
+    backup.flush();
     try {
       // 正在上传的图片也算名额：否则「先点发布、上传才完成」会导致丢图并突破 10 张上限
       if (albumTasks.length > 0) {
-        toast.warning(`还有 ${albumTasks.length} 张图片正在上传，请上传完成后再发布`);
+        toast.warning(albumFailed ? `有 ${albumFailed} 张相册图上传失败，请重试或移除后再发布`
+          : `还有 ${albumTasks.length} 张图片正在上传，请上传完成后再发布`);
         setSubmitting(false);
         return;
       }
@@ -1014,6 +1469,7 @@ export const Editor: React.FC<Props> = ({
         content_type: 'markdown',
         category_id: categoryId,
         post_type: postType,
+        declaration,
         comment_policy: commentPolicy,
         tags: tags,
         status: publishStatus,
@@ -1037,16 +1493,29 @@ export const Editor: React.FC<Props> = ({
           options: validOptions.map((o) => o.trim()),
           is_multiple: pollIsMultiple,
           max_choices: effMaxChoices,
-          duration_days: 7,
+          duration_days: pollDays,
         };
       }
 
+      // 先等已发送的自动保存完成，并采用它返回的草稿编号；发布后不会再产生幽灵草稿。
+      await serial.drain();
       let newPostId: string;
-      const isCloudDraft = currentDraftId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(currentDraftId);
+      let publishedBookId: string | undefined;
+      const activeDraftId = readLocal(draftKey('cloud_id')) || currentDraftIdRef.current;
+      const isCloudDraft = activeDraftId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(activeDraftId);
 
-      if (isCloudDraft) {
+      if (isNewBookEntry) {
+        const res = await apiClient.post('/posts', {
+          ...postPayload,
+          post_type: 'post',
+          book: { ...book, cover_image: book.kind === 'chapter' ? undefined : book.cover_image },
+          draft_id: isCloudDraft ? activeDraftId : undefined,
+        });
+        newPostId = res.data.id;
+        publishedBookId = res.data.book_id;
+      } else if (isCloudDraft) {
         try {
-          const res = await apiClient.put(`/posts/${currentDraftId}`, {
+          const res = await apiClient.put(`/posts/${activeDraftId}`, {
             title: finalTitle,
             content_md: contentMd.trim(),
             content_type: 'markdown',
@@ -1054,12 +1523,14 @@ export const Editor: React.FC<Props> = ({
             tags: tags,
             comment_policy: commentPolicy,
             post_type: postType,
+            declaration,
             status: publishStatus,
             ...(scheduledIso ? { scheduled_at: scheduledIso } : {}),
             image_urls: albumImagesRef.current,
             poll: postPayload.poll,
           });
           newPostId = res.data.id;
+          publishedBookId = res.data.book_id;
         } catch (updateErr: any) {
           if (updateErr.response?.status === 404) {
             const res = await apiClient.post('/posts', postPayload);
@@ -1073,27 +1544,12 @@ export const Editor: React.FC<Props> = ({
         newPostId = res.data.id;
       }
 
-      // 兜底保障：若后端未能自动入库投票，则通过独立接口补齐
-      if (enablePoll && pollTitle.trim() && validOptions.length >= 2) {
-        try {
-          await apiClient.post('/polls', {
-            post_id: newPostId,
-            title: pollTitle.trim(),
-            options: validOptions.map((o) => ({ option_text: o.trim() })),
-            is_multiple: pollIsMultiple,
-            max_choices: effMaxChoices,
-            expires_in_days: 7,
-          });
-        } catch (pollErr: any) {
-          console.warn('Poll fallback error:', pollErr);
-        }
-      }
-
       // 若当前关联了草稿箱中的特定草稿，发布后将其移出草稿箱（使用最新的 state 避免闭包快照过期）
       // 发布成功：让所有在途的自动保存响应失效，避免把刚发布的内容又写回草稿箱
-      autosaveGenerationRef.current += 1;
+      cancelCloudPending();
+      persistDraftSession();
 
-      const draftIdToRemove = currentDraftIdRef.current;
+      const draftIdToRemove = readLocal(draftKey('cloud_id')) || currentDraftIdRef.current;
       setMultiDrafts((prev) => {
         const filtered = prev.filter(
           (d) => d.id !== draftIdToRemove && d.id !== newPostId
@@ -1104,16 +1560,21 @@ export const Editor: React.FC<Props> = ({
       setCurrentDraftId(null);
 
       // 清空本地草稿缓存与编辑状态，防止新建文章时覆盖旧文章
-      localStorage.removeItem(draftKey('title'));
-      localStorage.removeItem(draftKey('content'));
-      localStorage.removeItem(draftKey('category'));
+      writeLocal(draftKey('title'), null, true);
+      writeLocal(draftKey('content'), null, true);
+      writeLocal(draftKey('category'), null, true);
+      writeLocal(draftKey('book'), null, true);
+      writeLocal(draftKey('meta'), null, true);
+      restoreLinkedBook();
       setTitle('');
       setContentMd('');
+      setAlbumImages([]);
+      setTags([]);
+      updateDeclaration('');
       setTagInput('');
-      setEnablePoll(false);
-      setPollTitle('');
-      setPollOptions(['', '']);
+      restorePoll();
       setLastSavedTime(null);
+      setLocalBackupTime(null);
       setCloudSyncStatus('idle');
       setUserEditedTitle(false);
 
@@ -1124,12 +1585,13 @@ export const Editor: React.FC<Props> = ({
       }
       setScheduleEnabled(false);
       setScheduledAt('');
-      onSuccess(newPostId);
+      onSuccess(newPostId, publishedBookId);
     } catch (err: any) {
       toast.error(err.response?.data?.detail || err.message || '发布失败');
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
+      setCloudRetry(n => n + 1);
     }
   };
 
@@ -1176,12 +1638,6 @@ export const Editor: React.FC<Props> = ({
   }, [serverCategories, isSuperAdmin]);
 
   // 评论权限选项
-  // 当前选中板块是否为「好文分享」（slug = share），仅该板块显示来源与承诺书
-  const isShareCategory = useMemo(() => {
-    const hit = (serverCategories || []).find((c: any) => Number(c.id) === Number(categoryId));
-    return hit?.slug === 'share';
-  }, [serverCategories, categoryId]);
-
   // 当前选中板块是否为「问答广场」（slug = qa）
   const isQaCategory = useMemo(() => {
     const hit = (serverCategories || []).find((c: any) => Number(c.id) === Number(categoryId));
@@ -1207,16 +1663,16 @@ export const Editor: React.FC<Props> = ({
     { value: 'news', label: '官方每日早报专栏', description: '发布到每日早报专栏，首页常驻置顶' },
   ];
 
-  // 字数统计与预估阅读时长
-  const charCount = contentMd.length;
   const estimatedMinutes = Math.max(1, Math.ceil(charCount / 350));
 
+
   return (
-    <div className="mx-auto max-w-7xl px-3 pt-4 pb-28 sm:px-6 sm:pt-6">
-      <form onSubmit={handleSubmit} className="space-y-5 rounded-3xl border border-wb-border-subtle bg-wb-bg-surface p-3.5 shadow-card sm:p-6 lg:p-8">
+    <div className="wb-layout-page max-w-7xl">
+      <form onSubmit={handleSubmit} className="grid min-w-0 grid-cols-[minmax(0,1fr)] items-start gap-4 sm:gap-5 xl:grid-cols-[minmax(0,1fr)_clamp(16rem,23vw,19rem)]">
+
         {/* 见习期提醒横幅 */}
         {user?.status === 'probation' && (
-          <div className="p-3.5 rounded-2xl bg-wb-warn/10 border border-wb-warn/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-wb-warn dark:text-wb-warn">
+          <div className="flex flex-col justify-between gap-3 rounded-2xl border border-wb-warn/20 bg-wb-warn/10 p-3.5 text-xs text-wb-warn sm:flex-row sm:items-center xl:col-span-full">
             <div className="flex items-center gap-2">
               <Clock className="w-4 h-4 shrink-0 text-wb-warn" />
               <span>
@@ -1229,31 +1685,18 @@ export const Editor: React.FC<Props> = ({
           </div>
         )}
 
-        {/* 顶部标题栏与快捷操作 */}
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 sm:gap-4 border-b border-wb-border-subtle pb-4">
-          <div className="space-y-1.5 min-w-0">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <h2 className="text-base md:text-lg font-bold text-wb-text-primary flex items-center gap-2 flex-wrap min-w-0">
-                {postType === 'news' ? (
-                  <>
-                    <Newspaper className="w-4 h-4 text-wb-text-primary shrink-0" />
-                    <span className="whitespace-nowrap">极客早报与日报编辑工作台</span>
-                    <span className="text-3xs px-2 py-0.5 rounded-capsule bg-wb-text-primary text-wb-bg-page font-semibold whitespace-nowrap shrink-0 max-w-full truncate">
-                      官方日报专栏
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="w-4 h-4 text-wb-text-primary shrink-0" />
-                    <span className="whitespace-nowrap">极客创作者工作台</span>
-                  </>
-                )}
-              </h2>
+        <header className="flex flex-col justify-between gap-4 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-4 shadow-sm sm:p-5 xl:col-span-full xl:flex-row xl:items-center">
+          <div className="min-w-0 space-y-2">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="flex min-w-0 items-center gap-2 text-xl font-semibold tracking-tight text-wb-text-primary sm:text-2xl">
+                {postType === 'news' ? <Newspaper className="h-5 w-5 shrink-0 text-wb-brand" /> : <Edit3 className="h-5 w-5 shrink-0 text-wb-brand" />}
+                {postType === 'news' ? '编辑社区日报' : '撰写文章'}
+              </h1>
 
               {/* 当前关联草稿状态标识：置于标题旁，彻底消除与右侧操作按钮的挤压与重叠错位 */}
               {currentDraftId && (
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-capsule bg-wb-accent-subtle text-xs text-wb-accent border border-wb-accent/30 font-medium shrink-0">
-                  <span className="w-1.5 h-1.5 rounded-full bg-wb-accent animate-pulse" />
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-capsule bg-wb-brand/10 text-xs text-wb-brand border border-wb-brand/30 font-medium shrink-0">
+                  <span className="w-1.5 h-1.5 rounded-full bg-wb-brand animate-pulse" />
                   <span className="whitespace-nowrap">编辑草稿中</span>
                   <button
                     type="button"
@@ -1285,37 +1728,35 @@ export const Editor: React.FC<Props> = ({
                 }
                 return null;
               })()}
-              <span>·</span>
-              <span className="whitespace-nowrap">预估 {estimatedMinutes} 分钟读完</span>
+              <span role="status" className="inline-flex">
               {cloudSyncStatus === 'syncing' ? (
-                <>
-                  <span>·</span>
-                  <span className="inline-flex items-center gap-1.5 text-wb-warn font-sans whitespace-nowrap">
-                    <span className="w-1.5 h-1.5 rounded-full bg-wb-warn animate-pulse" />
-                    <span>云端同步中...</span>
-                  </span>
-                </>
+                <span className="inline-flex items-center gap-1.5 text-wb-warn">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-wb-warn" />
+                  云端同步中…
+                </span>
               ) : cloudSyncStatus === 'saved' ? (
-                <>
-                  <span>·</span>
-                  <span className="inline-flex items-center gap-1.5 text-wb-success dark:text-wb-success font-sans whitespace-nowrap font-medium">
-                    <span className="w-1.5 h-1.5 rounded-full bg-wb-success" />
-                    <span>✓ 云端草稿已保存 {lastSavedTime}</span>
-                  </span>
-                </>
-              ) : lastSavedTime ? (
-                <>
-                  <span>·</span>
-                  <span className="inline-flex items-center gap-1.5 text-wb-text-secondary font-sans whitespace-nowrap">
-                    <span className="w-1.5 h-1.5 rounded-full bg-wb-text-muted" />
-                    <span>本地草稿已备份 {lastSavedTime}</span>
-                  </span>
-                </>
+                <span className="wb-confirm inline-flex items-center gap-1.5 font-medium text-wb-success">
+                  <span className="h-1.5 w-1.5 rounded-full bg-wb-success" />
+                  云端草稿已保存 {lastSavedTime}
+                </span>
+              ) : cloudSyncStatus === 'error' ? (
+                <button type="button" onClick={() => setCloudRetry(n => n + 1)}
+                  className="wb-control wb-control-sm text-wb-warn">云端同步失败 · 重试</button>
+              ) : localBackupTime || lastSavedTime ? (
+                <span className="inline-flex items-center gap-1.5 text-wb-text-secondary">
+                  <span className="h-1.5 w-1.5 rounded-full bg-wb-text-muted" />
+                  本地草稿已备份 {localBackupTime || lastSavedTime}
+                </span>
               ) : null}
+              </span>
+              {localBackupFailed && <button type="button" onClick={() => backup.flush()} className="wb-control wb-control-sm text-wb-warn" role="alert">本地备份失败 · 重试</button>}
             </div>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap shrink-0">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <a href="#article-publish-settings" className="order-last inline-flex min-h-8 items-center rounded-capsule border border-wb-border-subtle px-3 text-xs font-medium text-wb-text-secondary hover:bg-wb-bg-subtle xl:hidden">
+              发布设置
+            </a>
             {/* 快速保存草稿 */}
             <button
               type="button"
@@ -1338,7 +1779,7 @@ export const Editor: React.FC<Props> = ({
               <FolderOpen className="w-3.5 h-3.5 shrink-0" />
               <span className="whitespace-nowrap">草稿箱</span>
               {multiDrafts.length > 0 && (
-                <span className="px-1.5 py-0.2 text-3xs font-bold rounded-full bg-wb-accent-subtle text-wb-text-primary shrink-0">
+                <span className="px-1.5 py-0.2 text-3xs font-bold rounded-full bg-wb-brand/10 text-wb-text-primary shrink-0">
                   {multiDrafts.length}
                 </span>
               )}
@@ -1358,8 +1799,8 @@ export const Editor: React.FC<Props> = ({
             )}
 
             {/* 定时发布（管理员专属能力） */}
-            {['super_admin', 'admin'].includes(user?.role || '') && (
-            <div className="flex items-center gap-1.5 shrink-0">
+            {!isShareCategory && ['super_admin', 'admin'].includes(user?.role || '') && (
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               <label className="inline-flex items-center gap-1 text-2xs text-wb-text-secondary select-none cursor-pointer whitespace-nowrap">
                 <input
                   type="checkbox"
@@ -1381,43 +1822,63 @@ export const Editor: React.FC<Props> = ({
             </div>
             )}
 
+            {albumFailed > 0 && <button type="button" onClick={() => {
+              document.getElementById('editor-album-upload-failure')?.focus({ preventScroll: true });
+              document.getElementById('editor-album-upload-failure')?.scrollIntoView({ block: 'center' });
+            }} className="min-h-9 rounded-lg px-2 text-xs font-medium text-red-600" title="跳到失败的相册图片">
+              {albumFailed} 张图片失败 · 去处理
+            </button>}
             {/* 发布 / 定时发布 */}
             <button
               type="submit"
-              disabled={submitting || inlineUploading > 0 || albumTasks.length > 0}
+              aria-busy={submitting || coverUploading || inlineUploading > 0 || albumTasks.length > albumFailed}
+              disabled={submitting || coverUploading || inlineUploading > 0 || albumTasks.length > 0}
               className="wb-pressable inline-flex items-center gap-1.5 px-5 py-1.5 rounded-capsule bg-wb-text-primary text-wb-bg-page text-xs font-semibold hover:opacity-90 disabled:opacity-50 shadow-sm whitespace-nowrap shrink-0"
             >
-              <Send className="w-3.5 h-3.5 shrink-0" />
+              {submitting || coverUploading || inlineUploading > 0 || albumTasks.length > albumFailed
+                ? <span aria-hidden="true" className="w-3.5 h-3.5 shrink-0 rounded-full border-2 border-current border-t-transparent animate-spin" />
+                : <Send className="w-3.5 h-3.5 shrink-0" />}
               <span className="whitespace-nowrap">
-                {albumTasks.length > 0
-                  ? `图片上传中 ${albumImages.length}/${albumImages.length + albumTasks.length}`
+                {coverUploading || inlineUploading > 0 ? '图片上传中…' : albumTasks.length > 0
+                  ? albumFailed && albumFailed === albumTasks.length ? '有图片待处理' : `图片上传中 ${albumImages.length}/${albumImages.length + albumTasks.length - albumFailed}`
                   : submitting
                   ? '提交中...'
-                  : scheduleEnabled
+                  : scheduleEnabled && !isShareCategory
                   ? '定时发布'
                   : '立即发布'}
               </span>
             </button>
           </div>
+        </header>
+
+        <section className="min-w-0 space-y-4 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-4 shadow-sm sm:p-6" aria-label="文章内容">
+        {isNewBookEntry && <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-wb-border-subtle bg-wb-bg-subtle px-3 py-2">
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-wb-text-primary">连续录入小说稿件</p>
+            <p className="text-xs text-wb-text-secondary">{batchTarget?.kind === 'chapter'
+              ? '拆成独立章节草稿，不会覆盖正在编辑的章节。'
+              : batchTarget?.kind === 'short' ? '支持多篇短篇，先拆分预览，再存草稿。'
+              : book.kind === 'long' ? '创建长篇后，可在「继续连载」里一次录入多章。' : '先选一本连载中的作品，再批量录入。'}</p>
+          </div>
+          <button type="button" disabled={!batchTarget} className="min-h-10 rounded-lg border border-wb-border-subtle px-3 text-sm font-medium hover:bg-wb-bg-elevated disabled:opacity-50"
+            onClick={() => { if (!user) onRequireAuth(); else setBatchOpen(true); }}>批量粘贴</button>
+        </div>}
+        <div>
+          <label htmlFor="article-editor-title" className="text-xs font-semibold text-wb-text-secondary">
+            {linkedBookId ? '作品或章节标题' : isShareCategory ? (book.kind === 'short' ? '作品名' : '章节标题') : '文章标题'}
+          </label>
+          <input
+            id="article-editor-title"
+            type="text"
+            value={title}
+            onChange={(e) => saveToLocal(e.target.value, contentMd, categoryId, e.target.value.trim().length > 0)}
+            placeholder={isShareCategory ? (book.kind === 'short' ? '输入作品名' : '输入章节标题') : effectiveMode === 'daily' ? '输入日报主标题' : '输入文章标题'}
+            className="mt-1 w-full border-b border-wb-border-subtle bg-transparent py-2 text-2xl font-semibold tracking-tight text-wb-text-primary placeholder:text-wb-text-muted focus:border-wb-border-strong focus:outline-none sm:text-3xl"
+          />
         </div>
 
-        {/* 标题 */}
-        <input
-          type="text"
-          value={title}
-          onChange={(e) => saveToLocal(e.target.value, contentMd, categoryId, e.target.value.trim().length > 0)}
-          placeholder={
-            effectiveMode === 'daily'
-              ? '输入早报主标题（可留空，自动从正文要闻获取）...'
-              : '请输入文章标题（留空则自动从正文智能获取）...'
-          }
-          className="w-full px-2 py-2 text-base md:text-xl font-bold bg-transparent border-b border-wb-border-subtle focus:outline-none focus:border-wb-border-strong text-wb-text-primary placeholder:text-wb-text-muted transition-colors"
-        />
-
-        <div className="flex items-center justify-between text-xs text-wb-text-muted -mt-1 pb-1">
-          <span className="text-2xs">
-            {userEditedTitle ? '已手动设置自定义标题' : '留空时将自动从正文要闻提取真实标题'}
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-wb-text-muted">
+          <span>{userEditedTitle ? '已设置自定义标题' : '留空时从正文提取标题'}</span>
           <button
             type="button"
             onClick={() => {
@@ -1516,7 +1977,7 @@ export const Editor: React.FC<Props> = ({
               void handleSubmit(event);
             }
           }}>
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-2xl border-b border-wb-border-subtle bg-wb-bg-surface px-3 py-2.5">
+          <div className="relative flex flex-wrap items-center justify-between gap-2 rounded-t-2xl border-b border-wb-border-subtle bg-wb-bg-surface px-3 py-2.5">
             <div className={editorTabs} role="group" aria-label="编辑模式">
               <button type="button" className={editorTab} aria-pressed={editorMode === 'markdown'} disabled={inlineUploading > 0} onClick={() => switchEditorMode('markdown')}>
                 <Code className="h-3.5 w-3.5" /> Markdown
@@ -1525,6 +1986,27 @@ export const Editor: React.FC<Props> = ({
                 <FileText className="h-3.5 w-3.5" /> 富文本
               </button>
             </div>
+            <details ref={insertMenuRef} className="sm:relative" onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+            }} onKeyDown={(event) => {
+              if (event.key === 'Escape' && event.currentTarget.open) {
+                event.currentTarget.open = false;
+                event.currentTarget.querySelector('summary')?.focus();
+              }
+            }}>
+              <summary className="flex min-h-9 cursor-pointer list-none items-center gap-1.5 rounded-lg border border-wb-border-subtle bg-wb-bg-elevated px-2.5 text-xs font-medium text-wb-text-primary hover:bg-wb-bg-subtle [&::-webkit-details-marker]:hidden">
+                <FileText className="h-3.5 w-3.5" /> 写作模板 <ChevronDown className="h-3 w-3" />
+              </summary>
+              <div className="wb-menu-panel wb-menu-below absolute end-3 top-full z-20 mt-1 max-h-[60vh] w-60 max-w-[calc(100%_-_1.5rem)] overflow-y-auto rounded-xl border border-wb-border-subtle bg-wb-bg-elevated p-1.5 shadow-lg sm:end-0 sm:max-w-none">
+                {(isSuperAdmin && postType === 'news' ? [dailyTemplate, ...articleTemplates] : articleTemplates).map(({ label, description, markdown }) => (
+                  <button type="button" key={label} className="block w-full rounded-lg px-2.5 py-2 text-left text-xs hover:bg-wb-bg-subtle"
+                    onClick={() => insertArticleBlock(markdown)}>
+                    <span className="font-medium text-wb-text-primary">{label}</span>
+                    <span className="mt-0.5 block text-wb-text-muted">{description}</span>
+                  </button>
+                ))}
+              </div>
+            </details>
             {editorMode === 'markdown' && <div className={editorTabs} role="group" aria-label="Markdown 视图">
               {editorViews.map(({ id, label, Icon }) => (
                 <button key={id} type="button" className={editorTab} aria-pressed={viewMode === id} onClick={() => setViewMode(id)}>
@@ -1633,37 +2115,9 @@ export const Editor: React.FC<Props> = ({
                     <input type="file" accept="image/*" onChange={handleUploadImage} className="hidden" />
                   </label>
                   <EmojiToolbarButton onInsert={(text) => insertMarkdown(text)} />
-                  <span className="wb-author-tool-divider" />
-                  <details ref={insertMenuRef} className="md:relative" onBlur={(event) => {
-                    if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
-                  }} onKeyDown={(event) => {
-                    if (event.key === 'Escape' && event.currentTarget.open) {
-                      event.currentTarget.open = false;
-                      event.currentTarget.querySelector('summary')?.focus();
-                    }
-                  }}>
-                    <summary className="flex min-h-8 cursor-pointer list-none items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-wb-text-secondary hover:bg-wb-bg-subtle [&::-webkit-details-marker]:hidden">
-                      <FileText className="h-3.5 w-3.5" /> 模板与声明 <ChevronDown className="h-3 w-3" />
-                    </summary>
-                    <div className="absolute end-3 top-full z-20 mt-1 w-56 max-w-[calc(100vw-4rem)] rounded-xl border border-wb-border-subtle bg-wb-bg-elevated p-1.5 shadow-lg md:end-0">
-                      <p className="px-2 py-1 text-xs font-medium text-wb-text-muted">写作模板</p>
-                      {[...articleTemplates].sort((a, b) => postType === 'news' ? Number(b.label === '社区日报') - Number(a.label === '社区日报') : 0).map(({ label, description, markdown }) => (
-                        <button type="button" key={label} className="block w-full rounded-lg px-2 py-1.5 text-left text-xs hover:bg-wb-bg-subtle"
-                          onClick={() => insertArticleBlock(markdown)}>
-                          <span className="font-medium text-wb-text-primary">{label}</span>
-                          <span className="mt-0.5 block text-wb-text-muted">{description}</span>
-                        </button>
-                      ))}
-                      <p className="mt-1 border-t border-wb-border-subtle px-2 pb-1 pt-2 text-xs font-medium text-wb-text-muted">文章声明</p>
-                      {articleStatements.map(({ label, markdown }) => (
-                        <button type="button" key={label} className="block w-full rounded-lg px-2 py-1.5 text-left text-xs text-wb-text-primary hover:bg-wb-bg-subtle"
-                          onClick={() => insertArticleBlock(markdown)}>{label}</button>
-                      ))}
-                    </div>
-                  </details>
                 </div>
               )}
-              <div className="wb-author-panes" data-view={viewMode}>
+              <div ref={paneMotion} className="wb-author-panes" data-view={viewMode}>
                 <div className="wb-author-pane min-w-0" hidden={viewMode === 'preview'}>
                   <div className="border-b border-wb-border-subtle px-4 py-2 text-xs font-medium text-wb-text-secondary">Markdown 源码</div>
                   <textarea
@@ -1700,12 +2154,15 @@ export const Editor: React.FC<Props> = ({
             <span className="hidden sm:inline"><kbd className="font-mono">Ctrl / ⌘ + Enter</kbd> 快捷发布</span>
           </div>
         </section>
+        </section>
 
-        <div className="space-y-2">
+        <aside className="min-w-0 space-y-4 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-4 shadow-sm sm:p-5" aria-labelledby="article-publish-settings">
+          <h2 id="article-publish-settings" className="scroll-mt-20 text-base font-semibold text-wb-text-primary">发布设置</h2>
+          <div className="space-y-2">
             {/* 九宫格相册：最多 10 张，可拖动排序（朋友圈式发图） */}
-            <div className="mt-3">
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-semibold text-wb-text-primary flex items-center gap-1.5">
+            <div>
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs font-semibold text-wb-text-primary">
                   <Images className="w-3.5 h-3.5 text-wb-brand" />
                   图片相册
                   <span className="text-3xs font-normal text-wb-text-muted">
@@ -1741,7 +2198,7 @@ export const Editor: React.FC<Props> = ({
                 )}
               </div>
 
-              <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+              <div className="grid grid-cols-3 gap-2 sm:grid-cols-5 xl:grid-cols-3">
                 {albumImages.map((url, idx) => (
                   <div
                     key={`${url}-${idx}`}
@@ -1788,6 +2245,9 @@ export const Editor: React.FC<Props> = ({
                   </div>
                 ))}
 
+                {albumFailed > 0 && <p className="col-span-full text-xs text-red-600" tabIndex={-1} id="editor-album-upload-failure">
+                  请重试或移除下方失败的图片，再继续发布。
+                </p>}
                 {/* 上传中的占位：先出本地预览，再显示压缩/上传状态 */}
                 {albumTasks.map((task) => (
                   <div
@@ -1866,11 +2326,12 @@ export const Editor: React.FC<Props> = ({
         </div>
 
         {/* 进阶配置栏 (统一采用符合黑白钛灰工业主题的 CustomDropdown) */}
-        <div className="pt-4 border-t border-wb-border-subtle grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
+        <div className="grid grid-cols-1 gap-4 border-t border-wb-border-subtle pt-4 text-xs sm:grid-cols-2 xl:grid-cols-1">
           {/* 1. 所属板块分类 (与首页分类严格对齐) */}
           <CustomDropdown
             label="所属板块分类"
             value={categoryId}
+            disabled={Boolean(linkedBookId)}
             onChange={(val) => {
               setCategoryId(val);
               saveToLocal(title, contentMd, val);
@@ -1879,9 +2340,80 @@ export const Editor: React.FC<Props> = ({
             icon={<Tag className="w-3.5 h-3.5" />}
           />
 
+          {linkedBookId && <p className="col-span-full">重新发布后，正文会回到原作品。</p>}
+          {isNewBookEntry && (
+            <div className="col-span-full space-y-3 rounded-2xl border border-wb-border-subtle bg-wb-bg-subtle/60 p-3">
+              <fieldset className="space-y-2">
+                <legend className="text-xs font-semibold text-wb-text-primary">作品类型</legend>
+                <div className="flex gap-2">
+                  {(['short', 'long'] as const).map(kind => (
+                    <button key={kind} type="button" className={editorTab}
+                      aria-pressed={kind === 'short' ? book.kind === 'short' : book.kind !== 'short'}
+                      onClick={() => setBook(previous => ({ ...previous, kind }))}>
+                      {kind === 'short' ? '短篇' : '长篇'}
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
+              {book.kind !== 'short' && (
+                <label className="block space-y-1">
+                  <span>长篇发布方式</span>
+                  <CustomDropdown ariaLabel="长篇发布方式" value={book.kind}
+                    onChange={kind => setBook(previous => ({ ...previous, kind }))}
+                    options={[{ value: 'long', label: '创建新作品' }, { value: 'chapter', label: '继续连载' }]} />
+                </label>
+              )}
+              {book.kind === 'chapter' ? (
+                <div className="space-y-2">
+                  <label className="block space-y-1">
+                    <span>选择要续写的作品</span>
+                    <CustomDropdown ariaLabel="选择要续写的作品" value={book.book_id || ''} disabled={bookListStatus !== 'loaded'}
+                      onChange={id => setBook(previous => ({ ...previous, book_id: id || undefined }))}
+                      options={[{ value: '', label: bookListStatus === 'loading' ? '正在加载作品…' : '选择长篇作品' },
+                        ...myBooks.map(item => ({ value: item.id, label: item.title + (item.completed ? '（已完结）' : ''), disabled: item.completed }))]} />
+                  </label>
+                  {bookListStatus === 'error' && <button type="button" onClick={() => retryBookList(value => value + 1)}>加载失败，点击重试</button>}
+                  {bookListStatus === 'loaded' && !myBooks.some(item => !item.completed) && <p>你还没有连载中的长篇，可以先创建一本。</p>}
+                  {chosenBook && <p>{chosenBook.completed ? '请先到作品页恢复连载。' : chapterTitle(chosenBook.next_chapter, title.trim() || '待填写标题')}</p>}
+                </div>
+              ) : (
+                <>
+                  {book.kind === 'long' && <label className="block space-y-1">
+                    <span>书名</span>
+                    <input className={bookField} maxLength={100} value={book.title}
+                      onChange={event => setBook(previous => ({ ...previous, title: event.target.value }))} />
+                  </label>}
+                  <label className="block space-y-1">
+                    <span>作品简介（可选）</span>
+                    <textarea className={bookField} rows={3} maxLength={500} value={book.description}
+                      onChange={event => setBook(previous => ({ ...previous, description: event.target.value }))} />
+                  </label>
+                  <BookCoverField key={documentRevision.current} value={book.cover_image}
+                    disabled={submitting} onBusyChange={setCoverUploading}
+                    onCommit={(url, signal) => {
+                      if (!signal.aborted) setBook(previous => ({ ...previous, cover_image: url }));
+                    }} />
+                </>
+              )}
+            </div>
+          )}
+
+          <CustomDropdown
+            label="文章说明"
+            value={declaration}
+            onChange={updateDeclaration}
+            options={[
+              { value: '', label: '不添加说明' },
+              { value: 'original', label: '原创' },
+              { value: 'repost', label: '转载' },
+              { value: 'ai_assisted', label: 'AI 辅助' },
+            ]}
+            icon={<FileText aria-hidden="true" className="h-3.5 w-3.5" />}
+          />
+
           {/* 问答广场：悬赏与名额说明（仅该板块显示，写帖流程与其它板块完全一致） */}
           {isQaCategory && (
-            <div className="sm:col-span-2 lg:col-span-3 p-3 rounded-2xl bg-wb-warn/10 border border-wb-warn/25 space-y-1.5">
+            <div className="col-span-full p-3 rounded-2xl bg-wb-warn/10 border border-wb-warn/25 space-y-1.5">
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-2xs font-bold text-wb-text-primary">问答广场 · 悬赏提问</span>
                 <span className="text-3xs px-2 py-0.5 rounded-capsule bg-wb-warn/20 text-wb-warn font-semibold">
@@ -1902,8 +2434,8 @@ export const Editor: React.FC<Props> = ({
           )}
 
           {/* 好文分享：文章来源与承诺书（仅该板块显示） */}
-          {isShareCategory && (
-            <div className="sm:col-span-2 lg:col-span-3 p-3 rounded-2xl bg-wb-bg-subtle/60 border border-wb-border-subtle space-y-3">
+          {isNewBookEntry && (
+            <div className="col-span-full p-3 rounded-2xl bg-wb-bg-subtle/60 border border-wb-border-subtle space-y-3">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span className="text-2xs font-semibold text-wb-text-primary">文章来源</span>
                 <div className="inline-flex items-center p-0.5 rounded-capsule bg-wb-bg-surface border border-wb-border-subtle">
@@ -1961,12 +2493,15 @@ export const Editor: React.FC<Props> = ({
         </div>
 
         {/* 附加投票控制 */}
-        <div className="pt-2 border-t border-wb-border-subtle space-y-3">
+        <div ref={pollSection} className="pt-2 border-t border-wb-border-subtle space-y-3">
           <label className="flex items-center gap-2 cursor-pointer select-none text-xs font-semibold text-wb-text-secondary">
             <input
               type="checkbox"
               checked={enablePoll}
-              onChange={(e) => setEnablePoll(e.target.checked)}
+              onChange={(e) => {
+                measurePoll(pollSection.current);
+                setEnablePoll(e.target.checked);
+              }}
               className="rounded border-wb-border-strong text-wb-text-primary focus:ring-0"
             />
             <BarChart2 className="w-4 h-4 text-wb-text-muted" />
@@ -1975,9 +2510,17 @@ export const Editor: React.FC<Props> = ({
 
           {enablePoll && (
             <div className="p-4 rounded-2xl bg-wb-bg-subtle border border-wb-border-subtle space-y-3 animate-fade-in text-xs">
+              <label className="block text-xs">发布后投票时长（天）
+                <input type="number" min={1} max={365} className="ml-2 w-20 rounded border p-1 bg-wb-bg-page" value={pollDays}
+                  onChange={ev => setPollDays(Math.min(365, Math.max(1, Math.trunc(Number(ev.target.value) || 1))))} />
+              </label>
+              {scheduleEnabled && !isShareCategory && scheduledAt && <p className="text-xs text-wb-text-secondary">
+                预计 {new Date(scheduledAt).toLocaleString()} 开放，{new Date(new Date(scheduledAt).getTime() + pollDays * 86400000).toLocaleString()} 截止。以实际发布时间为准。
+              </p>}
               <input
                 type="text"
                 value={pollTitle}
+                maxLength={200}
                 onChange={(e) => setPollTitle(e.target.value)}
                 placeholder="投票主题 (如: 下个版本最期待什么功能？)"
                 className="w-full px-3 py-2 bg-wb-bg-surface border border-wb-border-subtle rounded-xl text-wb-text-primary focus:outline-none"
@@ -2010,20 +2553,25 @@ export const Editor: React.FC<Props> = ({
                   <div key={idx} className="flex items-center gap-2">
                     <input
                       type="text"
+                      ref={node => { optionInputs.current[idx] = node; }}
+                      id={pollRowPrefix + '-option-' + idx}
+                      aria-label={'投票选项 ' + (idx + 1)}
                       value={opt}
+                      maxLength={100}
                       onChange={(e) => {
                         const next = [...pollOptions];
                         next[idx] = e.target.value;
                         setPollOptions(next);
                       }}
                       placeholder={`选项 ${idx + 1}`}
-                      className="flex-1 px-3 py-1.5 bg-wb-bg-surface border border-wb-border-subtle rounded-xl text-wb-text-primary focus:outline-none"
+                      className="min-w-0 flex-1 px-3 py-1.5 bg-wb-bg-surface border border-wb-border-subtle rounded-xl text-wb-text-primary focus:border-wb-brand focus:outline-none"
                     />
                     {pollOptions.length > 2 && (
                       <button
                         type="button"
-                        onClick={() => setPollOptions(pollOptions.filter((_, i) => i !== idx))}
-                        className="p-1 text-wb-text-muted hover:text-wb-danger"
+                        aria-label={'删除选项 ' + (idx + 1)}
+                        onClick={() => changeOptionCount(idx)}
+                        className="wb-icon-action shrink-0 rounded-lg text-wb-text-muted hover:text-wb-danger"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -2035,7 +2583,7 @@ export const Editor: React.FC<Props> = ({
               {pollOptions.length < 8 && (
                 <button
                   type="button"
-                  onClick={() => setPollOptions([...pollOptions, ''])}
+                  onClick={() => changeOptionCount()}
                   className="inline-flex items-center gap-1 text-2xs font-medium text-wb-text-secondary hover:text-wb-text-primary"
                 >
                   <Plus className="w-3 h-3" /> 添加更多选项
@@ -2044,8 +2592,16 @@ export const Editor: React.FC<Props> = ({
             </div>
           )}
         </div>
+        </aside>
       </form>
 
+      {batchOpen && batchTarget && user?.id && shareCategoryId && (
+        <NovelBatchModal key={user.id + ':' + (batchTarget.kind === 'chapter' ? batchTarget.bookId : 'short')}
+          owner={user.id} target={batchTarget} categoryId={shareCategoryId}
+          onSaved={() => { void fetchCloudDrafts(); }}
+          onClose={() => setBatchOpen(false)}
+        />
+      )}
       {/* 创作者多草稿箱工作台弹窗 */}
       <DraftManagerModal
         isOpen={isDraftModalOpen}
@@ -2057,7 +2613,7 @@ export const Editor: React.FC<Props> = ({
         onClearAllDrafts={handleClearAllDrafts}
         onUpdateCurrentDraft={handleUpdateCurrentDraft}
         onSaveCurrentAsNewDraft={handleSaveCurrentAsNewDraft}
-        canSaveCurrent={Boolean(title.trim() || contentMd.trim())}
+        canSaveCurrent={Boolean(title.trim() || contentMd.trim() || hasPollText)}
       />
     </div>
   );

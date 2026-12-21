@@ -8,6 +8,7 @@ export interface ConfirmOptions {
   confirmText?: string;
   cancelText?: string;
   danger?: boolean;
+  requiredPhrase?: string;
 }
 
 interface ConfirmContextType {
@@ -27,6 +28,7 @@ export const useConfirm = () => {
 export const ConfirmProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [options, setOptions] = useState<ConfirmOptions>({});
+  const [phrase, setPhrase] = useState('');
   const resolveRef = useRef<((value: boolean) => void) | null>(null);
 
   const confirm = useCallback((opts?: ConfirmOptions | string): Promise<boolean> => {
@@ -39,6 +41,7 @@ export const ConfirmProvider: React.FC<{ children: React.ReactNode }> = ({ child
         stale(false);
       }
       resolveRef.current = resolve;
+      setPhrase('');
       if (typeof opts === 'string') {
         setOptions({
           title: '操作确认',
@@ -54,13 +57,16 @@ export const ConfirmProvider: React.FC<{ children: React.ReactNode }> = ({ child
           confirmText: opts?.confirmText || '确定',
           cancelText: opts?.cancelText || '取消',
           danger: opts?.danger ?? false,
+          requiredPhrase: opts?.requiredPhrase,
         });
       }
       setIsOpen(true);
     });
   }, []);
 
+  const canConfirm = !options.requiredPhrase || phrase.trim() === options.requiredPhrase;
   const handleConfirm = () => {
+    if (!canConfirm) return;
     setIsOpen(false);
     if (resolveRef.current) {
       resolveRef.current(true);
@@ -77,7 +83,7 @@ export const ConfirmProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const modalElement = (
-    <Modal open={isOpen} onClose={handleCancel} widthClass="max-w-sm sm:max-w-md" zIndex={400}>
+    <Modal ariaLabel={options.title} open={isOpen} onClose={handleCancel} widthClass="max-w-sm sm:max-w-md" zIndex={400}>
       <div className="relative p-6">
         <button
           type="button"
@@ -114,7 +120,14 @@ export const ConfirmProvider: React.FC<{ children: React.ReactNode }> = ({ child
           </div>
         </div>
 
-        <div className="mt-6 flex items-center justify-end gap-2.5">
+        {options.requiredPhrase && (
+          <label className="block space-y-2 text-xs text-wb-text-secondary">
+            <span>输入「{options.requiredPhrase}」确认</span>
+            <input value={phrase} onChange={event => setPhrase(event.target.value)} autoComplete="off"
+              className="block w-full rounded-xl border border-wb-border-subtle bg-wb-bg-subtle p-2 text-wb-text-primary focus:border-wb-brand focus:outline-none" />
+          </label>
+        )}
+        <div className="wb-action-row wb-action-row--capsule mt-6 justify-end">
           <button
             type="button"
             onClick={handleCancel}
@@ -125,7 +138,8 @@ export const ConfirmProvider: React.FC<{ children: React.ReactNode }> = ({ child
           <button
             type="button"
             onClick={handleConfirm}
-            className={`wb-pressable px-4 py-2 text-xs font-semibold rounded-capsule transition-all shadow-sm ${
+            disabled={!canConfirm}
+            className={`wb-pressable px-4 py-2 text-xs font-semibold rounded-capsule transition-all shadow-sm disabled:opacity-45 ${
               options.danger
                 ? 'bg-wb-danger hover:opacity-90 text-white'
                 : 'bg-wb-text-primary text-wb-bg-page hover:opacity-90'

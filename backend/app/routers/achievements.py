@@ -14,13 +14,17 @@
 """
 
 import uuid
-from datetime import datetime, timezone
+import base64
+import json
+from functools import lru_cache
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Response, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select, desc, func, delete
+from sqlalchemy import select, desc, func, delete, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -28,11 +32,47 @@ from app.core.timezone import utc_now
 from app.models.achievement import AchievementDef, UserAchievement
 from app.models.system import Notification
 from app.models.user import User
+from app.services.festival import SITE_TZ, all_festival_defs, today_festival
+from app.services.equipped_medals import available_medals, public_medals
 from app.services.achievement_engine import EGG_CODES, evaluate_user, snapshot_series, unlock_egg
 from app.routers.deps import get_current_user, get_current_user_optional, get_current_root_admin
 
 router = APIRouter(prefix="/achievements", tags=["勋章与成就"])
 admin_router = APIRouter(prefix="/admin/achievements", tags=["勋章管理"])
+
+
+
+
+
+
+def _season_payload(response: Response, *, preview: Optional[str] = None, artwork: bool = True):
+    response.headers["Cache-Control"] = "private, no-store"
+    now = datetime.now(SITE_TZ)
+    midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    festival = today_festival(now.date()) if preview is None else next(
+        (item for item in all_festival_defs() if item["code"] == preview), None
+    )
+    if preview is not None and not festival:
+        raise HTTPException(status_code=404, detail="未找到节日")
+    code = festival["code"] if festival else None
+    return {
+        "code": code,
+        "site_date": now.date().isoformat(),
+        "server_now": now.isoformat(timespec="milliseconds"),
+        "next_midnight": midnight.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "scene": None,
+    }
+
+
+@router.get("/season-theme")
+def get_season_theme(response: Response, artwork: bool = False):
+    """公开接口只返回站点当天的节日，不接收客户端日期或节日代码。"""
+    return _season_payload(response, artwork=artwork)
+
+
+@router.get("/season-theme/preview/{code}")
+def preview_season_theme(code: str, response: Response, _: User = Depends(get_current_root_admin)):
+    return _season_payload(response, preview=code)
 
 
 def _def_dict(d: AchievementDef) -> Dict[str, Any]:
@@ -129,6 +169,7 @@ async def list_user_achievements(
             .where(
                 UserAchievement.user_id == user_id,
                 UserAchievement.revoked_at.is_(None),
+
             )
             .order_by(desc(AchievementDef.tier), desc(UserAchievement.unlocked_at))
         )
@@ -166,6 +207,38 @@ async def list_user_achievements(
             out.append(item)
 
     return out
+
+
+class EquipMedalsPayload(BaseModel):
+    codes: List[str] = Field(default_factory=list, max_length=2)
+
+
+@router.get("/me/medals")
+async def get_my_medals(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return {"available": await available_medals(db, user), "equipped": public_medals(user)}
+
+
+@router.put("/me/medals")
+async def equip_medals(
+    payload: EquipMedalsPayload,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    codes = payload.codes
+    if len(set(codes)) != len(codes) or any(not 1 <= len(code) <= 64 for code in codes):
+        raise HTTPException(status_code=400, detail="请选择一枚不同的勋章")
+    if len(codes) > 1:
+        raise HTTPException(status_code=400, detail="每次只能佩戴一枚勋章")
+    await db.scalar(select(User.id).where(User.id == user.id).with_for_update())
+    options = {medal["code"]: medal for medal in await available_medals(db, user, codes)}
+    if any(code not in options for code in codes):
+        raise HTTPException(status_code=400, detail="有勋章尚未获得或已过期")
+    user.equipped_medals = [options[code] for code in codes]
+    await db.commit()
+    return {"equipped": public_medals(user)}
 
 
 @router.get("/me")
@@ -254,6 +327,12 @@ async def admin_delete_def(
 
     # 连带清理该勋章的授予记录，避免留下悬空的 user_achievements 行
     await db.execute(delete(UserAchievement).where(UserAchievement.code == code))
+    await db.execute(text("""
+        UPDATE users SET equipped_medals = coalesce((SELECT jsonb_agg(item ORDER BY slot)
+            FROM jsonb_array_elements(equipped_medals) WITH ORDINALITY AS m(item, slot)
+            WHERE item->>'code' <> :code), '[]'::jsonb)
+        WHERE equipped_medals @> jsonb_build_array(jsonb_build_object('code', CAST(:code AS text)))
+    """), {"code": code})
     deleted_name = definition.name
     await db.delete(definition)
     await db.commit()
@@ -322,6 +401,7 @@ async def admin_revoke(
     admin: User = Depends(get_current_root_admin),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
+    target = await db.scalar(select(User).where(User.id == payload.user_id).with_for_update())
     record = (
         await db.execute(
             select(UserAchievement).where(
@@ -334,6 +414,8 @@ async def admin_revoke(
     if not record:
         raise HTTPException(status_code=404, detail="该用户没有这枚勋章")
     record.revoked_at = utc_now()
+    if target and target.equipped_medals:
+        target.equipped_medals = [medal for medal in target.equipped_medals if medal["code"] != payload.code]
     await db.commit()
     return {"message": "已撤销"}
 
@@ -529,11 +611,22 @@ async def festival_today(
     """今天的节日彩蛋：当天首次进入自动解锁，并告知前端是否播放庆祝动画。"""
     from datetime import date
     from zoneinfo import ZoneInfo
-    from app.services.festival import today_festival
 
     fest = today_festival()
     if not fest:
         return {"active": False}
+
+    definition = await db.get(AchievementDef, fest["code"])
+    if definition is None:
+        return {
+            "active": True,
+            "first_visit": False,
+            "code": fest["code"],
+            "name": fest["name"],
+            "icon": fest["icon"],
+            "wish": fest["wish"],
+            "title": fest["name"],
+        }
 
     today_local = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     existing = (await db.execute(

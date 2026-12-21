@@ -1,9 +1,12 @@
+import { GameClock, gameDeadline } from './GameClock';
+import { useConfirm } from './ConfirmModal';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Plus, BarChart3, Brush, CheckCircle2, ClipboardList, Link2, Feather } from 'lucide-react';
+import { X, Plus, BarChart3, Brush, CheckCircle2, ClipboardList, Link2, Feather, Pencil, Trash2 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import { useDialogA11y } from '../hooks/useDialogA11y';
 import { DrawGuessPanel } from './DrawGuessPanel';
+import { UndercoverPanel } from './UndercoverPanel';
 
 const ROOM_PATH = (roomId: string, tail: string) => `/chat/groups/${roomId}/${tail}`;
 
@@ -30,46 +33,20 @@ export const reportGroupExp = (toast: any, data: any) => {
   }
 };
 
-/* ==================== 每日求签：运势卡片 ==================== */
-export interface FortuneResult {
-  tier: string; label: string; grade: string; stars: number; style: string;
-  icon: string; wish: string; quote: string; lucky: string; remaining: number;
-}
-
-export const FortuneOverlay: React.FC<{ data: FortuneResult | null; onClose: () => void; embedded?: boolean }> = ({ data, onClose, embedded = false }) => {
+function useRoundRefresh(load: () => Promise<void>, refreshKey: number) {
+  useEffect(() => { void load(); }, [load, refreshKey]);
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-  if (!data) return null;
-  return createPortal(
-    <div
-      className={embedded
-        ? 'fixed inset-0 flex items-center justify-center p-4 z-[9995] bg-black/35'
-        : 'fixed inset-0 z-[300] flex items-center justify-center bg-black/65 backdrop-blur-md p-4'}
-      onClick={onClose}
-    >
-      <div className={`fortune-card ${data.style}`} onClick={(e) => e.stopPropagation()}>
-        <button type="button" onClick={onClose} aria-label="关闭"
-          className="absolute top-3 right-3 w-8 h-8 rounded-full bg-black/10 hover:bg-black/20 inline-flex items-center justify-center">
-          <X className="w-4 h-4" />
-        </button>
-        <div className="fortune-card__inner">
-          <p className="text-3xs font-mono tracking-[0.3em] opacity-70">DAILY FORTUNE · 每日求签</p>
-          <div className="text-[64px] leading-none my-3 animate-[wb-pop_0.5s_ease-out]">{data.icon}</div>
-          <h2 className="text-lg font-bold">{data.label}</h2>
-          <p className="text-2xs font-mono mt-1 opacity-80">{data.grade} · {'★'.repeat(data.stars)}{'☆'.repeat(5 - data.stars)}</p>
-          <div className="my-4 h-px bg-current opacity-20" />
-          <p className="text-xs font-semibold leading-relaxed">{data.wish}</p>
-          <p className="text-2xs leading-relaxed mt-2 opacity-85">{data.quote}</p>
-          <p className="mt-4 inline-block px-3 py-1 rounded-capsule bg-black/10 text-2xs font-semibold">{data.lucky}</p>
-          <p className="text-3xs opacity-70 mt-4">今天还可求签 {data.remaining} 次</p>
-        </div>
-      </div>
-    </div>, document.body
-  );
-};
+    const refresh = () => { if (!document.hidden) void load(); };
+    const timer = window.setInterval(refresh, 12_000);
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('online', refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('online', refresh);
+    };
+  }, [load]);
+}
 
 /* ==================== 成语接龙 ==================== */
 const ChainPanel: React.FC<{ roomId: string; toast: any; refreshKey?: number }> = ({ roomId, toast, refreshKey = 0 }) => {
@@ -79,62 +56,47 @@ const ChainPanel: React.FC<{ roomId: string; toast: any; refreshKey?: number }> 
   const [canManage, setCanManage] = useState(false);
   const [presets, setPresets] = useState<number[]>([5, 10, 15, 30]);
   const [minutes, setMinutes] = useState<number>(10);
-  const [remaining, setRemaining] = useState<number>(0);
+  const [deadline, setDeadline] = useState<number>(0);
   const [idiomStats, setIdiomStats] = useState<any>(null);
   const [word, setWord] = useState('');
-  const [busy, setBusy] = useState(false);
-  const reloadGuardRef = useRef(false);
+  const [gameId, setGameId] = useState<string | null>(null);
+  const [busy, setBusy] = useState<'start' | 'answer' | 'end' | null>(null);
+  const operationRef = useRef(false);
+  const composingRef = useRef(false);
+  const loadVersion = useRef(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [ready, setReady] = useState(false);
+  const lastPayloadRef = useRef('');
 
   const load = useCallback(async () => {
+    if (operationRef.current) return;
+    const version = ++loadVersion.current;
     try {
       const r = await apiClient.get(ROOM_PATH(roomId, 'idiom-chain/state'));
+      if (version !== loadVersion.current) return;
       const d = r.data || {};
+      // 倒计时单独校准，其他字段没变化时不重绘榜单。
+      const { remaining_seconds: seconds, ...rest } = d;
+      const next = d.active ? gameDeadline(Math.max(1, Number(seconds) || 0)) : 0;
+      setDeadline(old => Math.abs(old - next) > 1200 || old <= Date.now() ? next : old);
+      setLoadFailed(false);
+      setReady(true);
+      const fingerprint = JSON.stringify(rest);
+      if (lastPayloadRef.current === fingerprint) return;
+      lastPayloadRef.current = fingerprint;
+      setGameId(d.game_id || null);
       setActive(Boolean(d.active));
       setState(d.state || null);
       setResult(d.result || null);
       setCanManage(Boolean(d.can_manage));
       if (Array.isArray(d.presets) && d.presets.length) setPresets(d.presets);
-      if (d.default_minutes) setMinutes((m) => (d.active ? m : Number(d.default_minutes) || m));
-      setRemaining(Number(d.remaining_seconds || 0));
+      if (d.default_minutes && !d.active) setMinutes(Number(d.default_minutes));
       if (d.idiom_stats) setIdiomStats(d.idiom_stats);
-    } catch { setActive(false); }
-  }, [roomId]);
-  useEffect(() => { void load(); }, [load]);
-
-  // 别人答题 / 开局 / 结算：后端 chain_update 推过来就立刻刷新，
-  // 否则会出现「他已经接了，我这边还显示上一个结尾字」。
-  useEffect(() => {
-    if (!refreshKey) return;
-    void load();
-  }, [refreshKey, load]);
-
-  // 兜底轮询：WS 漏帧、断线或跨标签页时，最多 3 秒也能追上进度
-  useEffect(() => {
-    if (!active) return;
-    const timer = window.setInterval(() => { void load(); }, 3000);
-    return () => window.clearInterval(timer);
-  }, [active, load]);
-
-  // 倒计时：本地每秒递减；归零时回后端拉一次战报（只触发一次）
-  useEffect(() => {
-    if (!active) return;
-    const timer = window.setInterval(() => setRemaining((prev) => Math.max(0, prev - 1)), 1000);
-    return () => window.clearInterval(timer);
-  }, [active]);
-
-  useEffect(() => {
-    if (remaining > 0) { reloadGuardRef.current = false; return; }
-    if (active && !reloadGuardRef.current) {
-      reloadGuardRef.current = true;
-      void load();
+    } catch {
+      if (version === loadVersion.current) setLoadFailed(true);
     }
-  }, [active, remaining, load]);
-
-  const countdown = useMemo(() => {
-    const m = Math.floor(Math.max(0, remaining) / 60);
-    const s = Math.max(0, remaining) % 60;
-    return `${m}:${String(s).padStart(2, '0')}`;
-  }, [remaining]);
+  }, [roomId]);
+  useRoundRefresh(load, refreshKey);
 
   // 实时榜单（接对次数降序，答错少者优先）
   const liveRows = useMemo(() => {
@@ -148,61 +110,84 @@ const ChainPanel: React.FC<{ roomId: string; toast: any; refreshKey?: number }> 
 
   const ranking: any[] = Array.isArray(result?.ranking) ? result.ranking : [];
 
-  const start = async () => {
-    setBusy(true);
+  const mutate = async (operation: 'start' | 'answer' | 'end', run: () => Promise<void>) => {
+    if (operationRef.current) return;
+    operationRef.current = true;
+    loadVersion.current += 1;
+    setBusy(operation);
     try {
-      const r = await apiClient.post(ROOM_PATH(roomId, 'idiom-chain/start'), { duration_minutes: minutes });
-      setActive(true);
-      setState(r.data?.state);
-      setResult(null);
-      setRemaining(Number(r.data?.remaining_seconds || minutes * 60));
-      toast.success(`接龙开局，本局 ${minutes} 分钟`);
-    } catch (e: any) { toast.error(e?.response?.data?.detail || '开局失败'); }
-    finally { setBusy(false); }
+      await run();
+    } catch (error: any) {
+      const fallback = { start: '开局失败', answer: '提交失败', end: '结束失败' }[operation];
+      const detail = error?.response?.data?.detail;
+      if (error?.response?.status === 409) toast.info(typeof detail === 'string' ? detail : '接龙进度已变更');
+      else toast.error(typeof detail === 'string' ? detail : fallback);
+    } finally {
+      operationRef.current = false;
+      setBusy(null);
+      void load();
+    }
   };
-  const answer = async () => {
+
+  const start = () => mutate('start', async () => {
+    const { data } = await apiClient.post(ROOM_PATH(roomId, 'idiom-chain/start'), { duration_minutes: minutes });
+    setGameId(data.game_id);
+    setActive(true);
+    setState(data.state);
+    setResult(null);
+    setWord('');
+    setDeadline(gameDeadline(data.remaining_seconds ?? minutes * 60));
+    toast.success(`接龙开局，本局 ${minutes} 分钟`);
+  });
+
+  const answer = () => {
+    if (!active || !gameId || !state?.round || operationRef.current || composingRef.current) return;
     const raw = word.trim();
     if (!raw) return;
-    // 允许粘贴整段文字或一次写多个词：取第一个四字成语提交；
-    // 未满四个字时只提示、不清空输入，用户可以继续补全
-    const candidate = (raw.match(/[\u4e00-\u9fa5]{4}/) || [])[0] || raw;
-    if (candidate.length !== 4) {
+    const candidate = raw.match(/\p{Script=Han}{4}/u)?.[0];
+    if (!candidate) {
       toast.info('请输入一个四字成语');
       return;
     }
-    setBusy(true);
-    try {
-      const r = await apiClient.post(ROOM_PATH(roomId, 'idiom-chain/answer'), { word: candidate });
-      if (r.data?.state) setState(r.data.state);
+
+    return mutate('answer', async () => {
+      const { data } = await apiClient.post(ROOM_PATH(roomId, 'idiom-chain/answer'), {
+        word: candidate,
+        game_id: gameId,
+        round: state.round,
+      });
+      if (data.state) setState(data.state);
       setWord('');
-      if (r.data?.ok) {
-        const gain = Number(r.data?.exp_gained || 0);
-        toast.success(gain > 0 ? `接对了！群经验 +${gain}` : '接对了！');
-      } else toast.warning(r.data?.reason || '接错了，本轮淘汰');
-      reportGroupExp(toast, r.data);
-      if (r.data?.ended) {
-        setActive(false);
-        await load();
+      if (data.ok) {
+        const gain = Number(data.exp_gained || 0);
+        toast.success(gain > 0 ? '接对了！群经验 +' + gain : '接对了！');
+        reportGroupExp(toast, data);
+      } else {
+        toast.warning(data.reason || '本次接龙未通过');
       }
-    } catch (e: any) { toast.error(e?.response?.data?.detail || '提交失败'); }
-    finally { setBusy(false); }
-  };
-  const end = async () => {
-    try {
-      await apiClient.post(ROOM_PATH(roomId, 'idiom-chain/end'));
-      toast.success('本局接龙已结束');
-      await load();
-    } catch (e: any) { toast.error(e?.response?.data?.detail || '结束失败'); }
+      if (data.ended) {
+        setActive(false);
+        setResult(data.result || null);
+      }
+    });
   };
 
+  const end = () => mutate('end', async () => {
+    await apiClient.post(ROOM_PATH(roomId, 'idiom-chain/end'));
+    setActive(false);
+    toast.success('本局接龙已结束');
+  });
+
+  if (!ready && !loadFailed) return <p role="status" className="p-3 text-xs text-wb-text-muted">正在同步本局进度…</p>;
   return (
     <div className="space-y-3">
+      {loadFailed && <button type="button" onClick={() => void load()} className="w-full rounded-xl bg-wb-danger/10 p-2 text-xs text-wb-danger">游戏状态同步失败，点击重试</button>}
       <div className="p-3 rounded-2xl bg-wb-bg-subtle/60 border border-wb-border-subtle">
         {active && state ? (
           <>
             <div className="flex items-center justify-between">
               <p className="text-2xs text-wb-text-muted">当前要接的读音</p>
-              <span className="text-2xs font-mono font-bold text-wb-warn">⏱ {countdown}</span>
+              <span className="text-2xs font-mono font-bold text-wb-warn">⏱ <GameClock deadline={deadline} onExpire={load} /></span>
             </div>
             <p className="text-2xl font-bold text-wb-text-primary my-1">
               {state.current_char}
@@ -249,12 +234,20 @@ const ChainPanel: React.FC<{ roomId: string; toast: any; refreshKey?: number }> 
       {active ? (
         <>
           <div className="flex gap-1.5">
-            <input value={word} onChange={(e) => setWord(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') void answer(); }}
+            <input value={word} onChange={event => setWord(event.target.value)}
+              onCompositionStart={() => { composingRef.current = true; }}
+              onCompositionEnd={() => { composingRef.current = false; }}
+              onKeyDown={event => {
+                if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229 || composingRef.current) return;
+                event.preventDefault();
+                if (!event.repeat) void answer();
+              }}
+              readOnly={busy !== null}
+              aria-label="输入四字成语"
               placeholder="输入四字成语（同音即可，可粘贴）"
-              className="flex-1 h-9 px-3 rounded-xl bg-wb-bg-subtle border border-wb-border-subtle text-2xs focus:outline-none" />
-            <button type="button" disabled={busy || !word.trim()} onClick={() => void answer()}
-              className="h-9 px-4 rounded-capsule bg-wb-text-primary text-wb-bg-page text-2xs font-semibold disabled:opacity-40">接龙</button>
+              className="h-10 min-w-0 flex-1 rounded-xl border border-wb-border-subtle bg-wb-bg-subtle px-3 text-sm focus-visible:outline focus-visible:outline-wb-brand" />
+            <button type="button" disabled={busy !== null || !gameId || !word.trim()} onClick={() => void answer()}
+              className="h-10 shrink-0 rounded-capsule bg-wb-text-primary px-4 text-sm font-semibold text-wb-bg-page disabled:opacity-40">{busy === 'answer' ? '提交中…' : '接龙'}</button>
           </div>
           <div className="max-h-32 overflow-y-auto space-y-1">
             {(state?.entries || []).slice(-8).reverse().map((e: any, i: number) => (
@@ -266,8 +259,8 @@ const ChainPanel: React.FC<{ roomId: string; toast: any; refreshKey?: number }> 
             ))}
           </div>
           {canManage && (
-            <button type="button" onClick={() => void end()}
-              className="w-full h-8 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle text-3xs text-wb-text-secondary">提前结束本局</button>
+            <button type="button" disabled={busy !== null} onClick={() => void end()}
+              className="w-full h-8 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle text-3xs text-wb-text-secondary disabled:opacity-40">{busy === 'end' ? '结束中…' : '提前结束本局'}</button>
           )}
         </>
       ) : (
@@ -287,9 +280,9 @@ const ChainPanel: React.FC<{ roomId: string; toast: any; refreshKey?: number }> 
               ))}
             </div>
           </div>
-          <button type="button" disabled={busy} onClick={() => void start()}
+          <button type="button" disabled={busy !== null || !ready} onClick={() => void start()}
             className="w-full h-9 rounded-capsule bg-wb-text-primary text-wb-bg-page text-2xs font-semibold disabled:opacity-40">
-            {busy ? '开局中…' : `开始成语接龙（${minutes} 分钟）`}
+            {busy === 'start' ? '开局中…' : `开始成语接龙（${minutes} 分钟）`}
           </button>
         </div>
       )}
@@ -327,6 +320,7 @@ const PieChart: React.FC<{ options: any[] }> = ({ options }) => {
 };
 
 const PollPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; onShareToGroup?: (text: string) => void }> = ({ roomId, toast, canManage, onShareToGroup }) => {
+  const confirm = useConfirm();
   const [polls, setPolls] = useState<any[]>([]);
   const [creating, setCreating] = useState(false);
   const [form, setForm] = useState({ title: '', description: '', options: '选项A\n选项B', is_multiple: false, is_anonymous: false, max_choices: 2, duration_hours: 72 });
@@ -334,6 +328,8 @@ const PollPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; onSh
   const [busy, setBusy] = useState(false);
   const [detailId, setDetailId] = useState('');
   const [report, setReport] = useState<any>(null);
+  const [editingId, setEditingId] = useState('');
+  const [editForm, setEditForm] = useState({ title: '', options: '', is_multiple: false, is_anonymous: false, max_choices: 2 });
 
   const load = useCallback(async () => {
     try { const r = await apiClient.get(ROOM_PATH(roomId, 'polls')); setPolls(r.data?.items || []); }
@@ -366,6 +362,7 @@ const PollPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; onSh
       const gain = Number(r.data?.exp_gained || 0);
       toast.success(gain > 0 ? `投票成功 · 群经验 +${gain}` : '投票成功');
       reportGroupExp(toast, r.data);
+      window.dispatchEvent(new Event('group-poll-voted'));
       await load();
     }
     catch (e: any) { toast.error(e?.response?.data?.detail || '投票失败'); }
@@ -381,6 +378,37 @@ const PollPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; onSh
   const showReport = async (p: any) => {
     try { const r = await apiClient.get(ROOM_PATH(roomId, `polls/${p.id}/report`)); setReport(r.data); }
     catch (e: any) { toast.error(e?.response?.data?.detail || '报告生成失败'); }
+  };
+  const startEdit = (p: any) => {
+    setEditingId(p.id);
+    setEditForm({
+      title: p.title, options: p.options.map((o: any) => o.text).join('\n'),
+      is_multiple: p.is_multiple, is_anonymous: p.is_anonymous, max_choices: p.max_choices || 2,
+    });
+  };
+  const saveEdit = async (p: any) => {
+    const opts = editForm.options.split('\n').map((item) => item.trim()).filter(Boolean);
+    if (opts.length < 2) return toast.warning('至少保留两个选项');
+    setBusy(true);
+    try {
+      await apiClient.patch(ROOM_PATH(roomId, `polls/${p.id}`), {
+        title: editForm.title.trim(), options: opts,
+        is_multiple: editForm.is_multiple, is_anonymous: editForm.is_anonymous,
+        max_choices: editForm.is_multiple ? editForm.max_choices : 1,
+      });
+      toast.success('投票已更新');
+      setEditingId('');
+      await load();
+    } catch (e: any) { toast.error(e?.response?.data?.detail || '修改失败'); }
+    finally { setBusy(false); }
+  };
+  const removePoll = async (p: any) => {
+    if (!(await confirm({ title: '删除投票', description: `删除投票「${p.title}」？`, confirmText: '删除', danger: true }))) return;
+    try {
+      await apiClient.delete(ROOM_PATH(roomId, `polls/${p.id}`));
+      toast.success('投票已删除');
+      await load();
+    } catch (e: any) { toast.error(e?.response?.data?.detail || '删除失败'); }
   };
 
   return (
@@ -434,9 +462,38 @@ const PollPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; onSh
                 {p.is_expired ? ' · 已结束' : ''}
               </p>
             </div>
-            <button type="button" onClick={() => void showReport(p)} title="统计报告"
-              className="p-1 rounded-lg text-wb-text-muted hover:text-wb-brand hover:bg-wb-brand/10"><BarChart3 className="w-3.5 h-3.5" /></button>
+            <div className="flex items-center gap-0.5">
+              {canManage && !p.is_expired && <button type="button" onClick={() => startEdit(p)} title="编辑投票"
+                className="p-1 rounded-lg text-wb-text-muted hover:text-wb-brand hover:bg-wb-brand/10"><Pencil className="w-3.5 h-3.5" /></button>}
+              {canManage && <button type="button" onClick={() => void removePoll(p)} title="删除投票"
+                className="p-1 rounded-lg text-wb-text-muted hover:text-wb-danger hover:bg-wb-danger/10"><Trash2 className="w-3.5 h-3.5" /></button>}
+              <button type="button" onClick={() => void showReport(p)} title="统计报告"
+                className="p-1 rounded-lg text-wb-text-muted hover:text-wb-brand hover:bg-wb-brand/10"><BarChart3 className="w-3.5 h-3.5" /></button>
+            </div>
           </div>
+
+          {editingId === p.id && (
+            <div className="space-y-1.5 rounded-xl border border-wb-border-subtle bg-wb-bg-surface p-2">
+              <input value={editForm.title} onChange={(e) => setEditForm({ ...editForm, title: e.target.value })}
+                placeholder="投票标题" className="w-full h-8 px-2 rounded-lg bg-wb-bg-subtle border border-wb-border-subtle text-2xs" />
+              <textarea value={editForm.options} onChange={(e) => setEditForm({ ...editForm, options: e.target.value })}
+                rows={3} placeholder="一行一个选项" className="w-full p-2 rounded-lg bg-wb-bg-subtle border border-wb-border-subtle text-2xs" />
+              <div className="flex flex-wrap gap-2 text-3xs">
+                <label className="inline-flex items-center gap-1"><input type="checkbox" checked={editForm.is_multiple} onChange={(e) => setEditForm({ ...editForm, is_multiple: e.target.checked })} />多选</label>
+                <label className="inline-flex items-center gap-1"><input type="checkbox" checked={editForm.is_anonymous} onChange={(e) => setEditForm({ ...editForm, is_anonymous: e.target.checked })} />匿名</label>
+                {editForm.is_multiple && <label className="inline-flex items-center gap-1">最多选
+                  <input type="number" min={1} max={12} value={editForm.max_choices} onChange={(e) => setEditForm({ ...editForm, max_choices: Number(e.target.value) || 1 })}
+                    className="w-12 h-6 px-1 rounded bg-wb-bg-subtle border border-wb-border-subtle" /> 项</label>}
+              </div>
+              <div className="flex gap-2">
+                <button type="button" disabled={busy} onClick={() => void saveEdit(p)}
+                  className="flex-1 h-7 rounded-capsule bg-wb-text-primary text-wb-bg-page text-2xs font-semibold">保存修改</button>
+                <button type="button" onClick={() => setEditingId('')}
+                  className="h-7 px-2 rounded-capsule border border-wb-border-subtle text-2xs">取消</button>
+              </div>
+              {p.has_voted && <p className="text-3xs text-wb-text-muted">已有成员投票后不能修改选项，但可修改多选/匿名设置。</p>}
+            </div>
+          )}
 
           {p.has_voted || p.is_expired ? (
             <>
@@ -462,8 +519,8 @@ const PollPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; onSh
                   </button>
                 ))}
               </div>
-              <button type="button" disabled={busy} onClick={() => void vote(p)}
-                className="w-full h-8 rounded-capsule bg-wb-text-primary text-wb-bg-page text-2xs font-semibold disabled:opacity-40">提交投票</button>
+              <button type="button" disabled={busy || !(selected[p.id]?.length)} onClick={() => void vote(p)}
+                className="w-full h-8 rounded-capsule bg-wb-text-primary text-wb-bg-page text-2xs font-semibold disabled:opacity-60">{(selected[p.id]?.length ?? 0) > 0 ? `提交投票（已选 ${selected[p.id].length} 项）` : '请选择投票选项'}</button>
             </>
           )}
           <button type="button" onClick={async () => {
@@ -503,7 +560,7 @@ const PollPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; onSh
           <div className="w-full max-w-sm rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-2xl p-5 space-y-3" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold">投票统计报告</h3>
-              <button type="button" onClick={() => setReport(null)} className="p-1 rounded-lg"><X className="w-4 h-4" /></button>
+              <button aria-label="关闭活动报告" type="button" onClick={() => setReport(null)} className="wb-icon-action p-1 rounded-lg"><X className="w-4 h-4" /></button>
             </div>
             <p className="text-2xs font-semibold">{report.title} · {report.status}</p>
             <p className="text-2xs text-wb-text-secondary leading-relaxed">{report.summary}</p>
@@ -531,7 +588,7 @@ const FeihuaPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; re
   const [active, setActive] = useState(false);
   const [state, setState] = useState<any>(null);
   const [result, setResult] = useState<any>(null);
-  const [remaining, setRemaining] = useState(0);
+  const [deadline, setDeadline] = useState(0);
   const [flags, setFlags] = useState<{ flag: string; cnt: number }[]>([]);
   const [presets, setPresets] = useState<number[]>([5, 10, 15, 30]);
   const [minutes, setMinutes] = useState(10);
@@ -539,53 +596,40 @@ const FeihuaPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; re
   const [verse, setVerse] = useState('');
   const [busy, setBusy] = useState(false);
   const [starting, setStarting] = useState(false);
-  const guardRef = useRef(false);
+  const gameId = useRef<string | undefined>(undefined);
+  const operation = useRef(false);
+  const composing = useRef(false);
+  const version = useRef(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [ready, setReady] = useState(false);
+  const lastPayloadRef = useRef('');
 
   const load = useCallback(async () => {
+    if (operation.current) return;
+    const current = ++version.current;
     try {
       const r = await apiClient.get(ROOM_PATH(roomId, 'feihua/state'));
+      if (current !== version.current) return;
+      gameId.current = r.data?.game_id;
       const d = r.data || {};
+      const { remaining_seconds: seconds, ...rest } = d;
+      const next = d.active ? gameDeadline(Math.max(1, Number(seconds) || 0)) : 0;
+      setDeadline(old => Math.abs(old - next) > 1200 || old <= Date.now() ? next : old);
+      setLoadFailed(false);
+      setReady(true);
+      const fingerprint = JSON.stringify(rest);
+      if (lastPayloadRef.current === fingerprint) return;
+      lastPayloadRef.current = fingerprint;
       setActive(Boolean(d.active));
       setState(d.state || null);
       setResult(d.result || null);
-      setRemaining(Number(d.remaining_seconds || 0));
       if (Array.isArray(d.flags) && d.flags.length) setFlags(d.flags);
       if (Array.isArray(d.presets) && d.presets.length) setPresets(d.presets);
-      if (d.default_minutes) setMinutes((m) => (d.active ? m : Number(d.default_minutes) || m));
-    } catch { /* 面板静默失败，不打断聊天 */ }
+      if (d.default_minutes && !d.active) setMinutes(Number(d.default_minutes));
+    } catch { if (current === version.current) setLoadFailed(true); }
   }, [roomId]);
 
-  useEffect(() => { void load(); }, [load]);
-  // WS 推送 feihua_update 时立刻刷新（别人答对/开局/结算）
-  useEffect(() => {
-    if (!refreshKey) return;
-    void load();
-  }, [refreshKey, load]);
-  // 兜底轮询：WS 漏帧或跨标签页也能追上
-  useEffect(() => {
-    if (!active) return;
-    const t = window.setInterval(() => { void load(); }, 3000);
-    return () => window.clearInterval(t);
-  }, [active, load]);
-  // 本地倒计时（归零后回后端拉一次战报）
-  useEffect(() => {
-    if (!active) return;
-    const t = window.setInterval(() => setRemaining((p) => Math.max(0, p - 1)), 1000);
-    return () => window.clearInterval(t);
-  }, [active]);
-  useEffect(() => {
-    if (remaining > 0) { guardRef.current = false; return; }
-    if (active && !guardRef.current) {
-      guardRef.current = true;
-      void load();
-    }
-  }, [active, remaining, load]);
-
-  const countdown = useMemo(() => {
-    const m = Math.floor(Math.max(0, remaining) / 60);
-    const s = Math.max(0, remaining) % 60;
-    return `${m}:${String(s).padStart(2, '0')}`;
-  }, [remaining]);
+  useRoundRefresh(load, refreshKey);
 
   const ranking = useMemo(() => {
     const scores = state?.scores || {};
@@ -611,7 +655,10 @@ const FeihuaPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; re
   const mode = state?.flag_mode;
 
   const startGame = async () => {
+    if (operation.current) return;
     setStarting(true);
+    operation.current = true;
+    version.current++;
     try {
       const payload: any = { duration_minutes: minutes };
       const f = flagInput.trim();
@@ -620,50 +667,63 @@ const FeihuaPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; re
       setActive(true);
       setState(r.data?.state || null);
       setResult(null);
-      setRemaining(Number(r.data?.remaining_seconds || minutes * 60));
+      setDeadline(gameDeadline(r.data?.remaining_seconds ?? minutes * 60));
+      gameId.current = r.data?.game_id;
       setFlagInput('');
       toast.success(`飞花令开局：令字「${r.data?.state?.flag || ''}」`);
-      await load();
     } catch (e: any) {
       toast.error(e?.response?.data?.detail || '开局失败');
     } finally {
       setStarting(false);
+      operation.current = false;
+      void load();
     }
   };
 
   const submitVerse = async () => {
     const v = verse.trim();
-    if (!v || busy) return;
+    if (!v || composing.current || operation.current || !gameId.current) return;
     setBusy(true);
+    operation.current = true;
+    version.current++;
     try {
-      const r = await apiClient.post(ROOM_PATH(roomId, 'feihua/answer'), { verse: v });
+      const r = await apiClient.post(ROOM_PATH(roomId, 'feihua/answer'), { verse: v, game_id: gameId.current });
       setVerse('');
       if (r.data?.state) setState(r.data.state);
       const gain = Number(r.data?.exp_gained || 0);
       const expText = gain > 0 ? ` · 群经验 +${gain}` : '';
       toast.success((r.data?.info ? `✓ ${r.data.verse} —— ${r.data.info}` : '✓ 答对了') + expText);
       reportGroupExp(toast, r.data);
-      await load();
     } catch (e: any) {
       toast.error(e?.response?.data?.detail || '这句不行');
     } finally {
       setBusy(false);
+      operation.current = false;
+      void load();
     }
   };
 
   const endGame = async () => {
-    if (!canManage) return;
+    if (!canManage || operation.current) return;
+    setBusy(true);
+    operation.current = true;
+    version.current++;
     try {
       await apiClient.post(ROOM_PATH(roomId, 'feihua/end'));
       toast.success('本局已结束');
-      await load();
     } catch (e: any) {
       toast.error(e?.response?.data?.detail || '结束失败');
+    } finally {
+      operation.current = false;
+      setBusy(false);
+      void load();
     }
   };
 
+  if (!ready && !loadFailed) return <p role="status" className="p-3 text-xs text-wb-text-muted">正在同步本局进度…</p>;
   return (
     <div className="space-y-3">
+      {loadFailed && <button type="button" onClick={() => void load()} className="w-full rounded-xl bg-wb-danger/10 p-2 text-xs text-wb-danger">游戏状态同步失败，点击重试</button>}
       {!active && (
         <div className="space-y-3">
           <p className="text-2xs text-wb-text-muted leading-relaxed">
@@ -718,7 +778,7 @@ const FeihuaPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; re
           <button
             type="button"
             onClick={startGame}
-            disabled={starting}
+            disabled={starting || !ready}
             className="w-full py-2 rounded-capsule bg-wb-text-primary text-wb-bg-page text-xs font-bold disabled:opacity-60"
           >
             {starting ? '开局中…' : '开始飞花令'}
@@ -741,10 +801,10 @@ const FeihuaPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; re
               </div>
             </div>
             <div className="text-right">
-              <div className="text-xs font-mono font-bold text-wb-warn">⏱ {countdown}</div>
+              <div className="text-xs font-mono font-bold text-wb-warn">⏱ <GameClock deadline={deadline} onExpire={load} /></div>
               <div className="text-3xs text-wb-text-muted">已答 {answered} 句</div>
               {canManage && (
-                <button type="button" onClick={endGame} className="mt-1 text-3xs text-wb-text-muted hover:text-wb-danger">
+                <button type="button" onClick={endGame} disabled={busy} className="mt-1 text-3xs text-wb-text-muted hover:text-wb-danger">
                   结束本局
                 </button>
               )}
@@ -754,13 +814,19 @@ const FeihuaPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; re
           <div className="flex items-center gap-2">
             <input
               value={verse}
+              readOnly={busy}
+              aria-label="输入诗句"
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={() => { composing.current = false; }}
               onChange={(e) => setVerse(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') { e.preventDefault(); void submitVerse(); }
+                if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.keyCode === 229 || composing.current) return;
+                e.preventDefault();
+                if (!e.repeat) void submitVerse();
               }}
               placeholder={`输入含「${flag}」的诗句…`}
               maxLength={40}
-              className="flex-1 px-3 py-2 rounded-xl text-xs bg-wb-bg-subtle border border-wb-border-subtle text-wb-text-primary focus:outline-none focus:border-wb-border-strong"
+              className="min-w-0 flex-1 px-3 py-2 rounded-xl text-xs bg-wb-bg-subtle border border-wb-border-subtle text-wb-text-primary focus:outline-none focus:border-wb-border-strong"
             />
             <button
               type="button"
@@ -831,7 +897,7 @@ const FeihuaPanel: React.FC<{ roomId: string; toast: any; canManage: boolean; re
 /* ==================== 统一入口 ==================== */
 interface Props {
   roomId: string;
-  kind: 'chain' | 'poll' | 'feihua' | 'draw' | null;
+  kind: 'chain' | 'poll' | 'feihua' | 'draw' | 'undercover' | null;
   canManage: boolean;
   toast: any;
   /** 递增即触发接龙面板刷新（后端 chain_update 推送时更新） */
@@ -843,6 +909,9 @@ interface Props {
   onShareToGroup?: (text: string) => void;
   /** 从右侧游戏浮窗直接进入某个画板 */
   initialGameId?: string | null;
+  docked?: boolean;
+  onUndercoverGameViewed?: (id: string | null) => void;
+  undercoverMatchSection?: React.ReactNode;
 }
 
 const DrawGuessModal: React.FC<Pick<Props, 'roomId' | 'toast' | 'onClose' | 'embedded' | 'initialGameId'>> = ({ roomId, toast, onClose, embedded, initialGameId }) => {
@@ -867,14 +936,26 @@ const DrawGuessModal: React.FC<Pick<Props, 'roomId' | 'toast' | 'onClose' | 'emb
   );
 };
 
-export const GroupActivitiesModal: React.FC<Props> = ({ roomId, kind, canManage, toast, refreshKey = 0, onClose, embedded = false, onShareToGroup, initialGameId }) => {
-  useEffect(() => {
-    if (!kind || kind === 'draw') return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [kind, onClose]);
+export const GroupActivitiesModal: React.FC<Props> = ({ roomId, kind, canManage, toast, refreshKey = 0, onClose, embedded = false, onShareToGroup, initialGameId, docked = false, onUndercoverGameViewed, undercoverMatchSection }) => {
+  const nonModal = docked || embedded;
+  const dialogRef = useDialogA11y(Boolean(kind && kind !== 'draw' && !nonModal), onClose);
   if (!kind) return null;
+  const label = { draw: '你画我猜', chain: '成语接龙', feihua: '飞花令', undercover: '谁是卧底', poll: '群投票' }[kind];
+  const content = kind === 'draw' ? <DrawGuessPanel key={roomId} roomId={roomId} initialBoardId={initialGameId} compact={nonModal} onGroupExp={data => reportGroupExp(toast, data)} />
+    : kind === 'chain' ? <ChainPanel key={roomId} roomId={roomId} toast={toast} refreshKey={refreshKey} />
+    : kind === 'feihua' ? <FeihuaPanel roomId={roomId} toast={toast} canManage={canManage} refreshKey={refreshKey} />
+    : kind === 'undercover' ? <UndercoverPanel key={roomId + (initialGameId || '')} roomId={roomId} initialGameId={initialGameId} onGameViewed={onUndercoverGameViewed} matchSection={undercoverMatchSection} />
+    : <PollPanel roomId={roomId} toast={toast} canManage={canManage} onShareToGroup={onShareToGroup} />;
+  if (nonModal) {
+    const panel = <aside aria-label={label} className={`chat-game-panel flex min-h-0 min-w-0 flex-col overflow-hidden border border-wb-border-subtle bg-wb-bg-surface shadow-2xl ${embedded ? 'fixed right-3 top-14 z-[9995] h-[min(62dvh,38rem)] w-[min(94vw,24rem)] rounded-xl' : docked ? 'max-lg:fixed max-lg:inset-x-2 max-lg:bottom-2 max-lg:h-[46dvh] max-lg:rounded-2xl max-lg:z-[90] lg:fixed lg:right-3 lg:top-[4.6rem] lg:bottom-3 lg:w-[min(30rem,38vw)] lg:rounded-2xl lg:z-[90]' : ''}`}>
+      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-wb-border-subtle px-3 py-1">
+        <h3 className="text-sm font-bold text-wb-text-primary">{label}</h3>
+        <button type="button" onClick={onClose} aria-label="关闭群游戏窗口" className="rounded-lg p-2 text-wb-text-secondary hover:bg-wb-bg-subtle"><X size={16} /></button>
+      </header>
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3">{content}</div>
+    </aside>;
+    return embedded ? createPortal(panel, document.body) : panel;
+  }
   if (kind === 'draw') return <DrawGuessModal roomId={roomId} toast={toast} onClose={onClose} embedded={embedded} initialGameId={initialGameId} />;
   return createPortal(
     <div
@@ -883,21 +964,21 @@ export const GroupActivitiesModal: React.FC<Props> = ({ roomId, kind, canManage,
         : 'fixed inset-0 z-[160] flex items-center justify-center bg-black/40 backdrop-blur-sm p-4'}
       onClick={onClose}
     >
-      <div className={embedded
-        ? 'w-full overflow-y-auto bg-wb-bg-surface border border-wb-border-subtle shadow-2xl space-y-3 max-w-md max-h-[70vh] rounded-2xl p-4'
-        : 'w-full max-w-lg max-h-[86vh] overflow-y-auto rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-2xl p-5 space-y-3'}
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="group-activity-title" tabIndex={-1}
+           className={embedded
+        ? 'w-full overflow-y-auto bg-wb-bg-surface border border-wb-border-subtle shadow-2xl space-y-3 max-w-md max-h-[85dvh] rounded-2xl p-4 outline-none'
+        : 'w-full max-w-lg max-h-[88dvh] overflow-y-auto rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-2xl p-4 sm:p-5 space-y-3 outline-none'}
            onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between">
-          <h3 className="text-sm font-bold text-wb-text-primary flex items-center gap-1.5">
+          <h3 id="group-activity-title" className="text-sm font-bold text-wb-text-primary flex items-center gap-1.5">
             {kind === 'chain' ? <><Link2 className="w-4 h-4" /> 成语接龙</>
               : kind === 'feihua' ? <><Feather className="w-4 h-4" /> 飞花令</>
+              : kind === 'undercover' ? '谁是卧底'
               : <><ClipboardList className="w-4 h-4" /> 群投票</>}
           </h3>
-          <button type="button" onClick={onClose} className="p-1 rounded-lg text-wb-text-muted hover:bg-wb-bg-subtle"><X className="w-4 h-4" /></button>
+          <button type="button" onClick={onClose} aria-label="关闭群活动" className="p-2 rounded-lg text-wb-text-muted hover:bg-wb-bg-subtle"><X className="w-4 h-4" /></button>
         </div>
-        {kind === 'chain' ? <ChainPanel roomId={roomId} toast={toast} refreshKey={refreshKey} />
-          : kind === 'feihua' ? <FeihuaPanel roomId={roomId} toast={toast} canManage={canManage} refreshKey={refreshKey} />
-          : <PollPanel roomId={roomId} toast={toast} canManage={canManage} onShareToGroup={onShareToGroup} />}
+        {content}
       </div>
     </div>, document.body
   );

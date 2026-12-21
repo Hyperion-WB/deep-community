@@ -15,9 +15,33 @@ export const apiClient = axios.create({
   },
 });
 
-// 请求拦截器: 附加 Access Token
+// JWT 的 sub 只用于前端竞态隔离，不作为身份验证依据；真实认证仍由服务端完成。
+export function authOwner(token: string | null): string | null {
+  if (!token) return null;
+  try {
+    const payload = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const decoded = JSON.parse(atob(payload.padEnd(Math.ceil(payload.length / 4) * 4, '=')));
+    return typeof decoded.sub === 'string' ? decoded.sub : token;
+  } catch { return token; }
+}
+export type AuthSnapshot = { token: string | null; logoutStamp: string };
+export const authSnapshot = (): AuthSnapshot => ({
+  token: localStorage.getItem('access_token'),
+  logoutStamp: localStorage.getItem('wb_auth_logout_stamp') || '',
+});
+export const sameAuthSession = (start: AuthSnapshot, now = authSnapshot()) =>
+  start.logoutStamp === now.logoutStamp && authOwner(start.token) === authOwner(now.token);
+function sessionChanged() {
+  return Object.assign(new Error('登录状态已变更，请重新操作'), { code: 'ERR_CANCELED' });
+}
+
+// 请求拦截器: 附加 Access Token，且禁止旧账号的请求在新账号中自动重试。
 apiClient.interceptors.request.use((config) => {
-  const token = localStorage.getItem('access_token');
+  const request = config as typeof config & { __authScope?: AuthSnapshot };
+  const snapshot = authSnapshot();
+  if (request.__authScope && !sameAuthSession(request.__authScope, snapshot)) throw sessionChanged();
+  request.__authScope = snapshot;
+  const token = snapshot.token;
   if (token && config.headers) {
     config.headers.Authorization = `Bearer ${token}`;
   }
@@ -83,62 +107,83 @@ try {
   localStorage.removeItem('refresh_token');
 } catch {}
 
-// 多标签页协作：任一标签刷新成功后广播新的 access token，其他标签立即同步
+// localStorage 是同源标签共享的权威快照；广播只作通知，不再用可能迟到的消息覆盖 token。
 const authChannel: BroadcastChannel | null =
   typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined'
-    ? new BroadcastChannel('geek_auth')
-    : null;
+    ? new BroadcastChannel('geek_auth') : null;
 
 if (authChannel) {
   authChannel.addEventListener('message', (event: MessageEvent) => {
     const data = event.data;
-    if (data?.type === 'token_refreshed' && data.access_token) {
-      try {
-        localStorage.setItem('access_token', data.access_token);
-      } catch {}
-    } else if (data?.type === 'logout') {
-      try {
-        localStorage.removeItem('access_token');
-      } catch {}
-      window.dispatchEvent(new CustomEvent('auth:expired'));
+    const now = authSnapshot();
+    if (data?.type === 'logout' && data.logoutStamp === now.logoutStamp && !now.token) {
+      window.dispatchEvent(new CustomEvent('auth:expired', { detail: { reason: 'logout' } }));
     }
   });
 }
 
 export const broadcastLogout = () => {
-  authChannel?.postMessage({ type: 'logout' });
+  const logoutStamp = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+  localStorage.setItem('wb_auth_logout_stamp', logoutStamp);
+  localStorage.removeItem('access_token');
+  authChannel?.postMessage({ type: 'logout', logoutStamp });
 };
 
-export const refreshAccessToken = (): Promise<string> => {
-  if (!refreshPromise) {
-    refreshPromise = (async () => {
-      // refresh token 存在 HttpOnly Cookie（path=/api/auth），同源请求会自动携带，
-      // 前端不接触也读不到它，因此这里不再校验本地是否有值
-      // 必须带超时：请求挂起时 refreshPromise 永不 settle，
-      // 之后所有 401 都会复用这个僵尸 Promise，页面表现为永久卡住、登录框不弹。
-      const res = await axios.post(`${API_BASE}/auth/refresh`, undefined, {
-        withCredentials: true,
-        timeout: 15000,
-      });
-      const { access_token } = res.data;
-      localStorage.setItem('access_token', access_token);
-      authChannel?.postMessage({ type: 'token_refreshed', access_token });
-      return access_token as string;
-    })();
-    // 无论成功失败都释放单例，避免后续 401 拿到已失效的 Promise
-    refreshPromise.catch(() => {}).finally(() => {
-      refreshPromise = null;
-    });
-  }
-  return refreshPromise;
+// 同一标签内共用同一续签；支持 Web Locks 的浏览器还跨标签串行续签。
+// 若别的标签已成功续签同一账号，直接采用新 token 而非重复轮换 Cookie。
+let refreshScope: AuthSnapshot | null = null;
+export const refreshAccessToken = (scope = authSnapshot()): Promise<string> => {
+  if (!scope.token || !sameAuthSession(scope)) return Promise.reject(sessionChanged());
+  const current = authSnapshot();
+  if (current.token && current.token !== scope.token) return Promise.resolve(current.token);
+  if (refreshPromise && refreshScope && sameAuthSession(refreshScope, scope)) return refreshPromise;
+
+  const doRefresh = async () => {
+    const before = authSnapshot();
+    if (!sameAuthSession(scope, before)) throw sessionChanged();
+    if (before.token && before.token !== scope.token) return before.token;
+    try {
+      const res = await axios.post(`${API_BASE}/auth/refresh`, undefined, { withCredentials: true, timeout: 15000 });
+      const now = authSnapshot();
+      if (!sameAuthSession(scope, now)) throw sessionChanged();
+      // 别的页面在网络请求期间完成续签时，保留共享存储中的最新结果。
+      if (now.token && now.token !== scope.token) return now.token;
+      const accessToken = res.data?.access_token;
+      if (typeof accessToken !== 'string' || !accessToken || authOwner(accessToken) !== authOwner(scope.token)) {
+        throw sessionChanged();
+      }
+      localStorage.setItem('access_token', accessToken);
+      return accessToken;
+    } catch (err) {
+      const now = authSnapshot();
+      if (!sameAuthSession(scope, now)) throw sessionChanged();
+      if (now.token && now.token !== scope.token) return now.token;
+      throw err;
+    }
+  };
+  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
+  const task = locks?.request ? locks.request('wb-auth-refresh', doRefresh) : doRefresh();
+  refreshPromise = task;
+  refreshScope = scope;
+  const release = () => {
+    if (refreshPromise === task) { refreshPromise = null; refreshScope = null; }
+  };
+  void task.then(release, release);
+  return task;
 };
 
 // 响应拦截器: 401 自动使用 Refresh Token 续签，并全局防范 422 异常对象导致 React 白屏
 apiClient.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    const scope = (response.config as typeof response.config & { __authScope?: AuthSnapshot }).__authScope;
+    if (scope && !sameAuthSession(scope)) throw sessionChanged();
+    return response;
+  },
   async (error) => {
     // nginx 限流（429）与网关错误直接返回 HTML 页面，不带 detail 字段。
     // 若原样抛给上层，界面只能显示"登录失败/操作失败"，用户无法区分"被限流"与"服务异常"。
+    const scope: AuthSnapshot | undefined = error.config?.__authScope;
+    if (scope && !sameAuthSession(scope)) throw sessionChanged();
     const resp = error.response;
     const hasReadableDetail = typeof resp?.data?.detail === 'string' && resp.data.detail.trim();
     if (resp && !hasReadableDetail) {
@@ -172,13 +217,13 @@ apiClient.interceptors.response.use(
     const originalRequest = error.config;
     // 只有「拿不到 token 的认证流程」才跳过续签；/auth/me 必须走刷新，
     // 否则 refresh_token 有效也会被直接清空导致随机登出。
-    const AUTH_FLOW_PATHS = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout', '/auth/github/'];
+    const AUTH_FLOW_PATHS = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout', '/auth/github/', '/auth/gitee/'];
     const requestUrl = typeof originalRequest?.url === 'string' ? originalRequest.url : '';
     const isAuthEndpoint = AUTH_FLOW_PATHS.some((path) => requestUrl.includes(path));
-    if (error.response?.status === 401 && originalRequest && !originalRequest._retry && !isAuthEndpoint) {
+    if (error.response?.status === 401 && originalRequest && !originalRequest._retry && !isAuthEndpoint && scope?.token) {
       originalRequest._retry = true;
       try {
-        const accessToken = await refreshAccessToken();
+        const accessToken = await refreshAccessToken(scope);
         originalRequest.headers = originalRequest.headers || {};
         originalRequest.headers.Authorization = `Bearer ${accessToken}`;
         return apiClient(originalRequest);
@@ -187,13 +232,19 @@ apiClient.interceptors.response.use(
         // 只有服务端明确判定凭证无效（401/403）才登出。
         // 网络抖动、502、超时也会走到这里，把用户踢下线属于误伤 —— 让请求失败即可，
         // 下一个请求会带着仍然有效的 Cookie 重试。
-        if (status === 401 || status === 403) {
+        if ((status === 401 || status === 403) && sameAuthSession(scope) && authSnapshot().token === scope.token) {
           localStorage.removeItem('access_token');
           // 不用 location.href='/' 硬跳转：保留当前地址（含 ?post= 深链），由 App 处理
-          window.dispatchEvent(new CustomEvent('auth:expired'));
+          window.dispatchEvent(new CustomEvent('auth:expired', { detail: { reason: 'expired' } }));
         }
         throw refreshErr;
       }
+    }
+    // 服务端对本次刚续签后的凭证仍返回 401：只有它仍是当前共享 token 才清理。
+    if (error.response?.status === 401 && originalRequest?._retry && !isAuthEndpoint && scope?.token &&
+        sameAuthSession(scope) && authSnapshot().token === scope.token) {
+      localStorage.removeItem('access_token');
+      window.dispatchEvent(new CustomEvent('auth:expired', { detail: { reason: 'expired' } }));
     }
     return Promise.reject(error);
   }

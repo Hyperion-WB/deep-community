@@ -1,4 +1,7 @@
+import asyncio
+import hashlib
 import math
+import os
 from datetime import date, timedelta, datetime, timezone
 from uuid import UUID
 import uuid
@@ -8,12 +11,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_, and_, delete, update
 from sqlalchemy.exc import IntegrityError
 from typing import List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from app.core.database import get_db, get_redis
+from app.core.cache import get_cached_json, set_cached_json
 from app.core.config import settings
+from app.services.equipped_medals import first_pet_medal, public_medals
+from app.services import inbox
 from app.services.user_deletion import request_user_deletion
 from app.models.user import User
-from app.models.achievement import AchievementDef, UserAchievement
 from app.models.user import User, Checkin, Follow, UserBlock, InviteCode, UserSession
 from app.models.post import Post, Collection
 from app.models.comment import Comment
@@ -25,7 +30,6 @@ from app.schemas.user import (
     PortalModeUpdateRequest
 )
 from app.services.email_code_service import verify_code
-from app.services.achievement_service import get_desktop_pet_badges
 from app.services.session_service import get_session, revoke_session
 from app.core.security import decode_token
 from app.schemas.post import PostSimpleResponse
@@ -34,7 +38,10 @@ from app.services.level_service import add_user_experience, record_user_activity
 from app.services.image_service import save_upload_image
 from app.routers.posts import extract_toc_and_reading_time, smart_extract_title_from_md
 from app.core.security import verify_password_async, get_password_hash_async
-from app.core.timezone import format_utc_iso
+from app.core.timezone import SITE_TZ
+from app.services.checkin_rewards import (
+    credit_daily_task, get_daily_rewards, get_reward_balance, redeem_card, use_reward_card,
+)
 
 router = APIRouter(prefix="/users", tags=["用户与成长"])
 
@@ -42,17 +49,16 @@ router = APIRouter(prefix="/users", tags=["用户与成长"])
 MAKEUP_MILESTONES = [5, 10, 15, 25]
 
 
-def _peak_real_streak_in_month(dates, makeup_dates, month_start) -> int:
+def _peak_real_streak_in_month(dates, month_start) -> int:
     """当月内达到过的「真实连续签到」最高天数。
 
     补签日不计入连签奖励：先剔除补签日期，再按真实日期重算连续段；
     跨月的连续段保留累计（例如上月已连 20 天，本月第 1 天就记为 20）。
     """
-    real = [d for d in dates if d not in makeup_dates]
     peak = 0
     run = 0
     prev = None
-    for d in real:
+    for d in dates:
         run = run + 1 if prev is not None and d == prev + timedelta(days=1) else 1
         prev = d
         if d >= month_start and run > peak:
@@ -60,7 +66,7 @@ def _peak_real_streak_in_month(dates, makeup_dates, month_start) -> int:
     return peak
 
 
-async def _makeup_quota(db: AsyncSession, user_id) -> tuple[int, int, int]:
+async def _makeup_quota(db: AsyncSession, user_id, today: date) -> tuple[int, int, int]:
     """返回 (本月可获得, 本月已使用, 本月剩余) 补签卡。
 
     - 奖励按「真实签到」的连签里程碑计算，补签日不计入；
@@ -68,34 +74,40 @@ async def _makeup_quota(db: AsyncSession, user_id) -> tuple[int, int, int]:
     """
     from sqlalchemy import text
 
-    rows = (await db.execute(
-        text("SELECT target_date, created_at FROM checkin_makeups WHERE user_id = :uid"),
-        {"uid": str(user_id)},
-    )).all()
-    makeup_dates = {r[0] for r in rows}
+    month_start = today.replace(day=1)
+    # 最长里程碑只需要回看月初前 24 天；旧签到不会影响本月可领额度。
+    earliest = month_start - timedelta(days=max(MAKEUP_MILESTONES) - 1)
     dates = (await db.execute(
-        select(Checkin.checkin_date)
-        .where(Checkin.user_id == user_id)
-        .order_by(Checkin.checkin_date.asc())
+        text("""
+            SELECT c.checkin_date FROM checkins c
+            WHERE c.user_id = :uid AND c.checkin_date BETWEEN :earliest AND :today
+              AND NOT EXISTS (
+                SELECT 1 FROM checkin_makeups m
+                WHERE m.user_id = c.user_id AND m.target_date = c.checkin_date
+              )
+            ORDER BY c.checkin_date
+        """),
+        {"uid": user_id, "earliest": earliest, "today": today},
     )).scalars().all()
 
-    today = date.today()
-    month_start = today.replace(day=1)
-    peak = _peak_real_streak_in_month(dates, makeup_dates, month_start)
+    peak = _peak_real_streak_in_month(dates, month_start)
     earned = sum(1 for m in MAKEUP_MILESTONES if peak >= m)
 
     # 本月消耗的卡按「使用时间」统计，而不是补签的目标日期：
     # 本月补签上个月的漏签，也应该扣本月的额度。
-    tz = datetime.now().astimezone().tzinfo
-    month_start_utc = datetime(month_start.year, month_start.month, 1, tzinfo=tz).astimezone(timezone.utc)
-    used = 0
-    for _target, created in rows:
-        if not created:
-            continue
-        if created.tzinfo is None:
-            created = created.replace(tzinfo=timezone.utc)
-        if created.astimezone(timezone.utc) >= month_start_utc:
-            used += 1
+    next_month = (month_start + timedelta(days=32)).replace(day=1)
+    used = int(await db.scalar(
+        text("""
+            SELECT count(*) FROM checkin_makeups
+            WHERE user_id = :uid AND NOT used_reward_card
+              AND created_at >= :start_at AND created_at < :end_at
+        """),
+        {
+            "uid": user_id,
+            "start_at": datetime.combine(month_start, datetime.min.time(), SITE_TZ),
+            "end_at": datetime.combine(next_month, datetime.min.time(), SITE_TZ),
+        },
+    ) or 0)
     return earned, used, max(0, earned - used)
 
 
@@ -109,7 +121,7 @@ def _nickname_change_remaining(user: User) -> int:
     return natural + max(0, int(getattr(user, "nickname_extra_quota", 0) or 0))
 
 
-async def _current_streak(db: AsyncSession, user_id) -> int:
+async def _current_streak(db: AsyncSession, user_id, today: Optional[date] = None) -> int:
     """当前连续签到天数。
 
     必须校验最后一条签到是不是今天/昨天：否则一个两个月前连续 10 天的用户，
@@ -123,7 +135,8 @@ async def _current_streak(db: AsyncSession, user_id) -> int:
     )).scalars().all()
     if not rows:
         return 0
-    today = date.today()
+    if today is None:
+        today = datetime.now(SITE_TZ).date()
     if rows[0] not in (today, today - timedelta(days=1)):
         return 0
     cursor = rows[0]
@@ -204,27 +217,29 @@ async def list_staff(db: AsyncSession = Depends(get_db)):
 @router.get("/checkin/status")
 async def checkin_status(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     """签到状态：连续天数、今日是否已签、剩余补签次数。"""
-    today = date.today()
+    today = datetime.now(SITE_TZ).date()
     has_today = (await db.execute(
         select(Checkin.id).where(Checkin.user_id == user.id, Checkin.checkin_date == today)
     )).scalar_one_or_none() is not None
-    streak = await _current_streak(db, user.id)
+    streak = await _current_streak(db, user.id, today)
     best = (await db.execute(
         select(func.max(Checkin.continuous_days)).where(Checkin.user_id == user.id)
     )).scalar() or 0
-    earned, used, left = await _makeup_quota(db, user.id)
-    # 注册日期按服务器本地时区取整：热力图/签到日期都是本地日期，混用 UTC 会差一天
+    earned, used, left = await _makeup_quota(db, user.id, today)
+    _, reward_cards = await get_reward_balance(db, user.id)
     created = user.created_at
     if created is not None and created.tzinfo is None:
         created = created.replace(tzinfo=timezone.utc)
-    registered_date = created.astimezone().date() if created else today
+    registered_date = created.astimezone(SITE_TZ).date() if created else today
     return {
+        "today": today.isoformat(),
         "checked_today": has_today,
         "streak": int(streak),
         "best_streak": int(best),
         "makeup_earned": earned,
         "makeup_used": used,
-        "makeup_left": left,
+        "makeup_left": left + reward_cards,
+        "makeup_reward_cards": reward_cards,
         # 额度按月重置：前端据此显示「YYYY-MM 额度」，跨月自动变成新月份
         "makeup_period": today.strftime("%Y-%m"),
         "milestones": MAKEUP_MILESTONES,
@@ -232,6 +247,28 @@ async def checkin_status(user: User = Depends(get_current_user), db: AsyncSessio
         "makeup_since": max(registered_date, today - timedelta(days=180)).isoformat(),
         "makeup_until": (today - timedelta(days=1)).isoformat(),
     }
+
+
+class CheckinCardRedemption(BaseModel):
+    request_id: UUID
+
+
+@router.get("/checkin/tasks")
+async def checkin_tasks(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    return await get_daily_rewards(db, user.id, datetime.now(SITE_TZ).date())
+
+
+@router.post("/checkin/tasks/redeem")
+async def checkin_redeem_task_card(
+    payload: CheckinCardRedemption,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await db.execute(select(User.id).where(User.id == user.id).with_for_update(key_share=True))
+    if not await redeem_card(db, user.id, payload.request_id):
+        raise HTTPException(status_code=409, detail="积分不足，完成更多日常任务后再兑换")
+    await db.commit()
+    return await get_daily_rewards(db, user.id, datetime.now(SITE_TZ).date())
 
 
 @router.post("/checkin/makeup")
@@ -249,7 +286,10 @@ async def checkin_makeup(
     except Exception:
         raise HTTPException(status_code=400, detail="日期格式不正确")
 
-    today = date.today()
+    # 锁住用户行，后到的请求等前一个提交后再确定日期和剩余额度。
+    await db.execute(select(User.id).where(User.id == user.id).with_for_update(key_share=True))
+    used_at = datetime.now(SITE_TZ)
+    today = used_at.date()
     if target >= today:
         raise HTTPException(status_code=400, detail="只能补签今天之前的日期")
     if target < today - timedelta(days=180):
@@ -258,13 +298,9 @@ async def checkin_makeup(
     created = user.created_at
     if created is not None and created.tzinfo is None:
         created = created.replace(tzinfo=timezone.utc)
-    registered = created.astimezone().date() if created else None
+    registered = created.astimezone(SITE_TZ).date() if created else None
     if registered and target < registered:
         raise HTTPException(status_code=400, detail="只能补签注册之后的日期")
-
-    # 串行化同一用户的补签请求：否则两个不同日期并发补签会都读到「剩 1 张」，
-    # 一张卡被用出两次（双花）。锁住用户行，后到的请求等前一个提交后重新计算额度。
-    await db.execute(select(User.id).where(User.id == user.id).with_for_update())
 
     exists = (await db.execute(
         select(Checkin.id).where(Checkin.user_id == user.id, Checkin.checkin_date == target)
@@ -272,11 +308,13 @@ async def checkin_makeup(
     if exists:
         raise HTTPException(status_code=400, detail="这天已经签过了")
 
-    _earned, _used, left = await _makeup_quota(db, user.id)
-    if left <= 0:
+    _earned, _used, left = await _makeup_quota(db, user.id, today)
+    _, reward_cards = await get_reward_balance(db, user.id)
+    uses_reward = left <= 0
+    if uses_reward and not await use_reward_card(db, user.id):
         raise HTTPException(
             status_code=400,
-            detail="补签机会不足：连续签到 5 / 10 / 15 / 25 天各可获得一次",
+            detail="补签卡不足，可通过连续签到或日常任务获得",
         )
 
     db.add(Checkin(user_id=user.id, checkin_date=target, continuous_days=1))
@@ -286,26 +324,30 @@ async def checkin_makeup(
         await db.rollback()
         raise HTTPException(status_code=400, detail="这天已经签过了")
 
-    await db.execute(
+    charged = (await db.execute(
         text(
-            "INSERT INTO checkin_makeups (user_id, target_date) VALUES (:uid, :d) "
-            "ON CONFLICT (user_id, target_date) DO NOTHING"
+            "INSERT INTO checkin_makeups (user_id, target_date, created_at, used_reward_card) "
+            "VALUES (:uid, :d, :used_at, :uses_reward) "
+            "ON CONFLICT (user_id, target_date) DO NOTHING RETURNING id"
         ),
-        {"uid": str(user.id), "d": target},
-    )
+        {"uid": str(user.id), "d": target, "used_at": used_at, "uses_reward": uses_reward},
+    )).scalar_one_or_none()
+    if charged is None:
+        await db.rollback()
+        raise HTTPException(status_code=400, detail="这天已经补签过了")
+
     # 补签改变了历史链条：重算从该日期起的连续天数，接口返回最新连击
     await _recompute_continuous_days(db, user.id, target)
-    await db.commit()
-
-    _e2, _u2, left2 = await _makeup_quota(db, user.id)
-    streak = await _current_streak(db, user.id)
+    await db.flush()
+    streak = await _current_streak(db, user.id, today)
     best = (await db.execute(
         select(func.max(Checkin.continuous_days)).where(Checkin.user_id == user.id)
     )).scalar() or 0
+    await db.commit()
     return {
         "ok": True,
         "date": target.isoformat(),
-        "makeup_left": left2,
+        "makeup_left": left + reward_cards - 1,
         "streak": int(streak),
         "best_streak": int(best),
     }
@@ -313,8 +355,10 @@ async def checkin_makeup(
 
 @router.post("/checkin", response_model=CheckinResponse)
 async def checkin(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    today = date.today()
-    
+    # 和补签使用同一把行锁，避免读取尚未重算的连续天数。
+    await db.execute(select(User.id).where(User.id == user.id).with_for_update(key_share=True))
+    today = datetime.now(SITE_TZ).date()
+
     # 检查今日是否已签到
     query = select(Checkin).where(Checkin.user_id == user.id, Checkin.checkin_date == today)
     res = await db.execute(query)
@@ -346,6 +390,7 @@ async def checkin(user: User = Depends(get_current_user), db: AsyncSession = Dep
         # 并发重复签到：唯一约束兜底
         await db.rollback()
         raise HTTPException(status_code=400, detail="今日已经完成签到打卡")
+    await credit_daily_task(db, user.id, "checkin", today)
     # 签到记录必须先独立提交：经验接口在配额用尽时会提前 return 且不再 commit
     await db.commit()
     await db.refresh(user)
@@ -371,6 +416,17 @@ async def update_avatar(
     url, _ = await save_upload_image(file, str(user.id), is_avatar=True)
     user.avatar_url = url
     await db.commit()
+    # 预生成列表/导航栏常用的头像尺寸，避免用户首次出现在列表里时
+    # 十几个并发请求同时触发 PIL 缩放与落盘。
+    async def _warm_avatar_variants() -> None:
+        for size in (64, 96, 128):
+            try:
+                await ensure_avatar_variant(url, size)
+            except Exception:
+                pass
+    task = asyncio.create_task(_warm_avatar_variants())
+    _avatar_warm_tasks.add(task)
+    task.add_done_callback(_avatar_warm_tasks.discard)
     return {"avatar_url": url}
 
 async def _online_user_ids(user_ids) -> set:
@@ -473,6 +529,14 @@ async def search_users(
         ))
     return items
 
+
+
+
+
+
+
+
+
 @router.get("/me/portal")
 async def get_portal_mode(current_user: User = Depends(get_current_user)):
     """读取账号级默认门户界面（默认经典版）。"""
@@ -493,6 +557,12 @@ async def update_portal_mode(
     return {"ok": True, "portal_mode": current_user.portal_mode}
 
 
+
+
+
+
+
+
 @router.put("/me/privacy", response_model=UserProfileResponse)
 async def update_privacy(
     req: PrivacyUpdateRequest,
@@ -507,6 +577,13 @@ async def update_privacy(
         current_user.hide_favorites = req.hide_favorites
     if req.hide_ip_location is not None:
         current_user.hide_ip_location = req.hide_ip_location
+    if req.compact_chat_cards is not None:
+        current_user.compact_chat_cards = req.compact_chat_cards
+        current_user.plain_chat_cards = False
+    if req.plain_chat_cards is not None:
+        current_user.plain_chat_cards = req.plain_chat_cards
+        if req.plain_chat_cards:
+            current_user.compact_chat_cards = False
     if req.open_post_in_new_tab is not None:
         current_user.open_post_in_new_tab = bool(req.open_post_in_new_tab)
     if req.hide_online_status is not None:
@@ -623,17 +700,22 @@ async def get_public_profile(
         is_blocked=is_blocked,
         is_blocked_by=is_blocked_by,
         dnd_enabled=bool(target.dnd_enabled) if is_self else False,
+        notification_prefs=getattr(target, "notification_prefs", None) if is_self else None,
+        onboarding_pending=is_self and bool(getattr(target, "onboarding_pending", False)),
         hide_following=bool(target.hide_following),
         hide_followers=bool(target.hide_followers),
         hide_favorites=bool(target.hide_favorites),
         hide_ip_location=bool(getattr(target, "hide_ip_location", False)),
         hide_online_status=bool(getattr(target, "hide_online_status", False)),
         open_post_in_new_tab=bool(getattr(target, "open_post_in_new_tab", False)) if is_self else False,
+        compact_chat_cards=bool(getattr(target, "compact_chat_cards", False)) if is_self else False,
+        plain_chat_cards=bool(getattr(target, "plain_chat_cards", False)) if is_self else False,
         portal_mode=(str(getattr(target, "portal_mode", "classic") or "classic") if is_self else "classic"),
         is_online=target_online,
         has_checked_in_today=has_checked_in,
         equipped_title=target.equipped_title,
-        desktop_pet_badge=(await get_desktop_pet_badges(db, [target.id])).get(target.id) if not is_blocked_by else None,
+        equipped_medals=public_medals(target) if not is_blocked_by else [],
+        desktop_pet_badge=first_pet_medal(public_medals(target)) if not is_blocked_by else None,
         continuous_checkin_days=last_checkin_days,
         likes_received_count=int(likes_cnt),
         comments_count=int(comments_cnt),
@@ -724,29 +806,7 @@ async def update_profile(
                 "星系引力": followers_cnt_chk >= 50,
                 "专栏主笔": posts_cnt >= 20,
             }
-            # ① 勋章称号：允许佩戴自己已获得的任意勋章名（荣誉墙 → 称号卡）
-            # 超级管理员默认拥有全部彩蛋 / 节日勋章，直接放行，不再要求 user_achievements 有记录
-            if user.role == "super_admin":
-                owned_medal = await db.scalar(
-                    select(AchievementDef.name)
-                    .where(
-                        AchievementDef.active.is_(True),
-                        AchievementDef.name == new_title,
-                    )
-                    .limit(1)
-                )
-            else:
-                owned_medal = await db.scalar(
-                    select(AchievementDef.name)
-                    .join(UserAchievement, UserAchievement.code == AchievementDef.code)
-                    .where(
-                        UserAchievement.user_id == user.id,
-                        UserAchievement.revoked_at.is_(None),
-                        AchievementDef.name == new_title,
-                    )
-                    .limit(1)
-                )
-            # ② 榜单称号：当前上榜的名次称号允许佩戴（每天随榜单轮换）
+            # 榜单称号随名次轮换。
             from app.routers.stats import get_user_board_titles
             # 小游戏段位称号：函数在 minigames 路由里，局部导入避免模块级循环依赖
             from app.routers.minigames import get_minigame_titles
@@ -757,17 +817,14 @@ async def update_profile(
                 "SELECT 1 FROM user_titles WHERE user_id = :uid AND title = :t "
                 "AND expires_at > now() LIMIT 1"
             ), {"uid": str(user.id), "t": new_title})).scalar_one_or_none()
-            if owned_medal:
-                user.equipped_title = new_title
-                user.gender = user.gender if req.gender is None else user.gender
-            elif new_title in board_titles or effective_title or await _is_today_festival_title(db, user, new_title) or new_title in await get_minigame_titles(db, user):
-                user.equipped_title = new_title
-                user.gender = user.gender if req.gender is None else user.gender
-            elif new_title in TITLE_CONDITIONS:
+            if not effective_title and new_title in {"弈坛至尊", "连珠圣主", "双棋棋王"}:
+                from app.routers.battles import _is_chess_title_holder
+                effective_title = await _is_chess_title_holder(db, user.id, new_title)
+            if not (new_title in board_titles or effective_title or new_title in await get_minigame_titles(db, user)):
+                if new_title not in TITLE_CONDITIONS:
+                    raise HTTPException(status_code=400, detail="未知称号，无法佩戴")
                 if not TITLE_CONDITIONS[new_title]:
                     raise HTTPException(status_code=403, detail=f"尚未解锁称号「{new_title}」，请先达成对应成就条件")
-            else:
-                raise HTTPException(status_code=400, detail="未知称号，无法佩戴")
         user.equipped_title = new_title
     if req.gender is not None and req.gender in ("male", "female", "secret"):
         user.gender = req.gender
@@ -831,14 +888,19 @@ async def update_profile(
         is_blocked=False,
         is_blocked_by=False,
         dnd_enabled=bool(user.dnd_enabled),
+        notification_prefs=getattr(user, "notification_prefs", None),
+        onboarding_pending=bool(getattr(user, "onboarding_pending", False)),
         open_post_in_new_tab=bool(getattr(user, "open_post_in_new_tab", False)),
+        compact_chat_cards=bool(getattr(user, "compact_chat_cards", False)),
+        plain_chat_cards=bool(getattr(user, "plain_chat_cards", False)),
         hide_following=bool(user.hide_following),
         hide_followers=bool(user.hide_followers),
         hide_favorites=bool(user.hide_favorites),
         hide_ip_location=bool(getattr(user, "hide_ip_location", False)),
         has_checked_in_today=has_checked_in,
         equipped_title=user.equipped_title,
-        desktop_pet_badge=(await get_desktop_pet_badges(db, [user.id])).get(user.id),
+        equipped_medals=public_medals(user),
+        desktop_pet_badge=first_pet_medal(public_medals(user)),
         continuous_checkin_days=last_checkin_days,
         likes_received_count=int(likes_cnt),
         comments_count=int(comments_cnt),
@@ -1141,26 +1203,37 @@ async def generate_my_invite_codes(
 
 @router.get("/me/posts", response_model=List[PostSimpleResponse])
 async def get_my_posts(
+    response: Response,
     status: str = Query("published", pattern=r"^(published|draft|all)$"),
+    page: Optional[int] = Query(None, ge=1, le=10_000_000),
+    size: int = Query(20, ge=1, le=60),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     from sqlalchemy.orm import selectinload
-    query = select(Post).options(selectinload(Post.category), selectinload(Post.poll)).where(
-        Post.author_id == user.id,
-    )
-    if status == "published":
-        query = query.where(Post.status == "published").order_by(Post.created_at.desc())
-    elif status == "draft":
-        query = query.where(Post.status == "draft").order_by(Post.updated_at.desc())
+    filters = [Post.author_id == user.id]
+    ordering = Post.updated_at if status == "draft" else Post.created_at
+    if status == "all":
+        filters.extend([Post.status.in_(["published", "draft"]), Post.post_type != "food_topic"])
     else:
-        query = query.where(Post.status.in_(["published", "draft"])).order_by(Post.created_at.desc())
+        filters.append(Post.status == status)
+    query = select(Post).options(selectinload(Post.category), selectinload(Post.poll)).where(
+        *filters,
+    ).order_by(ordering.desc(), Post.id.desc())
+    if page is not None:
+        total = await db.scalar(select(func.count()).select_from(Post).where(*filters))
+        response.headers["X-Total-Count"] = str(total or 0)
+        response.headers["X-Page"] = str(page)
+        response.headers["X-Page-Size"] = str(size)
+        query = query.offset((page - 1) * size).limit(size)
 
     res = await db.execute(query)
     posts = res.scalars().all()
     result = []
     for p in posts:
-        _, r_time = extract_toc_and_reading_time(p.content_md)
+        r_time = p.read_minutes
+        if r_time is None:
+            _, r_time = extract_toc_and_reading_time(p.content_md)
         actual_title = p.title
         if not actual_title or "今日技术头条与架构前沿精选" in actual_title:
             extracted = smart_extract_title_from_md(p.content_md, p.post_type, p.created_at)
@@ -1170,6 +1243,7 @@ async def get_my_posts(
             id=p.id,
             title=actual_title,
             post_type=p.post_type,
+            declaration=p.declaration,
             status=p.status,
             is_pinned=p.is_pinned,
             view_count=p.view_count,
@@ -1226,6 +1300,7 @@ async def get_my_collections(
             title=actual_title,
             group_name=getattr(c, "group_name", None) or "默认收藏",
             post_type=p.post_type,
+            declaration=p.declaration,
             status=p.status,
             is_pinned=p.is_pinned,
             is_essence=bool(getattr(p, 'is_essence', False)),
@@ -1249,9 +1324,51 @@ async def get_my_collections(
 
 NOTIFICATION_CATEGORY_TYPES = {
     "interaction": ["comment", "reply", "like_post", "like_comment", "mention", "food_comment", "food_reply", "food_like"],
-    "follow": ["follow"],
-    "system": ["system", "level_up", "level_down", "essence_post", "accepted_solution", "game_invite", "ai_daily_digest"],
+    "follow": ["follow", "book_chapter"],
+    "system": ["system", "feedback_update", "level_up", "level_down", "essence_post", "accepted_solution", "game_invite", "ai_daily_digest"],
 }
+
+
+@router.put("/me/onboarding/dismiss")
+async def dismiss_onboarding(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    user.onboarding_pending = False
+    await db.commit()
+    return {"onboarding_pending": False}
+
+
+class NotificationPreferences(BaseModel):
+    replies: bool = True
+    mentions: bool = True
+    announcements: bool = True
+    quiet: bool = False
+    start: str = Field("22:00", pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    end: str = Field("08:00", pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+
+    def is_quiet(self, clock: str) -> bool:
+        if not self.quiet:
+            return False
+        if self.start < self.end:
+            return self.start <= clock < self.end
+        return clock >= self.start or clock < self.end
+
+    def muted_types(self):
+        categories = {
+            "replies": ("comment", "reply", "food_comment", "food_reply"),
+            "mentions": ("mention", "mention_all"),
+            "announcements": ("group_announcement",),
+        }
+        return [kind for key, kinds in categories.items() if not getattr(self, key) for kind in kinds]
+
+
+@router.put("/me/notification-preferences")
+async def save_notification_preferences(payload: NotificationPreferences, user: User = Depends(get_current_user),
+                                        db: AsyncSession = Depends(get_db)):
+    if payload.quiet and payload.start == payload.end:
+        raise HTTPException(422, "静音开始时间和结束时间不能相同")
+    user.notification_prefs = payload.model_dump()
+    await db.commit()
+    await _invalidate_notification_unread(user.id)
+    return payload
 
 
 @router.get("/me/notifications")
@@ -1260,6 +1377,7 @@ async def get_my_notifications(
     category: str = Query("all", pattern="^(all|interaction|follow|system|chat)$"),
     page: int = Query(1, ge=1),
     size: int = Query(40, ge=1, le=100),
+    before_id: UUID | None = None, paged: bool = False,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
@@ -1275,112 +1393,61 @@ async def get_my_notifications(
             )
         )
 
-    query = (
-        select(Notification, User)
-        .outerjoin(User, Notification.sender_id == User.id)
-        .where(*conditions)
-        .order_by(Notification.created_at.desc())
-        .offset((page - 1) * size)
-        .limit(size)
-    )
-    res = await db.execute(query)
-    rows = res.all()
-    response.headers["X-Has-More"] = "1" if len(rows) >= size else "0"
+    response.headers["Cache-Control"] = "private, no-store"
+    result = await inbox.page(db, user.id, conditions, size, before=before_id, offset=(page - 1) * size)
+    response.headers["X-Has-More"] = "1" if result["has_more"] else "0"
+    return result if paged else result["items"]
 
-    # 服务端聚合口径：同一来源（类型 + 目标）的全量未读数，
-    # 让翻页后也能显示「累计 N 条」，而不只是当前页的连续合并
-    totals = {}
-    try:
-        total_rows = (await db.execute(
-            select(Notification.action_type, Notification.target_id, func.count())
-            .where(
-                Notification.receiver_id == user.id,
-                Notification.is_read == False,
-                Notification.target_id.isnot(None),
-            )
-            .group_by(Notification.action_type, Notification.target_id)
-        )).all()
-        totals = {(r[0], str(r[1])): int(r[2]) for r in total_rows}
-    except Exception:
-        totals = {}
-    # 折叠明细：当前页里被折叠的组，各取最近 5 条，供前端展开查看具体是哪几条
-    group_items: dict = {}
-    hot_keys = {
-        (n.action_type, n.target_id)
-        for n, _ in rows
-        if n.target_id and totals.get((n.action_type, str(n.target_id)), 0) > 1
-    }
-    for atype, tid in hot_keys:
-        try:
-            detail_rows = (await db.execute(
-                select(Notification, User)
-                .outerjoin(User, Notification.sender_id == User.id)
-                .where(
-                    Notification.receiver_id == user.id,
-                    Notification.action_type == atype,
-                    Notification.target_id == tid,
-                    Notification.is_read == False,
-                )
-                .order_by(Notification.created_at.desc())
-                .limit(5)
-            )).all()
-            group_items[(atype, tid)] = [
-                {
-                    "id": str(dn.id),
-                    "brief": dn.brief,
-                    "created_at": format_utc_iso(dn.created_at),
-                    "sender_nickname": du.nickname if du else None,
-                    "sender_username": du.username if du else None,
-                }
-                for dn, du in detail_rows
-            ]
-        except Exception:
-            continue
 
-    seen_group_keys: dict = {}
-    result = []
-    for n, u in rows:
-        gkey = (n.action_type, n.target_id)
-        result.append({
-            "id": str(n.id),
-            "action_type": n.action_type,
-            "target_id": str(n.target_id) if n.target_id else None,
-            "brief": n.brief,
-            "is_read": n.is_read,
-            "created_at": format_utc_iso(n.created_at),
-            "comment_id": str(n.comment_id) if getattr(n, 'comment_id', None) else None,
-            "sender_username": u.username if u else None,
-            "sender_nickname": u.nickname if u else None,
-            "sender_avatar": u.avatar_url if u else None,
-            "group_total": totals.get((n.action_type, str(n.target_id)), 0) if n.target_id else 0,
-            # 明细只挂在组里第一条（代表卡片）上，避免每行重复下发同一份数据
-            "group_items": (
-                group_items.get((n.action_type, n.target_id), [])
-                if n.target_id and not seen_group_keys.get((n.action_type, n.target_id), False)
-                else []
-            ),
-        })
-        if n.target_id:
-            seen_group_keys[gkey] = True
-    return result
+@router.get("/me/notifications/{anchor_id}/details")
+async def notification_details(
+    anchor_id: UUID, response: Response, before_id: UUID | None = None,
+    size: int = Query(6, ge=1, le=20), user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    conditions = await inbox.members(db, user.id, anchor_id)
+    return await inbox.page(db, user.id, conditions, size, before=before_id, details=True)
+
 
 @router.get("/me/notifications/unread-count")
 async def get_unread_notifications_count(
+    refresh: int = Query(0),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     """轻量级获取当前用户未读系统/互动通知总数 (用于导航栏铃铛红点即时显示与定时巡检)"""
+    # 只筛提醒红点，不丢历史记录，也不强制标记已读。
+    prefs = NotificationPreferences(**(getattr(user, "notification_prefs", None) or {}))
+    if prefs.is_quiet(datetime.now(SITE_TZ).strftime("%H:%M")):
+        return {"unread_count": 0}
+    cache_key = f"cache:user:notif-unread:{user.id}"
+    cached = await get_cached_json(cache_key) if not refresh else None
+    if cached is not None:
+        return {"unread_count": int(cached)}
     query = select(func.count(Notification.id)).where(
         Notification.receiver_id == user.id,
         Notification.is_read == False
     )
+    if muted := prefs.muted_types():
+        query = query.where(Notification.action_type.not_in(muted))
     count = (await db.execute(query)).scalar() or 0
+    await set_cached_json(cache_key, int(count), ttl=5)
     return {"unread_count": count}
 
 class ReadGroupPayload(BaseModel):
-    action_type: str = Field(..., max_length=32)
-    target_id: Optional[str] = Field(None, max_length=64)
+    anchor_id: UUID
 
+
+async def _invalidate_notification_unread(user_id) -> None:
+    """通知已读/删除后清掉未读缓存，避免红点最多延迟 5 秒。"""
+    redis = get_redis()
+    if not redis:
+        return
+    try:
+        await redis.delete(f"cache:user:notif-unread:{user_id}")
+    except Exception:
+        pass
 
 @router.put("/me/notifications/read-group")
 async def mark_notification_group_read(
@@ -1388,25 +1455,11 @@ async def mark_notification_group_read(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """把同一来源（类型 + 目标）的未读通知一次性标为已读。
-
-    前端把同组通知折叠成一张卡片，点「已读」时不能只更新代表条，
-    否则其余 N-1 条会被已读卡片吞掉，红点永远清不掉。
-    """
-    cond = [
-        Notification.receiver_id == user.id,
-        Notification.is_read == False,
-        Notification.action_type == req.action_type,
-    ]
-    if req.target_id:
-        try:
-            cond.append(Notification.target_id == uuid.UUID(req.target_id))
-        except ValueError:
-            raise HTTPException(status_code=400, detail="目标 ID 无效")
-    else:
-        cond.append(Notification.target_id.is_(None))
-    res = await db.execute(update(Notification).where(*cond).values(is_read=True))
+    conditions = await inbox.members(db, user.id, req.anchor_id)
+    res = await db.execute(update(Notification).where(*conditions, Notification.is_read.is_(False))
+                           .values(is_read=True).execution_options(synchronize_session=False))
     await db.commit()
+    await _invalidate_notification_unread(user.id)
     return {"ok": True, "updated": res.rowcount or 0}
 
 
@@ -1419,6 +1472,7 @@ async def mark_notifications_read(
     stmt = update(Notification).where(Notification.receiver_id == user.id, Notification.is_read == False).values(is_read=True)
     await db.execute(stmt)
     await db.commit()
+    await _invalidate_notification_unread(user.id)
     return {"success": True}
 
 @router.put("/me/notifications/{notification_id}/read")
@@ -1436,6 +1490,7 @@ async def mark_single_notification_read(
     ).values(is_read=True)
     await db.execute(stmt)
     await db.commit()
+    await _invalidate_notification_unread(user.id)
     return {"success": True}
 
 
@@ -1449,6 +1504,7 @@ async def delete_single_notification(
     stmt = delete(Notification).where(Notification.id == notification_id, Notification.receiver_id == user.id)
     await db.execute(stmt)
     await db.commit()
+    await _invalidate_notification_unread(user.id)
     return {"success": True}
 
 @router.delete("/me/notifications")
@@ -1460,6 +1516,7 @@ async def clear_all_notifications(
     stmt = delete(Notification).where(Notification.receiver_id == user.id)
     await db.execute(stmt)
     await db.commit()
+    await _invalidate_notification_unread(user.id)
     return {"success": True}
 
 @router.get("/{username}/posts", response_model=List[PostSimpleResponse])
@@ -1499,6 +1556,7 @@ async def get_user_posts(
             id=p.id,
             title=actual_title,
             post_type=p.post_type,
+            declaration=p.declaration,
             status=p.status,
             is_pinned=p.is_pinned,
             view_count=p.view_count,
@@ -1801,6 +1859,52 @@ async def toggle_dnd(
 
 # ==================== 头像按需缩放 ====================
 
+_avatar_variant_locks: dict[str, asyncio.Lock] = {}
+_avatar_warm_tasks: set[asyncio.Task] = set()
+
+
+def _render_avatar_variant(src: str, out_path: str, size: int) -> None:
+    """同步的 PIL 缩放，固定放到线程池执行，避免阻塞事件循环。"""
+    from PIL import Image
+
+    tmp_path = f"{out_path}.tmp-{os.getpid()}"
+    try:
+        with Image.open(src) as img:
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGB")
+            img.thumbnail((size, size), Image.Resampling.LANCZOS)
+            img.save(tmp_path, format="WEBP", quality=82, method=4)
+        # 先写临时文件再原子替换，避免并发读到头像半成品
+        os.replace(tmp_path, out_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+async def ensure_avatar_variant(rel: str, w: int) -> str:
+    """生成（或复用）头像派生图，同一路径+尺寸的并发请求只生成一次。"""
+    size = min(512, max(32, (int(w) // 32) * 32))
+    src = os.path.join(settings.UPLOAD_DIR, rel[len("/uploads/"):])
+    digest = hashlib.md5(rel.encode("utf-8")).hexdigest()
+    derived_dir = os.path.join(settings.UPLOAD_DIR, "derived")
+    out_path = os.path.join(derived_dir, f"avatar_{digest}_{size}.webp")
+
+    if os.path.isfile(out_path):
+        return out_path
+
+    os.makedirs(derived_dir, exist_ok=True)
+    lock = _avatar_variant_locks.setdefault(out_path, asyncio.Lock())
+    async with lock:
+        if os.path.isfile(out_path):
+            return out_path
+        from anyio import to_thread
+        await to_thread.run_sync(_render_avatar_variant, src, out_path, size)
+    return out_path
+
+
 @router.get("/avatar")
 async def get_avatar_variant(
     path: str = Query(..., max_length=300, description="头像相对路径，必须以 /uploads/ 开头"),
@@ -1812,11 +1916,7 @@ async def get_avatar_variant(
     这里首次访问时生成一档派生图并落盘，之后由 nginx 缓存 30 天，
     无需回填历史头像，也不需要改上传逻辑。
     """
-    import hashlib
-    import os
-
     from fastapi.responses import FileResponse
-    from PIL import Image
 
     rel = (path or "").strip()
     if not rel.startswith("/uploads/") or ".." in rel:
@@ -1826,21 +1926,10 @@ async def get_avatar_variant(
     if not os.path.isfile(src):
         raise HTTPException(status_code=404, detail="头像不存在")
 
-    # 对齐到 32 的倍数，避免为每个像素尺寸都生成一份
-    size = min(512, max(32, (int(w) // 32) * 32))
-    digest = hashlib.md5(rel.encode("utf-8")).hexdigest()
-    derived_dir = os.path.join(settings.UPLOAD_DIR, "derived")
-    out_path = os.path.join(derived_dir, f"avatar_{digest}_{size}.webp")
-
-    if not os.path.isfile(out_path):
-        try:
-            os.makedirs(derived_dir, exist_ok=True)
-            with Image.open(src) as img:
-                img = img.convert("RGB") if img.mode not in ("RGB", "RGBA") else img
-                img.thumbnail((size, size), Image.Resampling.LANCZOS)
-                img.save(out_path, format="WEBP", quality=82, method=4)
-        except Exception:
-            raise HTTPException(status_code=500, detail="头像处理失败")
+    try:
+        out_path = await ensure_avatar_variant(rel, w)
+    except Exception:
+        raise HTTPException(status_code=500, detail="头像处理失败")
 
     return FileResponse(
         out_path,
@@ -1861,6 +1950,7 @@ async def get_muted_chats(user: User = Depends(get_current_user)):
     return {
         "groups": raw.get("groups", []) if isinstance(raw, dict) else [],
         "convs": raw.get("convs", []) if isinstance(raw, dict) else [],
+        "updated_at": int(raw.get("updated_at") or 0) if isinstance(raw, dict) else 0,
     }
 
 
@@ -1871,9 +1961,11 @@ async def update_muted_chats(
     db: AsyncSession = Depends(get_db),
 ):
     """保存免打扰设置到云端，其他设备登录后自动同步。"""
-    user.muted_chats = {"groups": payload.groups, "convs": payload.convs}
+    import time
+    updated_at = int(time.time() * 1000)
+    user.muted_chats = {"groups": payload.groups, "convs": payload.convs, "updated_at": updated_at}
     await db.commit()
-    return {"ok": True}
+    return {"ok": True, "updated_at": updated_at}
 
 
 class CollectionGroupPayload(BaseModel):
@@ -2047,29 +2139,6 @@ async def merge_collection_folders(
     )
     await db.commit()
     return {"ok": True, "moved": int(moved), "target": target}
-
-
-async def _is_today_festival_title(db: AsyncSession, user: User, title: str) -> bool:
-    """当天解锁的节日勋章可以佩戴，过期自动失效。"""
-    try:
-        from datetime import date as _date
-        from zoneinfo import ZoneInfo
-        from app.models.achievement import UserAchievement
-        from app.services.festival import today_festival
-
-        fest = today_festival()
-        if not fest or fest["name"] != title:
-            return False
-        ua = (await db.execute(
-            select(UserAchievement).where(
-                UserAchievement.user_id == user.id, UserAchievement.code == fest["code"]
-            )
-        )).scalar_one_or_none()
-        if not ua or not ua.unlocked_at:
-            return False
-        return ua.unlocked_at.astimezone(ZoneInfo("Asia/Shanghai")).date() == _date.today()
-    except Exception:
-        return False
 
 
 @router.get("/me/reports")

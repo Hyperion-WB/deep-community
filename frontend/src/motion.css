@@ -1,0 +1,298 @@
+/* 页面、面板和即时反馈按实际动效档位分层处理。 */
+.wb-motion-picker {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  position: relative;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--wb-capsule-track);
+}
+.wb-motion-picker > span {
+  position: absolute;
+  inset: 4px auto 4px 4px;
+  width: calc(25% - 2px);
+  border-radius: inherit;
+  background: var(--wb-capsule-thumb);
+  box-shadow: var(--wb-capsule-shadow);
+  transition: transform .24s var(--wb-ease);
+}
+.wb-motion-picker button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  border-radius: inherit;
+  min-height: 36px;
+  font-size: .75rem;
+  color: var(--wb-text-secondary);
+}
+.wb-motion-picker button[aria-pressed=true] { color: var(--wb-text-primary); font-weight: 650; }
+html:is([data-motion=soft], [data-motion=off], [data-low-end=true]) .wb-motion-picker > span { transition: none; }
+
+@keyframes wbItemIn {
+  from { opacity: 0; transform: translateY(7px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes wbPopIn {
+  0% { opacity: 0; transform: translateY(7px) scale(.972); }
+  65% { opacity: 1; transform: translateY(0) scale(1.003); }
+  100% { transform: none; }
+}
+@keyframes wbReact {
+  0% { transform: scale(.9); }
+  38% { transform: translateY(-1px) rotate(-4deg) scale(1.13); }
+  72% { transform: scale(.98); }
+  100% { transform: none; }
+}
+@keyframes wbPostExpand {
+  from { opacity: .12; transform: scale(.955); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes wbPostReturn {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: scale(.96); }
+}
+
+/* 同一页只让最外层负责方向，防止父子容器重复移动。 */
+html[data-motion=lively] .wb-site-main :is(.wb-page-anim, .wb-layout-page, .wb-feed-rail, .wb-feed-rail > *) {
+  animation: none;
+}
+/* 只在实际换页时播放，不因更新角标或切换偏好重复入场。 */
+html[data-motion=lively] :is(.wb-route, .wb-chat-tab-enter) { animation: none; }
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-motion=lively]:not([data-low-end=true]) {
+    --wb-ease: cubic-bezier(.18,.86,.24,1);
+    --wb-ease-spring: cubic-bezier(.22,1.12,.38,1);
+    --wb-route-time: .32s;
+    --wb-panel-time: .26s;
+    --wb-menu-time: .2s;
+    --wb-tap-time: .18s;
+  }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-page-progress { animation-duration: var(--wb-route-time); }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-motion-picker > span { transition: transform .28s var(--wb-ease-spring); }
+  html[data-motion=lively]:not([data-low-end=true]) :is(header, .wb-site-dock) button[aria-current=page] svg,
+  html[data-motion=lively]:not([data-low-end=true]) .wb-motion-picker button[aria-pressed=true] svg { animation: wbReact .32s ease-out; }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-pressable {
+    transition-property: translate, scale, opacity, background-color, border-color, color, box-shadow;
+    transition-duration: var(--wb-tap-time);
+    transition-timing-function: var(--wb-ease-spring), var(--wb-ease-spring), var(--wb-ease);
+  }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-pressable:not(:disabled):not([aria-disabled=true]):active { scale: .975; translate: none; transition-duration: 85ms; }
+  html[data-motion=lively]:not([data-low-end=true]) article[data-post-id] {
+    transition: translate .32s var(--wb-ease), scale .32s var(--wb-ease-spring), border-color .2s, background-color .2s;
+  }
+  html[data-motion=lively]:not([data-low-end=true]) article[data-post-id]:active:not(:has(:is(button, a, input):active)) { scale: .993; transition-duration: 95ms; }
+  /* 不按 nth-child 重播：置顶、筛选和虚拟滚动都会改变列表顺序。 */
+  html[data-motion=lively]:not([data-low-end=true]) .wb-layout-page article[data-post-id] { animation: none; }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-modal-panel { animation: wbPopIn var(--wb-panel-time) ease-out; }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-modal-mask { animation: wbFadeMask .18s ease-out; }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-category-btn[aria-pressed=true] { animation-duration: .42s; }
+  html[data-motion=lively]:not([data-low-end=true]) [data-entry][data-side=start] { transform-origin: bottom left; }
+  html[data-motion=lively]:not([data-low-end=true]) [data-entry][data-side=end] { transform-origin: bottom right; }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-icon-pop,
+  html[data-motion=lively]:not([data-low-end=true]) article[data-post-id] button[aria-pressed=true]:focus > .lucide-bookmark,
+  html[data-motion=lively]:not([data-low-end=true]) [data-view=article] button[aria-pressed=true] > :is(.lucide-heart, .lucide-bookmark) {
+    animation: wbReact .32s ease-out;
+  }
+  html[data-motion=lively]:not([data-low-end=true]) article[data-post-id] button:focus .wb-quick-like { animation: wbReact .32s ease-out; }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-icon-pop::before,
+  html[data-motion=lively]:not([data-low-end=true]) .wb-icon-pop::after {
+    width: 4px;
+    height: 4px;
+    box-shadow: 6px 5px 0 var(--wb-brand), -7px -4px 0 currentColor;
+    animation-duration: .32s;
+  }
+  /* 快照完成时会移除 data-post-transition，不能让正文再播一遍。 */
+  html[data-motion=lively]:not([data-low-end=true]) :is(.wb-post-main, .wb-post-left) { animation: none; }
+  @supports not (view-transition-name: none) {
+    html[data-motion=lively]:not([data-low-end=true]) .wb-post-main { animation: wbItemIn var(--wb-panel-time) var(--wb-ease); }
+  }
+  html[data-motion=lively]:not([data-low-end=true]) [data-view=article] h1 { view-transition-name: none !important; }
+  html[data-motion=lively]:not([data-low-end=true])[data-post-transition=open]::view-transition-new(root) {
+    transform-origin: var(--wb-post-origin, center);
+    animation: wbPostExpand var(--wb-route-time) var(--wb-ease) both;
+  }
+  html[data-motion=lively]:not([data-low-end=true])[data-post-transition=close]::view-transition-old(root) {
+    transform-origin: var(--wb-post-origin, center);
+    animation: wbPostReturn .22s ease-in-out both;
+    z-index: 1;
+  }
+  html[data-motion=lively]:not([data-low-end=true])[data-post-transition=close]::view-transition-new(root) { animation: wbVtNew .22s ease-out both; }
+}
+@media (prefers-reduced-motion: no-preference) and (hover: hover) and (pointer: fine) {
+  html[data-motion=lively]:not([data-low-end=true]) article[data-post-id]:hover:not(:active) { translate: 0 -2px; }
+}
+/* 抽屉和菜单可挂载在 body 下，不能只在 main 内降级。 */
+html:is([data-motion=soft], [data-low-end=true]) :is(
+  .wb-chat-tab-enter, .wb-post-main, .wb-post-left, .wb-modal-panel, .wb-modal-mask,
+  .wb-layout-page, .wb-page-anim, .animate-scale-in, .animate-scale-up, .animate-in.zoom-in-95
+) { animation: wbPageFade .15s ease-out backwards; }
+html:is([data-motion=soft], [data-motion=off], [data-low-end=true]) :is(
+  .wb-page-progress, .wb-icon-pop, .wb-category-btn[aria-pressed=true]
+) { animation: none; }
+html:is([data-motion=soft], [data-motion=off], [data-low-end=true]) .wb-page-progress { display: none; }
+html:is([data-motion=soft], [data-motion=off], [data-low-end=true]) .wb-icon-pop::before,
+html:is([data-motion=soft], [data-motion=off], [data-low-end=true]) .wb-icon-pop::after { content: none; }
+html .wb-site-main[data-resumed] :is(.wb-layout-page,.wb-page-anim),
+html[data-motion=off] :is(.wb-layout-page, .wb-page-anim, .wb-chat-tab-enter, .wb-modal-panel, .wb-modal-mask) {
+  animation: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(.wb-layout-page, .wb-page-anim, .wb-chat-tab-enter, .wb-icon-pop, .wb-page-progress, .wb-modal-panel, .wb-modal-mask) {
+    animation: none !important;
+  }
+  .wb-icon-pop::before, .wb-icon-pop::after, .wb-page-progress { display: none; }
+}
+
+/* JS 显式滚动与容器的默认滚动使用相同的降级策略。 */
+html:is([data-motion=soft], [data-low-end=true]) .scroll-smooth { scroll-behavior: auto; }
+html[data-motion=lively] .wb-site-main[data-resumed] :is(.wb-route, .wb-chat-tab-enter) {
+  animation: none !important;
+}
+
+@keyframes wbNudge {
+  0%, 100% { translate: none; }
+  25% { translate: -4px 0; }
+  55% { translate: 3px 0; }
+  80% { translate: -1px 0; }
+}
+@keyframes wbCount {
+  from { opacity: .1; translate: 0 .42em; }
+  to { opacity: 1; translate: none; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html[data-motion=lively]:not([data-low-end=true]) .wb-emoji-menu:not(.wb-emoji-morph) {
+    transform-origin: bottom center;
+    animation: wbPopIn .32s ease-out;
+  }
+  html[data-motion=lively]:not([data-low-end=true]) :is(.wb-invalid,[data-delivery=failed]) {
+    animation: wbNudge .32s ease-out;
+  }
+  html[data-motion=lively]:not([data-low-end=true]) :is(.wb-confirm,.wb-empty) {
+    animation: wbItemIn .22s var(--wb-ease);
+  }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-count {
+    display: inline-block;
+    font-variant-numeric: tabular-nums;
+    animation: wbCount .2s var(--wb-ease);
+  }
+}
+
+/* 搜索框不挤压相邻按钮，菜单沿实际锚点的边缘展开。 */
+@keyframes wbMenuIn {
+  from { opacity: .35; translate: 0 var(--wb-menu-offset, -5px); scale: .982; }
+  to { opacity: 1; translate: none; scale: 1; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html[data-motion=lively]:not([data-low-end=true]) .wb-search-rubber {
+    transition: background-color .18s, border-color .18s, box-shadow .18s;
+  }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-search-rubber:focus-within {
+    background-color: var(--wb-bg-surface);
+    border-color: var(--wb-border-strong);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--wb-brand) 12%, transparent);
+  }
+  html[data-motion=lively]:not([data-low-end=true]) :is(.wb-menu-below, .wb-toolbox-panel) {
+    transform-origin: top right;
+    animation: wbMenuIn var(--wb-menu-time) var(--wb-ease);
+  }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-toolbox-panel {
+    --wb-menu-offset: 5px;
+    transform-origin: bottom left;
+  }
+}
+/* 表情面板：隔离布局与绘制，滚动/动画时不牵动聊天页 */
+.wb-emoji-menu { contain: layout paint; isolation: isolate; }
+
+@media (prefers-reduced-motion: no-preference) {
+  /* 面板保留挂载，不支持离散过渡时直接显示，不延迟可操作时间。 */
+  html[data-motion=lively]:not([data-low-end=true]) .wb-emoji-morph {
+    --wb-emoji-y: -6px;
+    transition: opacity .16s var(--wb-ease), translate .2s var(--wb-ease), scale .2s var(--wb-ease),
+      display .16s allow-discrete;
+  }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-emoji-morph[data-above=true] { --wb-emoji-y: 6px; }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-emoji-morph[inert] {
+    opacity: 0;
+    translate: 0 var(--wb-emoji-y);
+    scale: .98;
+    pointer-events: none;
+  }
+  @starting-style {
+    html[data-motion=lively]:not([data-low-end=true]) .wb-emoji-morph {
+      opacity: 0;
+      translate: 0 var(--wb-emoji-y);
+      scale: .98;
+    }
+  }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-chat-sidebar {
+    transition: width .26s var(--wb-ease), opacity .18s var(--wb-ease);
+  }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-chat-sidebar[data-collapsed=true] {
+    transition-duration: .2s, .11s;
+  }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-chat-sidebar > * {
+    min-inline-size: clamp(13rem,24vw,20rem);
+  }
+}
+html:is([data-motion=soft], [data-low-end=true]) .wb-chat-sidebar { transition: none; }
+
+/* 切到减弱/关闭时同时停止尚未结束的背景交叉淡入。 */
+html:is([data-motion=soft], [data-motion=off], [data-low-end=true]) body::after { transition: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  html[data-motion] body::after { transition: none !important; }
+}
+
+/* 同类事件只占一张卡；两层底片使用阴影，不改变滚动高度。 */
+.wb-notice-card[data-stack=closed] {
+  box-shadow: 0 5px 0 -2px var(--wb-bg-elevated), 0 6px 0 -2px var(--wb-border-strong),
+              0 10px 0 -4px var(--wb-bg-surface), 0 11px 0 -4px var(--wb-border-subtle);
+}
+.wb-notice-card[data-stack=open] { border-color: var(--wb-border-strong); }
+.wb-inbox-stack [aria-expanded=true] svg { rotate: 180deg; }
+@media (prefers-reduced-motion: no-preference) {
+  html:where([data-motion=full], [data-motion=lively]):not([data-low-end=true]) .wb-notice-card {
+    transition: border-color .18s, background-color .18s;
+  }
+  html:where([data-motion=full], [data-motion=lively]):not([data-low-end=true]) .wb-inbox-stack [aria-expanded] svg {
+    transition: rotate .24s var(--wb-ease);
+  }
+}
+
+/* No looping placeholder sweep. Retain the slot while only its contents fade in. */
+@keyframes wb-inbox-ready {
+  from { opacity: .32; }
+  to { opacity: 1; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html:where([data-motion=full], [data-motion=lively]):not([data-low-end=true]) .wb-inbox-ready {
+    animation: wb-inbox-ready .14s ease-out;
+  }
+}
+.wb-inbox-stack nav {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  text-align: center;
+}
+
+/* 弱动效下骨架保留占位，不持续扫光。 */
+html:is([data-motion=soft], [data-motion=off], [data-low-end=true]) [data-inbox-scroll] .wb-skel::after {
+  animation: none;
+}
+
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-motion=lively]:not([data-low-end=true]) .wb-feed-placeholder {
+    min-height: min(62svh, 520px);
+    overflow: clip;
+  }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-feed-placeholder[data-dense=true] > div {
+    display: flex;
+    align-items: center;
+    min-height: 48px;
+    padding-block: 8px;
+  }
+  html[data-motion=lively]:not([data-low-end=true]) .wb-feed-placeholder[data-dense=true] > div > :not(:nth-child(2)) { display: none; }
+}

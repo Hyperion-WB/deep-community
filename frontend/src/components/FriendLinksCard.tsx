@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, Heart, Link2, Plus } from 'lucide-react';
-import { apiClient } from '../api/client';
+import { sharedGet } from '../utils/sharedGet';
+import { fetchBootstrap } from '../utils/bootstrap';
 import type { FriendLink } from '../types';
 
 export interface FriendLinksCardProps {
@@ -74,14 +75,21 @@ export const FriendLinksCard: React.FC<FriendLinksCardProps> = ({ onOpenAll, var
 
   useEffect(() => {
     let alive = true;
-    apiClient
-      .get('/links')
-      .then((res) => {
-        if (alive && Array.isArray(res.data)) setLinks(res.data);
+    const fallback = () =>
+      sharedGet<FriendLink[]>('/links', 60_000).then((data) => {
+        if (alive && Array.isArray(data)) setLinks(data);
+      });
+    // 首屏聚合接口优先；缺字段或失败时回退独立接口
+    fetchBootstrap()
+      .then((boot) => {
+        if (!alive) return;
+        if (Array.isArray(boot.links)) {
+          setLinks(boot.links as FriendLink[]);
+          return;
+        }
+        return fallback();
       })
-      .catch(() => {
-        /* 友链拉取失败时容错处理 */
-      })
+      .catch(fallback)
       .finally(() => {
         if (alive) setLoading(false);
       });

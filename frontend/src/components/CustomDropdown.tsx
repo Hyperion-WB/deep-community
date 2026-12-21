@@ -1,6 +1,10 @@
-import React, { useState, useRef, useEffect, useCallback, useId } from 'react';
+import { usePopupAnchor } from '../hooks/usePopupAnchor';
+import { useMotionProfile } from '../utils/motion';
+import React, { useState, useRef, useEffect, useId } from 'react';
 import { createPortal } from 'react-dom';
-import { motion, AnimatePresence } from 'framer-motion';
+import { AnimatePresence } from 'framer-motion';
+import { PresenceLayer } from './PresenceLayer';
+import { useOverlayEscape } from '../hooks/useDialogA11y';
 import { ChevronDown, Check } from 'lucide-react';
 
 export interface DropdownOption {
@@ -8,10 +12,13 @@ export interface DropdownOption {
   label: string;
   description?: string;
   badge?: string;
+  disabled?: boolean;
 }
 
 interface Props {
   label?: string;
+  name?: string;
+  id?: string;
   value: string | number;
   onChange: (value: any) => void;
   options: DropdownOption[];
@@ -24,15 +31,17 @@ interface Props {
   className?: string;
   /** 追加到触发按钮上的类（写在默认样式之后，可用于局部配色/尺寸覆写） */
   triggerClassName?: string;
+  menuClassName?: string;
+  /** 外部覆盖层若有独立层叠上下文，挂在其不裁剪滚动内容的一层。 */
+  portalContainer?: HTMLElement | null;
   ariaLabel?: string;
   preserveMouseFocus?: boolean;
 }
 
-const MENU_MAX_HEIGHT = 280;
-const VIEWPORT_MARGIN = 8;
-
 export const CustomDropdown: React.FC<Props> = ({
   label,
+  name,
+  id,
   value,
   onChange,
   options,
@@ -44,102 +53,97 @@ export const CustomDropdown: React.FC<Props> = ({
   menuWidth,
   className = '',
   triggerClassName = '',
+  menuClassName = '',
+  portalContainer,
   ariaLabel,
   preserveMouseFocus = false,
 }) => {
   const menuId = useId();
-  const focusOnOpen = useRef(false);
+  const triggerId = id ?? menuId + '-trigger';
+  const focusOnOpen = useRef<number | null>(null);
+  const typed = useRef({ text: '', time: 0 });
+  const motionProfile = useMotionProfile();
   const [open, setOpen] = useState(false);
-  const [menuStyle, setMenuStyle] = useState<{
-    left: number;
-    top: number;
-    width?: number;
-    maxHeight: number;
-    placement: 'bottom' | 'top';
-  } | null>(null);
-
-  const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-
-  const selectedOption = options.find((o) => o.value === value);
-
-  /**
-   * 菜单改为 fixed + portal 渲染：
-   * 此前 absolute 面板会参与文档滚动尺寸计算，展开瞬间可能出现滚动条/布局抖动，
-   * 表现为整页内容横向跳一下。fixed 定位完全不占用文档流，从根上消除。
-   */
-  const updatePosition = useCallback(() => {
-    const trigger = triggerRef.current;
-    if (!trigger) return;
-    const rect = trigger.getBoundingClientRect();
-    const spaceBelow = window.innerHeight - rect.bottom - VIEWPORT_MARGIN;
-    const spaceAbove = rect.top - VIEWPORT_MARGIN;
-    const placement: 'bottom' | 'top' =
-      spaceBelow < 180 && spaceAbove > spaceBelow ? 'top' : 'bottom';
-    const available = placement === 'bottom' ? spaceBelow : spaceAbove;
-    const maxHeight = Math.max(140, Math.min(MENU_MAX_HEIGHT, available - 6));
-
-    const desiredWidth = size === 'md' ? rect.width : 180;
-    let left = align === 'right' ? rect.right - desiredWidth : rect.left;
-    left = Math.min(Math.max(VIEWPORT_MARGIN, left), window.innerWidth - desiredWidth - VIEWPORT_MARGIN);
-
-    setMenuStyle({
-      left,
-      top: placement === 'bottom' ? rect.bottom + 6 : rect.top - 6,
-      width: size === 'md' ? rect.width : undefined,
-      maxHeight,
-      placement,
-    });
-  }, [align, size]);
-
-  // 打开时定位 + 跟随滚动/缩放，避免菜单与触发器脱节
+  const selectedOption = options.find(option => option.value === value);
+  const { menuRef, menuStyle, placed } = usePopupAnchor(triggerRef, open, setOpen, align, size === 'md' && !menuWidth, disabled);
   useEffect(() => {
-    if (!open) return;
-    updatePosition();
-    const handle = () => updatePosition();
-    window.addEventListener('resize', handle);
-    window.addEventListener('scroll', handle, true);
-    return () => {
-      window.removeEventListener('resize', handle);
-      window.removeEventListener('scroll', handle, true);
-    };
-  }, [open, updatePosition]);
-
-  // 点击外部关闭（菜单在 portal 中，不能只看 trigger 容器）
-  useEffect(() => {
-    if (!open) return;
-    const handleClickOutside = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (triggerRef.current?.contains(target)) return;
-      if (menuRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    if (!open) typed.current.text = '';
   }, [open]);
 
-  // Esc 关闭
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [open]);
+  const close = () => {
+    if (!preserveMouseFocus || menuRef.current?.contains(document.activeElement)) {
+      triggerRef.current?.focus({ preventScroll: true });
+    }
+    setOpen(false);
+  };
+  useOverlayEscape(open, close, 400);
 
-  useEffect(() => {
-    if (!open || !menuStyle || !focusOnOpen.current || !menuRef.current) return;
-    focusOnOpen.current = false;
+  const focusItem = (index: number) => {
     const menu = menuRef.current;
-    (menu.querySelector<HTMLElement>('[aria-selected="true"]') ?? menu.querySelector<HTMLElement>('[role="option"]'))?.focus();
-  }, [open, menuStyle]);
+    if (!menu) return;
+    const item = menu.querySelector<HTMLElement>('[data-index="' + index + '"]:not(:disabled)');
+    if (!item) return;
+    item.focus({ preventScroll: true });
+    const top = item.offsetTop;
+    if (top < menu.scrollTop) menu.scrollTop = top;
+    else if (top + item.offsetHeight > menu.scrollTop + menu.clientHeight) menu.scrollTop = top + item.offsetHeight - menu.clientHeight;
+  };
+  React.useLayoutEffect(() => {
+    if (!open || !placed || focusOnOpen.current === null) return;
+    focusItem(focusOnOpen.current);
+    focusOnOpen.current = null;
+  }, [open, placed]);
+
+  const current = options.findIndex(item => item.value === value && !item.disabled);
+  const first = options.findIndex(item => !item.disabled);
+  const handleKey = (event: React.KeyboardEvent) => {
+    if (event.nativeEvent.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key === 'Tab') {
+      if (open) close();
+      return;
+    }
+    if (first < 0) return;
+    let index = event.currentTarget === menuRef.current
+      ? Number((document.activeElement as HTMLElement)?.dataset.index ?? current) : current;
+    const key = event.key;
+    if (key === 'Home') index = first;
+    else if (key === 'End') {
+      index = options.length - 1;
+      while (index > first && options[index].disabled) index--;
+    } else if (key === 'ArrowDown' || key === 'ArrowUp') {
+      const step = key === 'ArrowDown' ? 1 : -1;
+      if (open || index < 0) {
+        if (index < 0 && step < 0) index = options.length;
+        do { index += step; } while (options[index]?.disabled);
+      }
+    } else if (key.length === 1 && key !== ' ') {
+      const now = performance.now();
+      const letter = key.toLocaleLowerCase();
+      const previous = now - typed.current.time < 650 ? typed.current.text : '';
+      const text = previous === letter ? letter : previous + letter;
+      typed.current = { text, time: now };
+      const start = Math.max(0, index + (text.length === 1 ? 1 : 0));
+      index = -1;
+      for (let step = 0; step < options.length; step++) {
+        const i = (start + step) % options.length;
+        if (!options[i].disabled && String(options[i].label).toLocaleLowerCase().startsWith(text)) { index = i; break; }
+      }
+    } else return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!options[index]) return;
+    if (open && menuRef.current) focusItem(index);
+    else {
+      focusOnOpen.current = index;
+      setOpen(true);
+    }
+  };
 
   const triggerSizeClasses = {
-    xs: 'h-7 px-2.5 rounded-capsule text-2xs gap-1.5',
-    sm: 'h-8 px-3 rounded-capsule text-xs gap-2',
-    md: 'w-full px-3.5 py-2.5 rounded-2xl text-xs gap-2',
+    xs: 'px-2.5 rounded-capsule text-2xs gap-1.5',
+    sm: 'px-3 rounded-capsule text-xs gap-2',
+    md: 'w-full px-3.5 rounded-2xl text-xs gap-2',
   }[size];
 
   const itemSizeClasses = {
@@ -150,49 +154,37 @@ export const CustomDropdown: React.FC<Props> = ({
 
   return (
     <div
-      className={`relative select-none ${open ? 'z-50' : 'z-10'} ${
+      className={`wb-select relative min-w-0 max-w-full select-none ${open ? 'z-50' : 'z-10'} ${
         size === 'md' ? 'space-y-1.5 w-full' : 'inline-block'
       } ${className}`}
-      ref={containerRef}
     >
       {label && (
-        <label className="block text-xs font-semibold text-wb-text-secondary">{label}</label>
+        <label htmlFor={triggerId} className="block text-xs font-semibold text-wb-text-secondary">{label}</label>
       )}
+
+      {name && !disabled && selectedOption && !selectedOption.disabled &&
+        <input type="hidden" name={name} value={selectedOption.value} />}
 
       {/* 触发器按钮 (与全站黑白钛金属设计语言对齐) */}
       <button
         ref={triggerRef}
+        id={triggerId}
         type="button"
         disabled={disabled}
         aria-label={ariaLabel || label ? `${ariaLabel || label}：${selectedOption?.label ?? placeholder}` : undefined}
         aria-haspopup="listbox"
+        data-control-size={size}
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
         onMouseDown={(event) => { if (preserveMouseFocus && event.button === 0) event.preventDefault(); }}
         onClick={(event) => {
-          focusOnOpen.current = event.detail === 0;
+          focusOnOpen.current = event.detail === 0 ? (current >= 0 ? current : first) : null;
           setOpen(!open);
         }}
-        onKeyDown={(event) => {
-          if (event.key === 'Tab') setOpen(false);
-          if (open && event.key === 'Escape') {
-            event.preventDefault();
-            event.stopPropagation();
-            setOpen(false);
-          }
-          if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-          event.preventDefault();
-          if (open) {
-            const menu = menuRef.current;
-            (menu?.querySelector<HTMLElement>('[aria-selected="true"]') ?? menu?.querySelector<HTMLElement>('[role="option"]'))?.focus();
-          } else {
-            focusOnOpen.current = true;
-            setOpen(true);
-          }
-        }}
-        className={`flex items-center justify-between border text-left transition-all wb-pressable ${triggerSizeClasses} ${
+        onKeyDown={handleKey}
+        className={`wb-select-trigger flex min-w-0 max-w-full items-center justify-between border text-left transition-colors wb-pressable ${triggerSizeClasses} ${
           open
-            ? 'bg-wb-bg-surface border-wb-text-primary shadow-sm'
+            ? 'bg-[color-mix(in_srgb,var(--wb-bg-surface),var(--wb-brand)_7%)] border-[color-mix(in_srgb,var(--wb-border-strong),var(--wb-brand)_50%)] shadow-sm'
             : 'bg-wb-bg-subtle/90 border-wb-border-subtle hover:border-wb-border-strong text-wb-text-primary'
         } ${disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'} ${triggerClassName}`}
       >
@@ -218,75 +210,67 @@ export const CustomDropdown: React.FC<Props> = ({
       {createPortal(
         <AnimatePresence>
           {open && menuStyle && (
-            <motion.div
+            <PresenceLayer
               ref={menuRef}
               id={menuId}
               role="listbox"
               aria-label={ariaLabel || label || placeholder}
-              onKeyDown={(event) => {
-                if (event.key === 'Escape' || event.key === 'Tab') {
-                  triggerRef.current?.focus();
-                  setOpen(false);
-                  if (event.key === 'Escape') {
-                    event.preventDefault();
-                    event.stopPropagation();
-                  }
-                  return;
-                }
-                if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
-                event.preventDefault();
-                const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="option"]'));
-                const index = items.indexOf(document.activeElement as HTMLElement);
-                const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 :
-                  Math.max(0, Math.min(items.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)));
-                items[next]?.focus();
-              }}
+              onKeyDown={handleKey}
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              transition={{ duration: 0.12, ease: 'easeOut' }}
+              transition={motionProfile.tween(0.12, 0.2)}
+              {...motionProfile.popover(menuStyle.placement === 'top')}
               style={{
                 position: 'fixed',
                 left: menuStyle.left,
                 top: menuStyle.top,
                 width: menuStyle.width,
+                maxWidth: menuStyle.maxWidth,
+                minWidth: Math.min(menuStyle.maxWidth, size === 'md' ? 0 : 140),
                 maxHeight: menuStyle.maxHeight,
-                transform: menuStyle.placement === 'top' ? 'translateY(-100%)' : undefined,
-                zIndex: 130,
+                translate: menuStyle.placement === 'top' ? '0 -100%' : undefined,
+                transformOrigin: 'min(100%, ' + menuStyle.anchorX + 'px) ' + (menuStyle.placement === 'top' ? 'bottom' : 'top'),
+                zIndex: 400,
               }}
-              className={`p-1.5 frost border border-wb-border-strong rounded-2xl shadow-2xl space-y-1 overflow-y-auto wb-scrollbar-thin box-border ${
-                menuWidth || (size === 'md' ? '' : 'min-w-[140px]')
-              }`}
+              className={`wb-select-panel wb-menu-panel bg-wb-bg-surface text-wb-text-primary space-y-1 ${
+                menuWidth || ''
+              } ${menuClassName}`}
             >
-              {options.map((opt) => {
+              {!options.length && <p className="p-2 text-xs text-wb-text-muted" role="status">暂无可选项</p>}
+              {options.map((opt, index) => {
                 const isSelected = opt.value === value;
                 return (
                   <button
                     key={opt.value}
                     type="button"
                     role="option"
+                    data-index={index}
+                    disabled={opt.disabled}
+                    aria-disabled={opt.disabled || undefined}
                     tabIndex={-1}
                     aria-selected={isSelected}
                     onMouseDown={(event) => { if (preserveMouseFocus && event.button === 0) event.preventDefault(); }}
                     onClick={(event) => {
-                      if (document.activeElement === event.currentTarget) triggerRef.current?.focus();
+                      event.stopPropagation();
+                      if (opt.disabled || disabled) return;
+                      close();
                       onChange(opt.value);
-                      setOpen(false);
                     }}
-                    className={`w-full flex items-center justify-between transition-colors text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-wb-brand focus-visible:-outline-offset-2 ${itemSizeClasses} ${
+                    className={`w-full min-w-0 flex items-center justify-between transition-colors text-left disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-wb-brand focus-visible:-outline-offset-2 ${itemSizeClasses} ${
                       isSelected
-                        ? 'bg-wb-text-primary text-wb-bg-page font-semibold'
-                        : 'text-wb-text-primary hover:bg-wb-bg-subtle'
+                        ? 'bg-[color-mix(in_srgb,var(--wb-bg-surface),var(--wb-brand)_16%)] text-wb-text-primary font-semibold ring-1 ring-inset ring-wb-brand/25'
+                        : 'text-wb-text-primary hover:bg-[color-mix(in_srgb,var(--wb-bg-surface),var(--wb-brand)_8%)]'
                     }`}
                   >
-                    <div className="flex flex-col items-start gap-0.5 truncate">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate">{opt.label}</span>
+                    <div className="flex min-w-0 flex-col items-start gap-0.5 whitespace-normal [overflow-wrap:anywhere]">
+                      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+                        <span className="min-w-0">{opt.label}</span>
                         {opt.badge && (
                           <span
                             className={`text-3xs px-1.5 py-0.2 rounded-capsule ${
                               isSelected
-                                ? 'bg-wb-bg-page/20 text-wb-bg-page'
+                                ? 'bg-wb-bg-surface/80 text-wb-text-secondary'
                                 : 'bg-wb-bg-subtle text-wb-text-secondary border border-wb-border-subtle'
                             }`}
                           >
@@ -297,7 +281,7 @@ export const CustomDropdown: React.FC<Props> = ({
                       {opt.description && (
                         <span
                           className={`text-3xs leading-tight ${
-                            isSelected ? 'text-wb-bg-page/70' : 'text-wb-text-muted'
+                            isSelected ? 'text-wb-text-secondary' : 'text-wb-text-muted'
                           }`}
                         >
                           {opt.description}
@@ -305,14 +289,14 @@ export const CustomDropdown: React.FC<Props> = ({
                       )}
                     </div>
 
-                    {isSelected && <Check className="w-3.5 h-3.5 ml-2 flex-shrink-0" />}
+                    {isSelected && <Check className="w-3.5 h-3.5 ml-2 flex-shrink-0 text-wb-brand" />}
                   </button>
                 );
               })}
-            </motion.div>
+            </PresenceLayer>
           )}
         </AnimatePresence>,
-        document.body
+        portalContainer ?? document.body
       )}
     </div>
   );

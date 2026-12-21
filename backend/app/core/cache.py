@@ -5,7 +5,9 @@
 对热点 API (首页、热榜、全站看板、公约公告) 提供毫秒级内存缓存保护
 """
 
+import asyncio
 import json
+from uuid import uuid4
 from typing import Any, Optional
 from app.core.database import get_redis
 
@@ -74,8 +76,84 @@ async def invalidate_cache_pattern(pattern: str) -> int:
     return 0
 
 
+# Keep private/request-specific responses out of this public feed cache.
+# Striped, in-process locks bound memory even if category/tag values are unique.
+_feed_locks = [asyncio.Lock() for _ in range(64)]
+
+
+def feed_lock(key):
+    return _feed_locks[hash(key) % len(_feed_locks)]
+
+
+async def feed_revision(sort_by):
+    redis = get_redis()
+    if redis is None:
+        return None
+    try:
+        keys = ["generation:public-feed"]
+        if sort_by in ("hot", "comments"):
+            keys.append("generation:feed:" + sort_by)
+        revisions = await redis.mget(keys)
+        return ":".join(str(v or 0) for v in revisions)
+    except Exception:
+        return None
+
+
+async def changed_counts(items):
+    """Never mutate cached JSON in place in Redis. Read current counters in one SQL batch."""
+    redis = get_redis()
+    if not redis or not items:
+        return []
+    try:
+        flags = await redis.mget(["changed:counts:" + str(item["id"]) for item in items])
+        return [item["id"] for item, changed in zip(items, flags) if changed]
+    except Exception:
+        return [item["id"] for item in items]
+
+
+async def invalidate_engagement(post_id, *, comment=False, news=False):
+    """No keyspace walks. Only counter ordering, the touched post and dependent stats change."""
+    redis = get_redis()
+    if not redis:
+        return
+    try:
+        version = uuid4().hex
+        if not hasattr(redis, "pipeline"):
+            await redis.set(f"changed:counts:{post_id}", "1", ex=90)
+            await redis.set("generation:feed:hot", version, ex=120)
+            if comment:
+                await redis.set("generation:feed:comments", version, ex=120)
+                await redis.delete("cache:stats:leaderboards:v3")
+            if news:
+                await redis.delete("cache:posts:latest-news:v1")
+            await redis.delete("cache:stats:public:v2", "cache:stats:telemetry:v2")
+            return
+        pipe = redis.pipeline(transaction=False)
+        pipe.set(f"changed:counts:{post_id}", "1", ex=90)
+        pipe.set("generation:feed:hot", version, ex=120)
+        if comment:
+            pipe.set("generation:feed:comments", version, ex=120)
+        if news:
+            pipe.delete("cache:posts:latest-news:v1")
+        await pipe.execute()
+        # Coalesce bursts without extending an expiring key. Older Redis has no EXPIRE LT.
+        stats = ["cache:stats:public:v2", "cache:stats:telemetry:v2"]
+        if comment:
+            stats.append("cache:stats:leaderboards:v3")
+        try:
+            pipe = redis.pipeline(transaction=False)
+            for key in stats:
+                pipe.expire(key, 3, lt=True)
+            await pipe.execute()
+        except Exception:
+            await redis.delete(*stats)
+    except Exception:
+        pass  # Writes have already committed. Fall back to short TTLs during Redis outages.
+
+
 async def invalidate_posts_cache():
-    """帖子变更 (新增、更新、删除、加精、置顶、点赞) 时主动清空帖子流及运行看板缓存"""
+    """Content and visibility changes invalidate immediately, including in-flight old fills."""
+    await set_cached_json("generation:public-feed", uuid4().hex, ttl=120)
     await invalidate_cache_pattern("cache:posts:*")
     await invalidate_cache_pattern("cache:stats:*")
 

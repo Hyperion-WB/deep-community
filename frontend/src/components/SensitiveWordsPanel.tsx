@@ -33,7 +33,13 @@ export const SensitiveWordsPanel: React.FC = () => {
   const [bulkBusy, setBulkBusy] = useState(false);
   const [page, setPage] = useState(1);
   const [keyword, setKeyword] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  const scope = useRef('');
+  const refreshing = useRef(false);
+  const busy = useRef(false);
+  const filterActive = !!keyword.trim();
 
   const [newWord, setNewWord] = useState('');
   const [newCategory, setNewCategory] = useState('general');
@@ -45,22 +51,34 @@ export const SensitiveWordsPanel: React.FC = () => {
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const fetchWords = useCallback(async () => {
+    request.current?.abort();
+    const task = new AbortController();
+    request.current = task;
+    refreshing.current = true;
     setLoading(true);
+    setFailed(false);
     try {
       const res = await apiClient.get('/admin/sensitive-words', {
         params: { page, size: PAGE_SIZE, q: keyword.trim() || undefined },
+        signal: task.signal,
       });
-      setItems(Array.isArray(res.data?.items) ? res.data.items : []);
-      setTotal(Number(res.data?.total) || 0);
-    } catch (err: any) {
-      toast.error(err.response?.data?.detail || '加载敏感词失败');
+      if (task.signal.aborted) return;
+      if (!Array.isArray(res.data?.items) || !Number.isSafeInteger(res.data?.total)) throw new Error('invalid list');
+      setItems(res.data.items);
+      setTotal(res.data.total);
+    } catch {
+      if (!task.signal.aborted) setFailed(true);
     } finally {
-      setLoading(false);
+      if (!task.signal.aborted) {
+        refreshing.current = false;
+        setLoading(false);
+      }
     }
-  }, [page, keyword, toast]);
+  }, [page, keyword]);
 
   useEffect(() => {
-    fetchWords();
+    void fetchWords();
+    return () => request.current?.abort();
   }, [fetchWords]);
 
   const handleAdd = async () => {
@@ -105,6 +123,7 @@ export const SensitiveWordsPanel: React.FC = () => {
   };
 
   const toggleSelectPage = () => {
+    if (allSelected) { setAllSelected(false); setSelectedIds([]); return; }
     const pageIds = items.map((i) => i.id);
     const allOnPage = pageIds.every((id) => selectedIds.includes(id));
     setAllSelected(false);
@@ -112,21 +131,34 @@ export const SensitiveWordsPanel: React.FC = () => {
   };
 
   const selectAllTotal = () => {
+    if (filterActive || failed || loading || bulkBusy) return;
     setAllSelected(true);
     setSelectedIds([]);
   };
 
   const runBulkAction = async (action: 'block' | 'replace' | 'warn') => {
+    if (busy.current || refreshing.current || failed || (allSelected && filterActive)) return;
     if (!allSelected && selectedIds.length === 0) {
       toast.warning('请先选择要处理的词条');
       return;
     }
+    busy.current = true;
     setBulkBusy(true);
+    const originalScope = scope.current;
     try {
+      if (allSelected && !await confirm({
+        title: '修改全站拦截词库',
+        description: `此操作将改变全站 ${total} 条拦截词的处理动作。`,
+        requiredPhrase: '修改全站词库',
+        confirmText: '确认修改',
+        danger: true,
+      })) return;
+      if (scope.current !== originalScope) return;
       const res = await apiClient.post('/admin/sensitive-words/bulk-action', {
         ids: selectedIds,
         action,
         all: allSelected,
+        expected_total: allSelected ? total : undefined,
       });
       toast.success(`已更新 ${res.data?.updated ?? 0} 条`);
       // 先把命中的行就地改掉：即便随后的回读因网络/缓存异常返回旧值，界面也不会“假成功”
@@ -141,31 +173,36 @@ export const SensitiveWordsPanel: React.FC = () => {
     } catch (err: any) {
       toast.error(err.response?.data?.detail || '批量更新失败');
     } finally {
+      busy.current = false;
       setBulkBusy(false);
     }
   };
 
   const runBulkDelete = async () => {
+    if (busy.current || refreshing.current || failed || (allSelected && filterActive)) return;
+    const originalScope = scope.current;
     const count = allSelected ? total : selectedIds.length;
     if (count === 0) {
       toast.warning('请先选择要删除的词条');
       return;
     }
-    const ok = await confirm({
-      title: '批量删除敏感词',
-      description: allSelected
-        ? `将删除全部 ${total} 条敏感词，此操作不可撤销。`
-        : `将删除已选中的 ${selectedIds.length} 条敏感词，此操作不可撤销。`,
-      confirmText: '确定删除',
-      cancelText: '取消',
-      danger: true,
-    });
-    if (!ok) return;
+    busy.current = true;
     setBulkBusy(true);
     try {
+      const ok = await confirm({
+        title: '批量删除敏感词',
+        description: allSelected
+          ? `将删除全部 ${total} 条敏感词，此操作不可撤销。`
+          : `将删除已选中的 ${selectedIds.length} 条敏感词，此操作不可撤销。`,
+        confirmText: '确定删除',
+        cancelText: '取消',
+        danger: true,
+        requiredPhrase: allSelected ? '清空敏感词库' : undefined,
+      });
+      if (!ok || scope.current !== originalScope) return;
       if (allSelected) {
         // 全库删除走独立接口：需要确认词，防止误触
-        const res = await apiClient.post('/admin/sensitive-words/clear-all', { confirm: '清空敏感词库' });
+        const res = await apiClient.post('/admin/sensitive-words/clear-all', { confirm: '清空敏感词库', expected_total: total });
         toast.success(`已清空 ${res.data?.deleted ?? 0} 条`);
       } else {
         const res = await apiClient.post('/admin/sensitive-words/bulk-delete', { ids: selectedIds });
@@ -180,6 +217,7 @@ export const SensitiveWordsPanel: React.FC = () => {
     } catch (err: any) {
       toast.error(err.response?.data?.detail || '批量删除失败');
     } finally {
+      busy.current = false;
       setBulkBusy(false);
     }
   };
@@ -242,7 +280,7 @@ export const SensitiveWordsPanel: React.FC = () => {
             <button
               type="button"
               onClick={fetchWords}
-              className="wb-pressable inline-flex items-center gap-1.5 h-8 px-3 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle text-2xs text-wb-text-secondary hover:text-wb-text-primary"
+              className="wb-control wb-control-sm wb-control-capsule wb-pressable inline-flex items-center gap-1.5 px-3 rounded-capsule bg-wb-bg-subtle border border-wb-border-subtle text-2xs text-wb-text-secondary hover:text-wb-text-primary"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> 刷新
             </button>
@@ -250,7 +288,7 @@ export const SensitiveWordsPanel: React.FC = () => {
               type="button"
               onClick={() => fileRef.current?.click()}
               disabled={importing}
-              className="wb-pressable inline-flex items-center gap-1.5 h-8 px-3 rounded-capsule bg-wb-text-primary text-wb-bg-page text-2xs font-semibold disabled:opacity-50"
+              className="wb-control wb-control-sm wb-control-capsule wb-pressable inline-flex items-center gap-1.5 px-3 rounded-capsule bg-wb-text-primary text-wb-bg-page text-2xs font-semibold disabled:opacity-50"
             >
               <Upload className="w-3.5 h-3.5" /> {importing ? (importPercent === null ? '导入中...' : `导入中 ${importPercent}%`) : '一键导入'}
             </button>
@@ -308,20 +346,29 @@ export const SensitiveWordsPanel: React.FC = () => {
           <input
             value={keyword}
             onChange={(e) => {
+              scope.current = e.target.value;
+              setSelectedIds([]);
+              setAllSelected(false);
+              setLoading(true);
               setKeyword(e.target.value);
               setPage(1);
             }}
             placeholder="搜索词条"
+            disabled={bulkBusy}
             className="w-full h-9 pl-9 pr-3 text-xs bg-wb-bg-subtle border border-wb-border-subtle rounded-xl focus:outline-none focus:border-wb-border-strong text-wb-text-primary"
           />
         </div>
       </div>
 
       <div className="rounded-3xl bg-wb-bg-surface border border-wb-border-subtle shadow-card overflow-hidden">
-        {loading ? (
+        {failed ? (
+          <div role="alert" className="flex items-center justify-center gap-2 p-5 text-xs text-wb-text-primary">
+            读取词库失败 <button type="button" onClick={() => void fetchWords()} className="wb-pressable rounded-capsule border border-wb-border-subtle px-3 py-1.5">重试</button>
+          </div>
+        ) : loading ? (
           <p className="py-10 text-center text-xs text-wb-text-muted">加载中...</p>
         ) : items.length === 0 ? (
-          <p className="py-10 text-center text-xs text-wb-text-muted">词库还是空的，先添加一个试试</p>
+          <p className="py-10 text-center text-xs text-wb-text-muted">{filterActive ? '没有匹配的词条' : '词库还是空的，先添加一个试试'}</p>
         ) : (
           <div className="divide-y divide-wb-border-subtle">
             {/* 批量工具栏 */}
@@ -330,20 +377,20 @@ export const SensitiveWordsPanel: React.FC = () => {
                 <input
                   type="checkbox"
                   className="w-3.5 h-3.5 accent-current cursor-pointer"
-                  checked={items.length > 0 && items.every((i) => selectedIds.includes(i.id))}
+                  checked={allSelected || (items.length > 0 && items.every((i) => selectedIds.includes(i.id)))}
                   onChange={toggleSelectPage}
                   title="选择当前页"
                 />
                 <span>
                   {allSelected ? `已选全部 ${total} 条` : `已选 ${selectedIds.length} 条`}
                 </span>
-                {!allSelected && (
+                {!allSelected && !filterActive && (
                   <button
                     type="button"
                     onClick={selectAllTotal}
                     className="px-2 py-0.5 rounded-capsule border border-wb-border-strong text-2xs font-semibold hover:bg-wb-bg-subtle"
                   >
-                    选择全部 {total} 条
+                    选择全站词库 {total} 条
                   </button>
                 )}
                 {(selectedIds.length > 0 || allSelected) && (

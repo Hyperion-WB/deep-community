@@ -15,6 +15,9 @@ class Poll(Base):
     is_multiple = Column(Boolean, nullable=False, default=False)
     max_choices = Column(SmallInteger, nullable=False, default=1)
     expires_at = Column(DateTime(timezone=True), nullable=False)
+    # Only newly-created unpublished ballots carry this marker. Null means never restart.
+    pending_days = Column(SmallInteger, nullable=True)
+    opens_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     post = relationship("Post", back_populates="poll")

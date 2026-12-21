@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import Base, get_db
+from app.core.cache import get_cached_json, set_cached_json
 from app.models.chat import GroupMember, GroupRoom
 from app.models.user import User
 from app.routers.deps import get_current_active_user
@@ -55,7 +56,7 @@ class DrawGuessBoard(Base):
 
 
 class BoardInput(BaseModel):
-    duration_seconds: Literal[30, 60, 90, 120, 180, 300] = 120
+    duration_seconds: int = Field(default=120, ge=10, le=3600)
     category: Literal["everyday", "nature", "adventure"] | None = None
     answer: str | None = Field(default=None, max_length=8)
     hint: str | None = Field(default=None, max_length=30)
@@ -67,7 +68,7 @@ class RoundInput(BaseModel):
 
 class NextInput(RoundInput):
     role: Literal["drawer", "guesser"] = "guesser"
-    duration_seconds: Literal[30, 60, 90, 120, 180, 300] | None = None
+    duration_seconds: int | None = Field(default=None, ge=10, le=3600)
     category: Literal["everyday", "nature", "adventure"] | None = None
     answer: str | None = Field(default=None, max_length=8)
     hint: str | None = Field(default=None, max_length=30)
@@ -159,6 +160,7 @@ async def _view(db: AsyncSession, board: DrawGuessBoard, member: GroupMember) ->
     mask = answer[:revealed] + "＿" * max(0, len(answer) - revealed)
     return {
         "board_id": board.id, "round_id": state.get("round_id", str(board.id)),
+        "participant_count": len(names),
         "round_no": int(state.get("round_no", 1)),
         "status": "finished" if reason else "drawing",
         "drawer_id": drawer, "drawer_name": names.get(drawer) or "群成员",
@@ -185,11 +187,33 @@ async def _view(db: AsyncSession, board: DrawGuessBoard, member: GroupMember) ->
     }
 
 
-async def _save(db: AsyncSession, board: DrawGuessBoard, member: GroupMember, state: dict) -> dict:
+async def _save(
+    db: AsyncSession, board: DrawGuessBoard, member: GroupMember, state: dict, *, update_kind: str = "state"
+) -> dict:
     board.state = state
     await db.flush()
     result = await _view(db, board, member)
     await db.commit()
+    # 画布/回合变化后立刻通过群 WS 推一条轻量事件，观众收到后只刷新自己打开的画板，
+    # 不再依赖每秒轮询；推送失败不影响笔触落库。
+    try:
+        from app.routers.chat import push_group_event
+        is_public = (await db.execute(
+            select(GroupRoom.is_public).where(GroupRoom.id == board.room_id)
+        )).scalar_one_or_none()
+        await push_group_event(db, board.room_id, bool(is_public), {
+            "type": "draw_update",
+            "room_id": str(board.room_id),
+            "board_id": str(board.id),
+            "round_id": result["round_id"],
+            "participant_count": len(state["names"]),
+            "update_kind": update_kind,
+            "canvas_version": state.get("canvas_version"),
+            "status": "finished" if state.get("ended_reason") else "drawing",
+            "actor_id": str(member.user_id),
+        })
+    except Exception:
+        pass
     return result
 
 
@@ -239,6 +263,11 @@ async def _play_user(db: AsyncSession, member: GroupMember) -> User:
 
 @router.get("/boards")
 async def list_boards(room_id: UUID, member: GroupMember = Depends(_viewer), db: AsyncSession = Depends(get_db)):
+    # 画猜面板会每秒轮询列表；2 秒缓存能把同一群多个观众/多标签页的查询合并掉
+    cache_key = f"cache:draw:boards:{room_id}"
+    cached = await get_cached_json(cache_key)
+    if cached is not None:
+        return cached
     now = _now()
     query = select(
         DrawGuessBoard.id, DrawGuessBoard.ends_at,
@@ -249,12 +278,14 @@ async def list_boards(room_id: UUID, member: GroupMember = Depends(_viewer), db:
     boards = []
     for board_id, ends_at, names, reason, drawer_id in rows:
         boards.append({
-            "board_id": board_id, "drawer_name": names.get(str(drawer_id)) or "群成员",
+            "board_id": str(board_id), "drawer_name": names.get(str(drawer_id)) or "群成员",
             "status": "finished" if reason or ends_at <= now else "drawing",
             "participant_count": len(names), "ends_at": ends_at,
         })
     boards.sort(key=lambda board: board["status"] != "drawing")
-    return {"boards": boards}
+    payload = {"boards": boards}
+    await set_cached_json(cache_key, payload, ttl=2)
+    return payload
 
 
 @router.post("/boards")
@@ -298,7 +329,7 @@ async def start(
         "winner_id": None, "ended_reason": None, "attempts": {}, "guesses": [],
         "round_id": str(uuid4()), "round_no": 1, "duration_seconds": payload.duration_seconds,
         "category": payload.category, "guessed": [], "hint_revealed": 0, "hint_requests": [],
-    })
+    }, update_kind="created")
 
 
 @router.get("/boards/{board_id}/state")
@@ -318,7 +349,7 @@ async def join(room_id: UUID, board_id: UUID, member: GroupMember = Depends(_vie
         raise HTTPException(409, "该画板人数已满，请选择其他画板")
     user = await _play_user(db, member)
     state["names"] = {**state["names"], viewer: _name(user)}
-    return await _save(db, board, member, state)
+    return await _save(db, board, member, state, update_kind="join")
 
 
 def _canvas(board: DrawGuessBoard, state: dict, member: GroupMember, version: int):
@@ -340,7 +371,7 @@ async def stroke(room_id: UUID, board_id: UUID, payload: StrokeInput, member: Gr
         "points": [{"x": round(p.x, 5), "y": round(p.y, 5)} for p in payload.points],
     }]
     state["point_count"] = count
-    return await _save(db, board, member, state)
+    return await _save(db, board, member, state, update_kind="canvas")
 
 
 @router.post("/boards/{board_id}/clear")
@@ -348,7 +379,7 @@ async def clear(room_id: UUID, board_id: UUID, payload: CanvasInput, member: Gro
     board, state, _ = await _live(db, room_id, board_id, payload.round_id)
     _canvas(board, state, member, payload.canvas_version)
     state.update(canvas_version=state["canvas_version"] + 1, strokes=[], point_count=0)
-    return await _save(db, board, member, state)
+    return await _save(db, board, member, state, update_kind="canvas")
 
 
 @router.post("/boards/{board_id}/undo")
@@ -362,7 +393,7 @@ async def undo(room_id: UUID, board_id: UUID, payload: CanvasInput, member: Grou
         state["strokes"] = strokes
         state["point_count"] = max(0, int(state.get("point_count", 0)) - len(removed.get("points", [])))
         state["canvas_version"] = int(state.get("canvas_version", 0)) + 1
-    return await _save(db, board, member, state)
+    return await _save(db, board, member, state, update_kind="canvas")
 
 
 @router.post("/boards/{board_id}/hint-request")

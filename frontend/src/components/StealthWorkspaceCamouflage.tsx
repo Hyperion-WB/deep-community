@@ -1,3 +1,6 @@
+import { motionScroll } from '../utils/motion';
+import { MessageActions } from './MessageActions';
+import { createPortal } from 'react-dom';
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import {
   Code2,
@@ -18,12 +21,18 @@ import {
   Smile,
   Wrench,
   Loader2,
+  Maximize2,
+  Minimize2,
   ArrowUp,
   Reply,
   AtSign,
   Undo2,
 } from 'lucide-react';
-import { GroupActivitiesModal, FortuneOverlay } from './GroupActivities';
+import { GroupActivitiesModal } from './GroupActivities';
+import { isChatUpload } from '../utils/chatUpload';
+import { CardStyle } from './Postcard';
+import { ChatLinkCard } from './ChatLinkCard';
+import { renderPlainTextLinks } from './ExternalLinkModal';
 import { EMOJI_CATEGORIES } from './EmojiPicker';
 import { SafeImage } from './SafeImage';
 import { apiClient } from '../api/client';
@@ -40,82 +49,30 @@ const camouflageMedia = (content: string) => content.replace(MEDIA_TOKEN_RE, (_t
   mediaLabel(markdownUrl || uploadUrl),
 );
 
-const StealthImage = ({ url, eager }: { url: string; eager?: boolean }) => {
-  const sticker = isSticker(url);
-  return <SafeImage src={url} alt={sticker ? '表情包' : '图片'} loading={eager ? 'eager' : undefined}
-    className={`block max-w-full rounded object-contain object-left ${sticker ? 'h-24 w-24' : 'h-36 w-56'}`}
-    fallback={<span>{mediaLabel(url)}加载失败</span>} />;
-};
-
-const StealthImagePreview = ({ url }: { url: string }) => {
-  const previewRef = useRef<HTMLSpanElement>(null);
-  const [hovered, setHovered] = useState(false);
-  const [focused, setFocused] = useState(false);
-  const [activated, setActivated] = useState<boolean | null>(null);
-  const expanded = activated ?? (hovered || focused);
-
-  useLayoutEffect(() => {
-    if (expanded) previewRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [expanded]);
-
-  return (
-    <span ref={previewRef} className="inline-flex max-w-full flex-col items-start align-top"
-      onPointerEnter={(event) => { if (event.pointerType === 'mouse') setHovered(true); }}
-      onPointerLeave={(event) => {
-        if (event.pointerType !== 'mouse') return;
-        setHovered(false);
-        if (!focused) setActivated(null);
-      }}>
-      <button type="button" aria-expanded={expanded}
-        className="cursor-pointer rounded text-inherit focus-visible:outline focus-visible:outline-1"
-        onFocus={(event) => setFocused(event.currentTarget.matches(':focus-visible'))}
-        onBlur={() => { setFocused(false); setActivated(null); }}
-        onClick={(event) => { event.stopPropagation(); setActivated(!expanded); }}>
-        {mediaLabel(url)}
-      </button>
-      {expanded && <StealthImage url={url} eager />}
-    </span>
-  );
-};
-
-/** 结构化消息（骰子/签到/接龙/投票/求签）在伪装层里转成人话，不再暴露 JSON */
-const KIND_LABEL: Record<string, string> = {
-  dice: '🎲 掷了骰子',
-  checkin: '✅ 每日签到',
-  chain: '🀄 成语接龙',
-  feihua: '🏮 飞花令',
-  poll: '📊 群投票',
-  fortune: '🔮 每日求签',
-};
-const summarizeStructured = (content: string): string | null => {
-  const t = (content || '').trim();
-  if (!t.startsWith('{')) return null;
-  try {
-    const o = JSON.parse(t);
-    if (typeof o?.text === 'string' && o.text.trim()) return o.text;
-    if (typeof o?.points === 'number') return `🎲 掷出 ${o.points} 点`;
-    if (typeof o?.word === 'string' && o.word) return `🀄 ${o.user ? `${o.user} ` : ''}接「${o.word}」`;
-    if (typeof o?.kind === 'string') return KIND_LABEL[o.kind] || '📎 结构化消息';
-    return '📎 结构化消息';
-  } catch {
-    return null;
-  }
-};
+const renderLinks = (text: string) => renderPlainTextLinks(text, value => value, undefined, url => <ChatLinkCard url={url} />);
 
 interface StealthStickerItem {
   id: string;
   url: string;
+  thumb_url?: string;
   name?: string;
 }
 
+interface StealthOfficialSeries {
+  id: string;
+  name: string;
+  items: StealthStickerItem[];
+}
+
 export interface StealthMessageItem {
+  sending?: 'sending' | 'failed';
+  sendError?: string;
   id: string;
   senderName: string;
   content: string;
   timeStr: string;
   isMe: boolean;
-  /** 原始消息类型（text / dice / checkin / chain / poll / fortune …） */
-  msgType?: string;
+  renderCard?: (open: (kind: 'chain' | 'feihua' | 'poll') => void) => React.ReactNode;
   recalled?: boolean;
   reply?: { id?: string | null; sender: string; snippet: string };
 }
@@ -138,13 +95,13 @@ interface Props {
   messages: StealthMessageItem[];
   inputText: string;
   onInputChange: (value: string | ((previous: string) => string)) => void;
+  onViewImage: (url: string) => void;
   onSendMessage: () => void;
   onSendSticker: (url: string) => void;
   pendingImageUrl: string | null;
   isUploadingImage: boolean;
   uploadPercent: number;
   onRemoveImage: () => void;
-  isSending: boolean;
   onClose: () => void;
   /** 使用当前会话的图片暂存上传链路 */
   onUploadImage?: (file: File) => void | Promise<void>;
@@ -153,6 +110,8 @@ interface Props {
   /** 消息操作：引用回复 / 撤回 / @ 提及 */
   onReply?: (msg: StealthMessageItem) => void;
   onCancelReply?: () => void;
+  onRetrySend?: (id: string) => void;
+  onCancelSend?: (id: string) => void;
   replyTo?: { sender: string; snippet: string } | null;
   onRecall?: (msgId: string) => void;
   groups: StealthConversationItem[];
@@ -167,12 +126,46 @@ interface Props {
   groupRoomId?: string;
   canManageGroup?: boolean;
   groupToast?: any;
-  onDrawFortune?: () => Promise<any>;
+  onOpenFortune?: (messageId?: string) => void;
   /** 把投票结果发送到群聊 */
   onShareToGroup?: (text: string) => void;
 }
 
-export const StealthWorkspaceCamouflage: React.FC<Props> = ({
+// A fixed element inside a filtered or transformed chat route may only cover that route.
+// Mount next to the site shell, and keep the hidden shell out of the focus order.
+export const StealthWorkspaceCamouflage: React.FC<Props> = (props) => {
+  const previousFocus = useRef(document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  useLayoutEffect(() => {
+    const root = document.getElementById('root');
+    const restoreFocus = previousFocus.current;
+    const previousVisibility = root?.style.visibility ?? '';
+    const previouslyInert = root?.inert ?? false;
+    const previousBodyOverflow = document.body.style.overflow;
+    const previousScrollbarGutter = document.documentElement.style.scrollbarGutter;
+    document.documentElement.style.scrollbarGutter = 'auto';
+    if (root) {
+      root.inert = true;
+      root.style.visibility = 'hidden';
+    }
+    document.body.style.overflow = 'hidden';
+    return () => {
+      if (root) {
+        root.style.visibility = previousVisibility;
+        root.inert = previouslyInert;
+      }
+      document.body.style.overflow = previousBodyOverflow;
+      document.documentElement.style.scrollbarGutter = previousScrollbarGutter;
+      if (restoreFocus && root?.contains(restoreFocus)) {
+        requestAnimationFrame(() => {
+          if (restoreFocus.isConnected && !root.inert) restoreFocus.focus({ preventScroll: true });
+        });
+      }
+    };
+  }, []);
+  return createPortal(<WorkspaceContent {...props} />, document.body);
+};
+
+const WorkspaceContent: React.FC<Props> = ({
   theme,
   onThemeChange,
   activeTitle,
@@ -182,18 +175,19 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
   messages,
   inputText,
   onInputChange: setInputText,
+  onViewImage,
   onSendMessage,
   onSendSticker,
   pendingImageUrl,
   isUploadingImage,
   uploadPercent,
   onRemoveImage,
-  isSending,
   onClose,
   onUploadImage,
   onToolAction,
   onReply,
   onCancelReply,
+  onRetrySend, onCancelSend,
   replyTo,
   onRecall,
   groups,
@@ -203,13 +197,13 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
   groupRoomId,
   canManageGroup,
   groupToast,
-  onDrawFortune,
+  onOpenFortune,
   onShareToGroup,
   onLoadMoreHistory,
   hasMoreHistory,
   loadingHistory,
 }) => {
-  const canSend = Boolean(activeConvId && (inputText.trim() || pendingImageUrl) && !isUploadingImage && !isSending);
+  const canSend = Boolean(activeConvId && (inputText.trim() || pendingImageUrl) && !isUploadingImage);
   const [showImages, setShowImages] = useState(() => {
     try { return localStorage.getItem(SHOW_IMAGES_KEY) === 'true'; } catch { return false; }
   });
@@ -217,18 +211,54 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
     try { localStorage.setItem(SHOW_IMAGES_KEY, String(showImages)); } catch { /* ignore */ }
   }, [showImages]);
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [viewportFullscreen, setViewportFullscreen] = useState(() => Boolean(document.fullscreenElement));
+  const [fullscreenError, setFullscreenError] = useState(false);
+  const ownsFullscreen = useRef(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    const sync = () => {
+      const fullscreen = Boolean(document.fullscreenElement);
+      if (!fullscreen) ownsFullscreen.current = false;
+      setViewportFullscreen(fullscreen);
+    };
+    document.addEventListener('fullscreenchange', sync);
+    return () => {
+      mounted.current = false;
+      document.removeEventListener('fullscreenchange', sync);
+      if (ownsFullscreen.current && document.fullscreenElement === document.documentElement) {
+        void document.exitFullscreen().catch(() => {});
+      }
+      ownsFullscreen.current = false;
+    };
+  }, []);
+  const toggleViewportFullscreen = async () => {
+    setFullscreenError(false);
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else {
+        // Explicit tap only. The HTML root also keeps portaled chat dialogs visible.
+        await document.documentElement.requestFullscreen();
+        if (mounted.current) ownsFullscreen.current = true;
+        else if (document.fullscreenElement === document.documentElement) await document.exitFullscreen();
+      }
+    } catch {
+      if (mounted.current) setFullscreenError(true);
+    }
+  };
   const switcherHovered = useRef(false);
   const [showEmoji, setShowEmoji] = useState(false);
-  const [emojiTab, setEmojiTab] = useState<'emoji' | 'sticker'>('emoji');
+  const [emojiTab, setEmojiTab] = useState<'emoji' | 'sticker' | 'official'>('emoji');
   const [stickers, setStickers] = useState<StealthStickerItem[]>([]);
   const [stickersLoading, setStickersLoading] = useState(false);
+  const [officialSeries, setOfficialSeries] = useState<StealthOfficialSeries[]>([]);
+  const [officialLoading, setOfficialLoading] = useState(false);
   const [showTools, setShowTools] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
   // 点击消息弹出操作菜单（回复 / @ / 撤回）
   const [opsFor, setOpsFor] = useState<{ msg: StealthMessageItem; x: number; y: number } | null>(null);
   // 群活动面板嵌入伪装层，保证不退出伪装
-  const [activePanel, setActivePanel] = useState<'chain' | 'poll' | 'fortune' | 'feihua' | null>(null);
-  const [fortuneData, setFortuneData] = useState<any>(null);
+  const [activePanel, setActivePanel] = useState<'chain' | 'poll' | 'feihua' | 'undercover' | 'draw' | null>(null);
 
   // 伪装层内 Ctrl+V 粘贴图片：与真实聊天共用同一条上传链路
   useEffect(() => {
@@ -253,6 +283,16 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
   const scrollRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
   const [awayFromBottom, setAwayFromBottom] = useState(false);
+  const [finding, setFinding] = useState(false);
+  const [query, setQuery] = useState('');
+  const [matchCount, setMatchCount] = useState('');
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [sender, setSender] = useState('');
+  const currentMatch = useRef<string | null>(null);
+  const findInput = useRef<HTMLInputElement>(null);
+  const spreadsheet = theme === 'excel';
+  const editor = theme === 'vscode' || theme === 'idea';
+  const rows = spreadsheet && sender ? messages.filter(m => m.senderName === sender) : messages;
   const [highlightedMessage, setHighlightedMessage] = useState<string | null>(null);
 
   useEffect(() => {
@@ -267,14 +307,42 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
       groupToast?.info('这条消息在更早的记录里，可通过「历史」继续加载');
       return;
     }
-    row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    row.scrollIntoView({ block: 'center', behavior: motionScroll() });
     setHighlightedMessage(id);
   };
+  // Search the rendered text so hidden payloads and recalled messages stay out of results.
+  function findRow(direction: number, value = query) {
+    const needle = value.trim().toLowerCase();
+    const elements = Array.from(scrollRef.current?.querySelectorAll<HTMLElement>('[data-message-id]') ?? []);
+    const matches = editor && /^:\d+$/.test(needle)
+      ? elements.filter(row => row.dataset.line === needle.slice(1))
+      : elements.filter(row => (row.textContent || '').toLowerCase().includes(needle));
+    if (!matches.length) { setMatchCount('0 / 0'); return; }
+    const previous = matches.findIndex(row => row.dataset.messageId === currentMatch.current);
+    const index = previous < 0 ? (direction > 0 ? 0 : matches.length - 1)
+      : (previous + direction + matches.length) % matches.length;
+    const id = matches[index].dataset.messageId!;
+    currentMatch.current = id;
+    jumpToReply(id);
+    setMatchCount(`${index + 1} / ${matches.length}`);
+  }
+
+  function showFind(value = '') {
+    setFinding(true);
+    setQuery(value);
+    setMatchCount('');
+    currentMatch.current = null;
+    requestAnimationFrame(() => findInput.current?.focus());
+  }
+
   const historyAnchorRef = useRef<{ id: string; offset: number } | null>(null);
   const firstMessageId = messages[0]?.id;
   const lastMessageId = messages[messages.length - 1]?.id;
 
   useLayoutEffect(() => {
+    setFinding(false);
+    setSender('');
+    currentMatch.current = null;
     historyAnchorRef.current = null;
     atBottomRef.current = true;
     setAwayFromBottom(false);
@@ -337,10 +405,36 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
     return () => { alive = false; };
   }, [showEmoji, emojiTab]);
 
+  // 「官方表情」：与聊天面板共用同一份官方表情目录
+  useEffect(() => {
+    if (!showEmoji || emojiTab !== 'official') return;
+    let alive = true;
+    setOfficialLoading(true);
+    apiClient.get('/stickers/official')
+      .then((r) => {
+        if (!alive) return;
+        setOfficialSeries(Array.isArray(r.data?.series) ? r.data.series : []);
+      })
+      .catch(() => { if (alive) setOfficialSeries([]); })
+      .finally(() => { if (alive) setOfficialLoading(false); });
+    return () => { alive = false; };
+  }, [showEmoji, emojiTab]);
+
   // 监听键盘快捷键 (Alt+1~6 切换皮肤，Esc 退出)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
+      const key = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && (key === 'f' || (editor && key === 'g'))) {
+        e.preventDefault();
+        showFind(key === 'g' ? ':' : '');
+        return;
+      }
       if (e.key === 'Escape') {
+        if (document.fullscreenElement) return; // The browser handles exiting native fullscreen first.
+        if (finding) { setFinding(false); return; }
+        if (activePanel) { setActivePanel(null); return; }
+        if (showTools || showEmoji) { setShowTools(false); setShowEmoji(false); return; }
         onClose();
         return;
       }
@@ -356,11 +450,25 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onThemeChange, onClose]);
+  }, [onThemeChange, onClose, editor, finding, activePanel, showTools, showEmoji]);
 
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
     if (canSend) onSendMessage();
+  };
+
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const handleComposerKey = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault();
+      const field = event.currentTarget;
+      const { selectionStart, selectionEnd } = field;
+      setInputText(inputText.slice(0, selectionStart) + '\n' + inputText.slice(selectionEnd));
+      requestAnimationFrame(() => field.setSelectionRange(selectionStart + 1, selectionStart + 1));
+    } else if (!event.shiftKey && !window.matchMedia('(pointer: coarse)').matches) {
+      handleSubmit(event);
+    }
   };
 
   const renderMediaText = (content: string) => {
@@ -371,24 +479,31 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
       const trailingDots = uploadUrl?.match(/^[^?#]*?(\.+)$/)?.[1].length ?? 0;
       const url = markdownUrl || token.slice(0, token.length - trailingDots);
       const start = match.index;
-      parts.push(content.slice(cursor, start));
-      if (markdownUrl || UPLOAD_IMAGE_RE.test(url.split(/[?#]/, 1)[0])) {
+      parts.push(<React.Fragment key={cursor}>{renderLinks(content.slice(cursor, start))}</React.Fragment>);
+      if (uploadUrl && !isChatUpload(url)) {
+        parts.push(<React.Fragment key={`external-${start}`}>{renderLinks(url)}</React.Fragment>);
+      } else if (markdownUrl || UPLOAD_IMAGE_RE.test(url.split(/[?#]/, 1)[0])) {
         const key = `${start}:${url}`;
-        parts.push(showImages ? <StealthImage key={key} url={url} /> : <StealthImagePreview key={key} url={url} />);
+        parts.push(<button type="button" key={key} className="max-w-full cursor-zoom-in hover:underline"
+          onClick={event => { event.stopPropagation(); onViewImage(url); }}>
+          {showImages ? <SafeImage src={url} alt={mediaLabel(url)} className={isSticker(url)
+            ? 'block size-24 object-contain' : 'block h-36 w-56 max-w-full rounded object-contain'}
+            fallback={<span>{mediaLabel(url)}加载失败</span>} /> : mediaLabel(url)}
+        </button>);
       } else {
         parts.push(mediaLabel(url));
       }
       cursor = start + (markdownUrl ? token.length : url.length);
     }
-    parts.push(content.slice(cursor));
+    parts.push(<React.Fragment key={cursor}>{renderLinks(content.slice(cursor))}</React.Fragment>);
     return parts;
   };
 
   const renderMessageContent = (m: StealthMessageItem) => {
     if (m.recalled) return <span className="opacity-60">该消息已撤回</span>;
-    const summary = m.msgType && m.msgType !== 'text' ? summarizeStructured(m.content) : null;
     const openOps = (e: React.MouseEvent) => {
       e.stopPropagation();
+      if (m.sending) return;
       const r = e.currentTarget.getBoundingClientRect();
       setOpsFor({
         msg: m,
@@ -398,7 +513,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
     };
     const replyId = m.reply?.id;
     return (
-      <div className={`min-h-[1em] whitespace-pre-wrap break-words cursor-pointer ${summary ? 'italic opacity-80' : ''} ${highlightedMessage === m.id ? 'rounded ring-2 ring-inset ring-amber-500' : ''}`}
+      <div className={`min-h-[1em] whitespace-pre-wrap break-words cursor-pointer ${highlightedMessage === m.id ? 'rounded ring-2 ring-inset ring-amber-500' : ''}`}
         onClick={openOps} onContextMenu={(e) => { e.preventDefault(); openOps(e); }}>
         {m.reply && (replyId ? (
           <button type="button" className="block max-w-full truncate text-left text-xs opacity-70 hover:underline"
@@ -406,7 +521,12 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
             {m.reply.sender} · {camouflageMedia(m.reply.snippet)}
           </button>
         ) : <span className="block text-xs opacity-60">{m.reply.sender} · {camouflageMedia(m.reply.snippet)}</span>)}
-        {renderMediaText(summary || m.content)}
+        <CardStyle.Provider value={theme}>
+          {m.renderCard ? m.renderCard(setActivePanel) : renderMediaText(m.content)}
+        </CardStyle.Provider>
+        {m.sending === 'sending' && <span className="mt-1 block size-3 rounded-full border border-current border-r-transparent motion-safe:animate-spin" role="status" aria-label="发送中" />}
+        {m.sending === 'failed' && <MessageActions isMe active sending="failed" sendError={m.sendError}
+          onReply={() => {}} onRetry={() => onRetrySend?.(m.id)} onCancelSend={() => onCancelSend?.(m.id)} /> }
       </div>
     );
   };
@@ -445,7 +565,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
         <button
           type="button"
           onClick={() => fileRef.current?.click()}
-          disabled={isUploadingImage || isSending || !activeConvId || !onUploadImage}
+          disabled={isUploadingImage || !activeConvId || !onUploadImage}
           title="添加待发图片"
           className={btnBase}
         >
@@ -453,7 +573,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
           <span className="text-3xs">{isUploadingImage ? `上传 ${uploadPercent}%` : '图片'}</span>
         </button>
         {pendingImageUrl && (
-          <button type="button" onClick={onRemoveImage} disabled={isSending} className={btnBase} aria-label="移除待发送图片">
+          <button type="button" onClick={onRemoveImage} className={btnBase} aria-label="移除待发送图片">
             {mediaLabel(pendingImageUrl)} <span aria-hidden="true">×</span>
           </button>
         )}
@@ -532,34 +652,62 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
                     </div>
                   ))}
                 </div>
-              ) : stickersLoading ? (
-                <div className={`py-6 flex items-center justify-center gap-1.5 text-3xs ${subCls}`}>
-                  <Loader2 className="w-3 h-3 animate-spin" /> 加载中…
-                </div>
-              ) : stickers.length === 0 ? (
-                <div className={`py-6 text-center text-3xs space-y-1 ${subCls}`}>
-                  <Smile className="w-5 h-5 mx-auto opacity-50" />
-                  <p>还没有收藏表情</p>
-                  <p className="text-[9px] opacity-80">可在聊天表情面板「我的表情」里上传</p>
-                </div>
+              ) : emojiTab === 'sticker' ? (
+                stickersLoading ? (
+                  <div className={`py-6 flex items-center justify-center gap-1.5 text-3xs ${subCls}`}>
+                    <Loader2 className="w-3 h-3 animate-spin" /> 加载中…
+                  </div>
+                ) : stickers.length === 0 ? (
+                  <div className={`py-6 text-center text-3xs space-y-1 ${subCls}`}>
+                    <Smile className="w-5 h-5 mx-auto opacity-50" />
+                    <p>还没有收藏表情</p>
+                    <p className="text-[9px] opacity-80">可在聊天表情面板「我的表情」里上传</p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-5 gap-1">
+                    {stickers.map((item, index) => (
+                      <button key={item.id} type="button" title={item.name || `我的表情 ${index + 1}`}
+                        disabled={!activeConvId || isUploadingImage}
+                        onClick={() => { onSendSticker(item.url); setShowEmoji(false); }}
+                        className={`aspect-square rounded p-1 flex items-center justify-center ${hoverCls}`}>
+                        <SafeImage src={item.thumb_url || item.url} fallbackSrc={item.url} alt="" loading="lazy" className="max-h-full max-w-full object-contain" />
+                      </button>
+                    ))}
+                  </div>
+                )
               ) : (
-                <div className="grid grid-cols-3 gap-1">
-                  {stickers.map((item, index) => (
-                    <button key={item.id} type="button" title="发送这个表情"
-                      disabled={!activeConvId || isSending || isUploadingImage}
-                      onClick={() => { onSendSticker(item.url); setShowEmoji(false); }}
-                      className={`truncate rounded px-1 py-2 text-3xs ${hoverCls}`}>
-                      {item.name || `表情 ${index + 1}`}
-                    </button>
-                  ))}
-                </div>
+                officialLoading ? (
+                  <div className={`py-6 flex items-center justify-center gap-1.5 text-3xs ${subCls}`}>
+                    <Loader2 className="w-3 h-3 animate-spin" /> 加载中…
+                  </div>
+                ) : officialSeries.length === 0 ? (
+                  <div className={`py-6 text-center text-3xs ${subCls}`}>暂无官方表情</div>
+                ) : (
+                  <div className="space-y-2">
+                    {officialSeries.filter((series) => series.items.length > 0).map((series) => (
+                      <div key={series.id} className="space-y-1">
+                        <p className={`text-[9px] font-semibold ${subCls}`}>{series.name}</p>
+                        <div className="grid grid-cols-5 gap-1">
+                          {series.items.map((item) => (
+                            <button key={item.id} type="button" title="发送这个官方表情"
+                              disabled={!activeConvId || isUploadingImage}
+                              onClick={() => { onSendSticker(item.url); setShowEmoji(false); }}
+                              className={`aspect-square rounded p-1 flex items-center justify-center ${hoverCls}`}>
+                              <SafeImage src={item.thumb_url || item.url} fallbackSrc={item.url} alt="" loading="lazy" className="max-h-full max-w-full object-contain" />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )
               )}
             </div>
           </div>
         )}
 
         {showTools && (
-          <div className={`${panelCls} w-48 p-1 text-3xs`}>
+          <div className={`${panelCls} w-48 max-h-[60dvh] overflow-y-auto p-1 text-3xs`}>
             <div className={`px-2 py-1 font-semibold border-b ${dark ? 'text-zinc-400 border-white/10' : 'text-zinc-500 border-zinc-200'}`}>
               群互动工具
             </div>
@@ -584,28 +732,30 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
                 onClick={() => { setShowTools(false); onOpenGroupAction(key as 'members' | 'levels' | 'checkinCfg'); }}>{label}</button>
             ))}
             {[
+              { key: 'draw', label: '你画我猜', hint: '面板内' },
+              { key: 'lunch', label: '今天吃什么', hint: '午餐转盘' },
               { key: 'dice', label: '掷骰子', hint: '直接发送' },
               { key: 'checkin', label: '发签到语', hint: '直接发送' },
               { key: 'chain', label: '成语接龙', hint: '面板内' },
               { key: 'feihua', label: '飞花令', hint: '面板内' },
+              { key: 'undercover', label: '谁是卧底', hint: '面板内' },
               { key: 'fortune', label: '每日求签', hint: '面板内' },
               { key: 'poll', label: '群投票', hint: '面板内' },
             ].map((item) => (
               <button
                 key={item.key}
                 type="button"
-                onClick={async () => {
+                onClick={() => {
                   setShowTools(false);
-                  if (item.key === 'dice' || item.key === 'checkin') {
+                  if (item.key === 'dice' || item.key === 'checkin' || item.key === 'lunch') {
                     onToolAction?.(item.key);
                     return;
                   }
                   if (item.key === 'fortune') {
-                    const data = await onDrawFortune?.();
-                    if (data) { setFortuneData(data); setActivePanel('fortune'); }
+                    onOpenFortune?.();
                     return;
                   }
-                  setActivePanel(item.key as 'chain' | 'poll' | 'feihua');
+                  setActivePanel(item.key as 'chain' | 'poll' | 'feihua' | 'undercover' | 'draw');
                 }}
                 className={`w-full flex items-center justify-between px-2 py-1.5 rounded text-left cursor-pointer ${hoverCls}`}
               >
@@ -622,6 +772,20 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
   // 浮动摸鱼切换控制条 (右上角极简小药丸)
   const renderFloatingSwitcher = () => (
     <>
+    {finding && <form role="search" onSubmit={event => { event.preventDefault(); findRow(1); }}
+      className={`absolute right-3 top-10 z-[90] flex max-w-[95vw] items-center gap-2 rounded border p-2 text-xs shadow-lg ${editor || theme === 'ppt'
+        ? 'border-zinc-600 bg-zinc-800 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-800'}`}>
+      <input ref={findInput} type="text" aria-label="查找已加载内容" value={query} className="min-w-0 bg-transparent px-1"
+        placeholder={editor ? 'Find or :line' : '查找已加载内容'}
+        onChange={event => { setQuery(event.target.value); currentMatch.current = null; setMatchCount(''); }}
+        onKeyDown={event => {
+          if (event.key === 'Enter' && event.shiftKey) { event.preventDefault(); findRow(-1); }
+        }} />
+      <span role="status" className="whitespace-nowrap">{matchCount}</span>
+      <button type="button" aria-label="上一处" onClick={() => findRow(-1)}>↑</button>
+      <button type="submit" aria-label="下一处">↓</button>
+      <button type="button" aria-label="关闭查找" onClick={() => setFinding(false)}>×</button>
+    </form>}
     <div className="absolute top-0 right-0 z-[80] min-w-[48px] min-h-[32px]"
       onPointerEnter={(event) => {
         if (event.pointerType !== 'mouse') return;
@@ -668,6 +832,13 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
           <span>{item.label}</span>
         </button>
       ))}
+      <button type="button" title="Ctrl+F" className="px-2 py-1" onClick={() => { setSwitcherOpen(false); showFind(); }}>查找</button>
+      {document.fullscreenEnabled && <button type="button" aria-pressed={viewportFullscreen}
+        className="flex items-center gap-1 rounded px-2 py-1 hover:bg-white/10" onClick={() => void toggleViewportFullscreen()}>
+        {viewportFullscreen ? <Minimize2 aria-hidden="true" className="h-3 w-3" /> : <Maximize2 aria-hidden="true" className="h-3 w-3" />}
+        {viewportFullscreen ? '退出浏览器全屏' : '浏览器全屏'}
+      </button>}
+      {fullscreenError && <span role="status" className="px-2 text-amber-200">此窗口暂不能进入浏览器全屏</span>}
       <button type="button" aria-pressed={showImages} onClick={() => setShowImages((value) => !value)}
         className={`px-2 py-1 rounded ${showImages ? 'bg-blue-600 text-white' : 'hover:bg-white/10'}`}>
         直接显示图片
@@ -703,7 +874,15 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
       >
         {onReply && (
           <button type="button" title="引用回复"
-            onClick={() => { onReply(opsFor.msg); setOpsFor(null); }}
+            onClick={() => {
+              onReply(opsFor.msg);
+              setOpsFor(null);
+              requestAnimationFrame(() => {
+                const field = composerRef.current;
+                field?.focus({ preventScroll: true });
+                if (field) field.setSelectionRange(field.value.length, field.value.length);
+              });
+            }}
             className="flex items-center gap-1 px-1.5 py-1 rounded hover:bg-white/15 cursor-pointer">
             <Reply className="w-3 h-3" /> 回复
           </button>
@@ -723,7 +902,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
       </div>
     )}
 
-    {(activePanel === 'chain' || activePanel === 'poll' || activePanel === 'feihua') && groupRoomId && (
+    {activePanel && groupRoomId && (
       <GroupActivitiesModal
         roomId={groupRoomId}
         kind={activePanel}
@@ -736,13 +915,6 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
       />
     )}
 
-    {activePanel === 'fortune' && (
-      <FortuneOverlay
-        data={fortuneData}
-        onClose={() => { setActivePanel(null); setFortuneData(null); }}
-        embedded
-      />
-    )}
 
 
     </>
@@ -753,7 +925,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
   // ==========================================
   if (theme === 'vscode') {
     return (
-      <div className="fixed inset-0 z-[110] bg-[#1e1e1e] text-[#d4d4d4] font-mono flex flex-col select-none text-xs">
+      <div data-stealth-workspace className="fixed inset-0 z-[110] bg-[#1e1e1e] text-[#d4d4d4] font-mono flex flex-col select-none text-xs">
         {renderFloatingSwitcher()}
 
         {/* 顶部标题栏 */}
@@ -773,7 +945,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
           {/* 左侧活动栏 (Activity Bar) */}
           <div className="w-12 bg-[#333333] flex flex-col items-center py-2 space-y-4 text-zinc-400 shrink-0 border-r border-[#252526]">
             <span title="Explorer (Ctrl+Shift+E)"><Folder className="w-5 h-5 text-white cursor-pointer" /></span>
-            <span title="Search (Ctrl+Shift+F)"><Search className="w-5 h-5 hover:text-white cursor-pointer" /></span>
+            <button type="button" title="Search (Ctrl+Shift+F)" onClick={() => showFind()}><Search className="w-5 h-5 hover:text-white" /></button>
             <span title="Source Control"><GitBranch className="w-5 h-5 hover:text-white cursor-pointer" /></span>
             <span title="Run and Debug"><Play className="w-5 h-5 hover:text-white cursor-pointer" /></span>
             <span title="Settings" className="mt-auto"><Settings className="w-5 h-5 hover:text-white cursor-pointer" /></span>
@@ -830,12 +1002,12 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
             </div>
 
             {/* 代码正文行 (消息格式化为代码注释与函数) */}
-            <div ref={scrollRef} onScroll={trackScroll} className="flex-1 p-3 overflow-y-auto space-y-1 font-mono text-xs select-text">
+            <div ref={scrollRef} onScroll={trackScroll} className="flex-1 min-w-0 p-3 overflow-y-auto space-y-1 font-mono text-xs select-text">
               <div className="text-zinc-600">// ========================================================</div>
               <div className="text-zinc-600">// Module: {activeTitle} · Auto-generated session log</div>
               <div className="text-zinc-600">// ========================================================</div>
               {messages.map((m, idx) => (
-                <div key={m.id} data-message-id={m.id} className="flex items-start gap-3 hover:bg-[#262626] py-0.5 px-1 rounded">
+                <div key={m.id} data-message-id={m.id} data-line={idx + 1} className="flex items-start gap-3 hover:bg-[#262626] py-0.5 px-1 rounded">
                   <span className="w-8 text-right text-zinc-600 shrink-0 select-none">{idx + 1}</span>
                   <div className="flex-1">
                     <span className="text-[#6a9955]">// [{m.timeStr}] </span>
@@ -862,12 +1034,15 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
               </div>
               <form onSubmit={handleSubmit} className="flex-1 flex items-center gap-2 pt-2">
                 <span className="text-emerald-400 shrink-0">user@dev-machine:~/cloud (feat/sync)$</span>
-                <input
-                  type="text"
+                <textarea
+                  ref={composerRef}
+                  rows={1}
+                  enterKeyHint="enter"
+                  onKeyDown={handleComposerKey}
                   value={inputText}
                   onChange={(e) => setInputText(e.target.value)}
-                  placeholder="Type message and press Enter (伪装为终端命令输入并发送)..."
-                  className="flex-1 bg-transparent border-0 outline-none text-zinc-200 text-xs font-mono placeholder:text-zinc-600"
+                  placeholder="Run command…"
+                  className="min-w-0 resize-none flex-1 bg-transparent border-0 outline-none text-zinc-200 text-xs font-mono placeholder:text-zinc-600"
                   autoFocus
                 />
                 {renderComposerExtras('dark', 'up')}
@@ -891,7 +1066,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
             <span>0 Errors, 0 Warnings</span>
           </div>
           <div className="flex items-center gap-3">
-            <span>Ln {messages.length + 1}, Col 24</span>
+            <button type="button" title="Go to Line (Ctrl+G)" onClick={() => showFind(':')}>Ln {messages.length + 1}, Col {inputText.length + 1}</button>
             <span>UTF-8</span>
             <span>TypeScript</span>
             <span>Prettier</span>
@@ -906,7 +1081,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
   // ==========================================
   if (theme === 'idea') {
     return (
-      <div className="fixed inset-0 z-[110] bg-[#2b2d30] text-[#bcbec4] font-mono flex flex-col select-none text-xs">
+      <div data-stealth-workspace className="fixed inset-0 z-[110] bg-[#2b2d30] text-[#bcbec4] font-mono flex flex-col select-none text-xs">
         {renderFloatingSwitcher()}
 
         {/* IDEA 顶部主菜单 */}
@@ -916,7 +1091,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
             <span>File</span>
             <span>Edit</span>
             <span>View</span>
-            <span>Navigate</span>
+            <button type="button" title="Go to Line (Ctrl+G)" onClick={() => showFind(':')}>Navigate</button>
             <span>Code</span>
             <span>Refactor</span>
             <span>Build</span>
@@ -967,12 +1142,12 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
               <span className="text-amber-400 font-bold">kt</span>
               <span>{activeTitle.replace(/\s+/g, '')}Controller.kt</span>
             </div>
-            <div ref={scrollRef} onScroll={trackScroll} className="flex-1 p-3 overflow-y-auto space-y-1 font-mono text-xs select-text">
+            <div ref={scrollRef} onScroll={trackScroll} className="flex-1 min-w-0 p-3 overflow-y-auto space-y-1 font-mono text-xs select-text">
               <div className="text-purple-400">package com.enterprise.cloud.controller</div>
               <div className="text-zinc-500">/** Thread Session: {activeTitle} */</div>
               <div className="text-blue-400">class {activeTitle.replace(/\s+/g, '')}Controller &#123;</div>
               {messages.map((m, idx) => (
-                <div key={m.id} data-message-id={m.id} className="flex items-start gap-3 hover:bg-[#2a2b2d] py-0.5 px-2 rounded">
+                <div key={m.id} data-message-id={m.id} data-line={idx + 10} className="flex items-start gap-3 hover:bg-[#2a2b2d] py-0.5 px-2 rounded">
                   <span className="w-8 text-right text-zinc-600 select-none">{idx + 10}</span>
                   <div>
                     <span className="text-zinc-500">// {m.timeStr} </span>
@@ -994,12 +1169,15 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
               </div>
               <form onSubmit={handleSubmit} className="flex-1 flex items-center gap-2 pt-2">
                 <span className="text-blue-400">&gt; console.input:</span>
-                <input
-                  type="text"
+                <textarea
+                  ref={composerRef}
+                  rows={1}
+                  enterKeyHint="enter"
+                  onKeyDown={handleComposerKey}
                   value={inputText}
                   onChange={(e) => setInputText(e.target.value)}
-                  placeholder="Enter message and press Enter..."
-                  className="flex-1 bg-transparent border-0 outline-none text-zinc-200 text-xs font-mono"
+                  placeholder="Evaluate expression…"
+                  className="min-w-0 resize-none flex-1 bg-transparent border-0 outline-none text-zinc-200 text-xs font-mono"
                   autoFocus
                 />
                 {renderComposerExtras('dark', 'up')}
@@ -1022,7 +1200,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
   // ==========================================
   if (theme === 'feishu') {
     return (
-      <div className="fixed inset-0 z-[110] bg-[#f5f6f7] dark:bg-[#1a1a1a] text-[#1f2329] dark:text-[#ebebeb] flex select-none text-xs">
+      <div data-stealth-workspace className="fixed inset-0 z-[110] bg-[#f5f6f7] dark:bg-[#1a1a1a] text-[#1f2329] dark:text-[#ebebeb] flex select-none text-xs">
         {renderFloatingSwitcher()}
 
         {/* 左侧飞书全局功能侧边栏 */}
@@ -1031,8 +1209,8 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
             飞
           </div>
           <span title="消息"><Building2 className="w-5 h-5 text-white cursor-pointer" /></span>
-          <span title="云文档"><FileText className="w-5 h-5 hover:text-white cursor-pointer" /></span>
-          <span title="多维表格"><FileSpreadsheet className="w-5 h-5 hover:text-white cursor-pointer" /></span>
+          <button type="button" title="云文档" onClick={() => onThemeChange('word')}><FileText className="w-5 h-5 hover:text-white" /></button>
+          <button type="button" title="多维表格" onClick={() => onThemeChange('excel')}><FileSpreadsheet className="w-5 h-5 hover:text-white" /></button>
           <span title="日历"><Calendar className="w-5 h-5 hover:text-white cursor-pointer" /></span>
         </div>
 
@@ -1040,12 +1218,14 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
         <div className="w-64 bg-white dark:bg-[#202124] border-r border-[#dee0e3] dark:border-zinc-800 flex flex-col shrink-0">
           <div className="p-3 border-b border-[#dee0e3] dark:border-zinc-800 flex items-center justify-between">
             <span className="font-bold text-sm">工作消息</span>
-            <span className="text-3xs text-blue-600 bg-blue-50 dark:bg-blue-900/30 px-1.5 py-0.5 rounded">
-              企业微信互通
-            </span>
+            <button type="button" aria-pressed={unreadOnly} onClick={() => setUnreadOnly(!unreadOnly)}
+              className="text-3xs text-blue-600 bg-blue-50 dark:bg-blue-900/30 px-1.5 py-0.5 rounded">
+              {unreadOnly ? '全部会话' : '只看未读'}
+            </button>
           </div>
           <div className="p-2 space-y-1 overflow-y-auto flex-1">
-            {conversations.map((c) => (
+            {unreadOnly && !conversations.some(c => c.unreadCount) && <p className="p-3 text-zinc-500">暂无未读消息</p>}
+            {conversations.filter(c => !unreadOnly || c.unreadCount).map((c) => (
               <div
                 key={c.id}
                 onClick={() => onSelectConversation?.(c.id, Boolean(c.isGroup))}
@@ -1108,12 +1288,15 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
           {/* 底部飞书富文本输入框 */}
           <div className="p-3 border-t border-[#dee0e3] dark:border-zinc-800 bg-[#f9fafb] dark:bg-[#202124]">
             <form onSubmit={handleSubmit} className="space-y-2">
-              <input
-                type="text"
+              <textarea
+                ref={composerRef}
+                rows={1}
+                enterKeyHint="enter"
+                onKeyDown={handleComposerKey}
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
-                placeholder="发送给协同同事（Enter 发送，Shift+Enter 换行）..."
-                className="w-full px-3 py-2 text-xs bg-white dark:bg-zinc-900 border border-zinc-300 dark:border-zinc-700 rounded-lg outline-none focus:border-blue-500"
+                placeholder="输入消息…"
+                className="min-w-0 resize-none w-full px-3 py-2 text-xs bg-white dark:bg-zinc-900 border border-zinc-300 dark:border-zinc-700 rounded-lg outline-none focus:border-blue-500"
                 autoFocus
               />
               <div className="flex items-center justify-between gap-2 text-3xs text-zinc-400">
@@ -1140,7 +1323,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
   // ==========================================
   if (theme === 'excel') {
     return (
-      <div className="fixed inset-0 z-[110] bg-white text-zinc-800 font-sans flex flex-col select-none text-xs">
+      <div data-stealth-workspace className="fixed inset-0 z-[110] bg-white text-zinc-800 font-sans flex flex-col select-none text-xs">
         {renderFloatingSwitcher()}
 
         {/* Excel 绿色顶栏 */}
@@ -1158,7 +1341,9 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
           <span>插入</span>
           <span>页面布局</span>
           <span>公式</span>
-          <span>数据</span>
+          <CustomDropdown ariaLabel="按负责人筛选" size="xs" className="max-w-40" value={sender}
+            onChange={value => { setSender(value); setMatchCount(''); }}
+            options={[{ value: '', label: '全部负责人' }, ...Array.from(new Set(messages.map(m => m.senderName)), name => ({ value: name, label: name }))]} />
           <span>审阅</span>
           <span>视图</span>
         </div>
@@ -1166,16 +1351,19 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
         {/* Excel 公式编辑栏 (作为核心输入框！) */}
         <div className="h-9 bg-white border-b border-zinc-300 flex items-center px-3 gap-2">
           <span className="font-mono font-bold text-zinc-500 px-2 py-0.5 border border-zinc-300 bg-zinc-50 rounded text-3xs">
-            B{messages.length + 2}
+            E{rows.length + 1}
           </span>
           <span className="font-serif italic font-bold text-zinc-400">fx</span>
           <form onSubmit={handleSubmit} className="flex-1 flex items-center gap-2">
-            <input
-              type="text"
+            <textarea
+              ref={composerRef}
+              rows={1}
+              enterKeyHint="enter"
+              onKeyDown={handleComposerKey}
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
-              placeholder="=CONCATENATE(单元格数据录入，按 Enter 自动上报至聊天并写入单元格)..."
-              className="flex-1 text-xs border border-zinc-300 rounded px-2 py-1 outline-none font-mono focus:border-[#107c41]"
+              placeholder="输入数值或公式…"
+              className="min-w-0 resize-none flex-1 text-xs border border-zinc-300 rounded px-2 py-1 outline-none font-mono focus:border-[#107c41]"
               autoFocus
             />
             {renderComposerExtras('light', 'down')}
@@ -1191,7 +1379,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
         {/* 电子表格数据矩阵 */}
         <div ref={scrollRef} onScroll={trackScroll} className="flex-1 overflow-auto bg-white">
           <table className="w-full border-collapse text-3xs font-mono">
-            <thead>
+            <thead className="sticky top-0 z-10">
               <tr className="bg-[#f3f2f1] text-zinc-600 text-center border-b border-zinc-300">
                 <th className="w-10 border-r border-zinc-300 py-1"></th>
                 <th className="w-20 border-r border-zinc-300 py-1">A (序号)</th>
@@ -1202,7 +1390,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
               </tr>
             </thead>
             <tbody>
-              {messages.map((m, idx) => (
+              {rows.map((m, idx) => (
                 <tr key={m.id} data-message-id={m.id} className="border-b border-zinc-200 hover:bg-emerald-50/40">
                   <td className="bg-[#f3f2f1] text-center text-zinc-500 border-r border-zinc-300 py-1 select-none">
                     {idx + 1}
@@ -1223,7 +1411,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
               {/* 当前正在输入的空白待录入行 */}
               <tr className="bg-emerald-50/20 border-b border-zinc-200">
                 <td className="bg-[#f3f2f1] text-center text-zinc-500 border-r border-zinc-300 py-1">
-                  {messages.length + 1}
+                  {rows.length + 1}
                 </td>
                 <td className="text-center border-r border-zinc-200 py-1 text-zinc-400">PENDING</td>
                 <td className="text-center border-r border-zinc-200 py-1 text-zinc-400">NOW</td>
@@ -1250,7 +1438,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
               </button>
             ))}
           </nav>
-          <span className="shrink-0">计数={messages.length}</span>
+          <span className="shrink-0">计数={rows.length} / {messages.length}</span>
         </div>
       </div>
     );
@@ -1261,7 +1449,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
   // ==========================================
   if (theme === 'word') {
     return (
-      <div className="fixed inset-0 z-[110] bg-[#f3f2f1] text-zinc-900 font-serif flex flex-col select-none text-xs">
+      <div data-stealth-workspace className="fixed inset-0 z-[110] bg-[#f3f2f1] text-zinc-900 font-serif flex flex-col select-none text-xs">
         {renderFloatingSwitcher()}
 
         {/* Word 蓝色顶栏 */}
@@ -1275,7 +1463,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
 
         {/* Word 标尺与主文档页面 (仿 A4 白纸) */}
         <div ref={scrollRef} onScroll={trackScroll} className="flex-1 overflow-auto p-6 flex justify-center bg-[#eae9e8]">
-          <div className="w-[800px] min-h-[900px] bg-white shadow-2xl p-12 border border-zinc-300 flex flex-col justify-between">
+          <div className="w-[800px] h-fit min-h-[900px] bg-white shadow-2xl p-12 border border-zinc-300 flex flex-col justify-between">
             <div className="space-y-6">
               <div className="text-center border-b pb-4 border-zinc-300">
                 <h1 className="text-xl font-bold font-sans text-zinc-800">
@@ -1307,12 +1495,15 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
 
             {/* Word 底部追加批注输入框 */}
             <form onSubmit={handleSubmit} className="pt-6 border-t border-zinc-200 mt-6 flex gap-2 font-sans">
-              <input
-                type="text"
+              <textarea
+                ref={composerRef}
+                rows={1}
+                enterKeyHint="enter"
+                onKeyDown={handleComposerKey}
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
-                placeholder="在文档末尾追加修订批注并同步到消息群（Enter 发送）..."
-                className="flex-1 px-3 py-2 text-xs border border-zinc-300 rounded outline-none focus:border-blue-600"
+                placeholder="添加批注…"
+                className="min-w-0 resize-none flex-1 px-3 py-2 text-xs border border-zinc-300 rounded outline-none focus:border-blue-600"
                 autoFocus
               />
               {renderComposerExtras('light', 'up')}
@@ -1328,7 +1519,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
 
         {/* Word 底部页码状态栏 */}
         <div className="h-6 bg-white border-t border-zinc-300 flex items-center justify-between px-4 text-3xs text-zinc-500 font-sans">
-          <span>第 1 页，共 4 页 · {messages.length * 35} 字</span>
+          <span>{messages.length} 条批注 · {messages.reduce((sum, m) => sum + (m.recalled || m.renderCard ? 0 : camouflageMedia(m.content).replace(/\s/g, '').length), 0)} 个正文字符</span>
           <span>中文(中国) · 批注模式</span>
         </div>
       </div>
@@ -1340,7 +1531,7 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
   // ==========================================
   if (theme === 'ppt') {
     return (
-      <div className="fixed inset-0 z-[110] bg-[#1e1e1e] text-white font-sans flex flex-col select-none text-xs">
+      <div data-stealth-workspace className="fixed inset-0 z-[110] bg-[#1e1e1e] text-white font-sans flex flex-col select-none text-xs">
         {renderFloatingSwitcher()}
 
         {/* PPT 橙色顶栏 */}
@@ -1385,7 +1576,11 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
           <div className="w-96 bg-[#1f1f1f] rounded-xl border border-zinc-700 p-4 flex flex-col justify-between">
             <div className="space-y-2 border-b border-zinc-700 pb-2 flex items-center justify-between">
               <span className="font-bold text-xs text-orange-400">演讲者备忘录与团队提词 (Notes)</span>
-              <span className="text-3xs text-zinc-400">{messages.length} 条备忘</span>
+              <div className="flex gap-2 text-3xs text-zinc-400">
+                <button type="button" aria-label="上一条备注" onClick={() => findRow(-1, '')}>↑</button>
+                {messages.length} 条备忘
+                <button type="button" aria-label="下一条备注" onClick={() => findRow(1, '')}>↓</button>
+              </div>
             </div>
 
             {/* 备注流 */}
@@ -1404,12 +1599,15 @@ export const StealthWorkspaceCamouflage: React.FC<Props> = ({
 
             {/* 演讲者实时提词输入框 */}
             <form onSubmit={handleSubmit} className="pt-2 border-t border-zinc-700 flex gap-2">
-              <input
-                type="text"
+              <textarea
+                ref={composerRef}
+                rows={1}
+                enterKeyHint="enter"
+                onKeyDown={handleComposerKey}
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
-                placeholder="录入演讲提词与协同意见（Enter 发送）..."
-                className="flex-1 px-3 py-1.5 text-xs bg-zinc-800 border border-zinc-600 rounded text-zinc-100 outline-none focus:border-orange-500"
+                placeholder="添加演讲者备注…"
+                className="min-w-0 resize-none flex-1 px-3 py-1.5 text-xs bg-zinc-800 border border-zinc-600 rounded text-zinc-100 outline-none focus:border-orange-500"
                 autoFocus
               />
               {renderComposerExtras('dark', 'up')}

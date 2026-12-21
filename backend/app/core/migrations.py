@@ -861,7 +861,8 @@ MIGRATIONS: list[tuple[str, list[str]]] = [
                   '这里是全站的美食分享帖：晒出你今天吃的饭，也可以看看别人在吃什么。',
                   '<p>这里是全站的美食分享帖：晒出你今天吃的饭，也可以看看别人在吃什么。</p>',
                   'markdown', 'food_topic', 'published', 'open', TRUE, FALSE, 0, 0, 0, 0, now(), now()
-           WHERE NOT EXISTS (SELECT 1 FROM posts WHERE post_type = 'food_topic');""",
+           WHERE EXISTS (SELECT 1 FROM users WHERE role = 'super_admin')
+             AND NOT EXISTS (SELECT 1 FROM posts WHERE post_type = 'food_topic');""",
     ]),
     # 卡片评论点赞
     ("20261123_food_comment_likes", [
@@ -874,6 +875,294 @@ MIGRATIONS: list[tuple[str, list[str]]] = [
     ("20261128_qr_login", [
         "CREATE TABLE IF NOT EXISTS qr_login_sessions (id VARCHAR(64) PRIMARY KEY, scan_hash VARCHAR(64) NOT NULL UNIQUE, exchange_hash VARCHAR(64) NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'pending', user_id UUID REFERENCES users(id) ON DELETE CASCADE, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), expires_at TIMESTAMPTZ NOT NULL);",
         "CREATE INDEX IF NOT EXISTS ix_qr_login_sessions_expiry ON qr_login_sessions(expires_at);",
+    ]),
+    ("20261203_checkin_task_rewards", [
+        """CREATE TABLE IF NOT EXISTS checkin_task_wallets (
+            user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            points INTEGER NOT NULL DEFAULT 0 CHECK (points >= 0),
+            cards INTEGER NOT NULL DEFAULT 0 CHECK (cards >= 0)
+        );""",
+        """CREATE TABLE IF NOT EXISTS checkin_task_credits (
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            task_day DATE NOT NULL,
+            task_code VARCHAR(16) NOT NULL,
+            points SMALLINT NOT NULL CHECK (points > 0),
+            PRIMARY KEY (user_id, task_day, task_code)
+        );""",
+        """CREATE TABLE IF NOT EXISTS checkin_card_redemptions (
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            request_id UUID NOT NULL,
+            points SMALLINT NOT NULL CHECK (points > 0),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (user_id, request_id)
+        );""",
+        "ALTER TABLE checkin_makeups ADD COLUMN IF NOT EXISTS used_reward_card BOOLEAN NOT NULL DEFAULT FALSE;",
+        """WITH today AS (
+            SELECT (now() AT TIME ZONE 'Asia/Shanghai')::date AS day,
+                   date_trunc('day', now(), 'Asia/Shanghai') AS since
+        ), completed AS (
+            SELECT c.user_id, d.day, 'checkin' AS code, 2 AS points
+            FROM checkins c CROSS JOIN today d
+            WHERE c.checkin_date = d.day AND NOT EXISTS (
+                SELECT 1 FROM checkin_makeups m WHERE m.user_id = c.user_id AND m.target_date = d.day
+            )
+            UNION
+            SELECT l.user_id, d.day, 'like', 1
+            FROM likes l JOIN posts p ON l.target_id = p.id CROSS JOIN today d
+            WHERE l.target_type = 'post' AND l.created_at >= d.since
+              AND p.status = 'published' AND p.author_id <> l.user_id
+            UNION
+            SELECT c.author_id, d.day, 'comment', 2
+            FROM comments c JOIN posts p ON c.post_id = p.id CROSS JOIN today d
+            WHERE c.created_at >= d.since AND c.status = 'visible' AND p.status = 'published'
+              AND p.author_id <> c.author_id
+            UNION
+            SELECT p.author_id, d.day, 'post', 3 FROM posts p CROSS JOIN today d
+            WHERE p.first_published_at >= d.since AND p.status = 'published' AND p.post_type <> 'news'
+        ), earned AS (
+            INSERT INTO checkin_task_credits (user_id, task_day, task_code, points)
+            SELECT user_id, day, code, points FROM completed
+            ON CONFLICT (user_id, task_day, task_code) DO NOTHING
+            RETURNING user_id, points
+        )
+        INSERT INTO checkin_task_wallets (user_id, points)
+        SELECT user_id, SUM(points)::integer FROM earned GROUP BY user_id
+        ON CONFLICT (user_id) DO UPDATE
+        SET points = checkin_task_wallets.points + EXCLUDED.points;""",
+    ]),
+    ("20261203_group_games_and_ai_replies", [
+        """CREATE TABLE IF NOT EXISTS group_undercover_games (
+            room_id UUID PRIMARY KEY REFERENCES group_rooms(id) ON DELETE CASCADE,
+            state JSONB NOT NULL
+        );""",
+        """CREATE TABLE IF NOT EXISTS ai_comment_replies (
+            post_id UUID NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            source_id UUID REFERENCES comments(id) ON DELETE SET NULL,
+            reply_id UUID REFERENCES comments(id) ON DELETE SET NULL,
+            state VARCHAR(12) NOT NULL DEFAULT 'queued',
+            attempts SMALLINT NOT NULL DEFAULT 0,
+            available_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (post_id, user_id)
+        );""",
+        """CREATE INDEX IF NOT EXISTS ix_ai_comment_replies_ready
+           ON ai_comment_replies (available_at) WHERE state IN ('queued', 'working');""",
+        """CREATE TABLE IF NOT EXISTS undercover_word_uses (
+            word VARCHAR(100) PRIMARY KEY,
+            used_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );""",
+    ]),
+    ("20261204_undercover_sessions_and_words", [
+        """CREATE TABLE IF NOT EXISTS group_undercover_sessions (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            room_id UUID NOT NULL REFERENCES group_rooms(id) ON DELETE CASCADE,
+            state JSONB NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );""",
+        "CREATE INDEX IF NOT EXISTS ix_undercover_sessions_room_created ON group_undercover_sessions(room_id, created_at DESC);",
+        """CREATE TABLE IF NOT EXISTS undercover_word_uses (
+            word VARCHAR(100) PRIMARY KEY,
+            used_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );""",
+    ]),
+    ("20261207_undercover_deadlines", [
+        "CREATE INDEX IF NOT EXISTS ix_undercover_sessions_deadline ON group_undercover_sessions (((state->>'deadline')::bigint));",
+    ]),
+    ("20261207_feedback_columns", [
+        "ALTER TABLE feedback_categories ADD COLUMN IF NOT EXISTS owner_id UUID REFERENCES users(id) ON DELETE SET NULL;",
+        "ALTER TABLE feedback_categories ADD COLUMN IF NOT EXISTS priority VARCHAR(8) NOT NULL DEFAULT 'medium';",
+        "ALTER TABLE feedbacks ADD COLUMN IF NOT EXISTS priority VARCHAR(8);",
+        "ALTER TABLE feedbacks ADD COLUMN IF NOT EXISTS duplicate_of UUID REFERENCES feedbacks(id) ON DELETE SET NULL;",
+        "CREATE INDEX IF NOT EXISTS ix_feedbacks_duplicate_of ON feedbacks(duplicate_of);",
+        """CREATE TABLE IF NOT EXISTS feedback_comments (
+            id UUID PRIMARY KEY, feedback_id UUID NOT NULL REFERENCES feedbacks(id) ON DELETE CASCADE,
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            content TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL
+        );""",
+        "CREATE INDEX IF NOT EXISTS ix_feedback_comments_feedback_id ON feedback_comments(feedback_id);",
+        "UPDATE feedback_categories SET active = FALSE WHERE parent_type = 'feature' AND name <> 'other';",
+        """INSERT INTO feedback_categories(parent_type, name, sort, active)
+            VALUES ('feature', 'other', 0, TRUE)
+            ON CONFLICT (parent_type, name) DO UPDATE SET active = TRUE;""",
+        """UPDATE feedbacks SET category = 'other',
+            status = CASE status WHEN 'accepted' THEN 'under_consideration' WHEN 'declined' THEN 'cancelled' ELSE status END
+            WHERE feedback_type = 'feature';""",
+    ]),
+    ("20261207_equipped_medals", [
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS equipped_medals JSONB;",
+        """WITH legacy AS (
+            SELECT u.id, COALESCE((
+                SELECT jsonb_agg(choices.medal ORDER BY choices.slot)
+                FROM (
+                    SELECT 1 AS slot, jsonb_build_object('code', d.code, 'name', d.name, 'icon', d.icon)
+                        || CASE WHEN d.code LIKE 'festival_%'
+                            THEN jsonb_build_object('day', (now() AT TIME ZONE 'Asia/Shanghai')::date::text)
+                            ELSE '{}'::jsonb END AS medal
+                    FROM achievement_defs d
+                    LEFT JOIN user_achievements a ON a.code = d.code AND a.user_id = u.id AND a.revoked_at IS NULL
+                    WHERE d.name = u.equipped_title AND d.active
+                      AND (a.id IS NOT NULL OR (u.role = 'super_admin' AND d.hidden))
+                      AND (
+                          (d.code NOT LIKE 'festival_%')
+                          OR (a.unlocked_at AT TIME ZONE 'Asia/Shanghai')::date = (now() AT TIME ZONE 'Asia/Shanghai')::date
+                      )
+                    ORDER BY d.tier DESC, d.code LIMIT 1
+                ) choices
+            ), '[]'::jsonb) || CASE
+                WHEN p.state->'badge' IN ('1'::jsonb, '2'::jsonb, '3'::jsonb, '4'::jsonb, '5'::jsonb, '6'::jsonb, '7'::jsonb)
+                THEN jsonb_build_array(jsonb_build_object('code', 'desktop_pet_' || (p.state->>'badge'),
+                    'name', '桌宠勋章 Lv.' || (p.state->>'badge'), 'icon', 'award'))
+                ELSE '[]'::jsonb END AS medals
+            FROM users u LEFT JOIN desktop_pets p ON p.user_id = u.id
+            WHERE u.equipped_medals IS NULL AND (u.equipped_title IS NOT NULL OR p.state->'badge' IS NOT NULL)
+        )
+        UPDATE users u SET equipped_medals = legacy.medals,
+            equipped_title = CASE WHEN u.equipped_title = legacy.medals->0->>'name'
+              AND legacy.medals->0->>'code' NOT LIKE 'desktop_pet_%' THEN NULL ELSE u.equipped_title END
+        FROM legacy
+        WHERE u.id = legacy.id AND u.equipped_medals IS NULL AND jsonb_array_length(legacy.medals) > 0;""",
+    ]),
+    ("20261207_group_fortune_ring", [
+        # 这两个字段之前被追加进已执行过的 _GROUP_LEVEL_V1，旧库永远不会再跑，
+        # 导致 ORM 查询 group_members 直接 500（column ... does not exist）。
+        "ALTER TABLE group_members ADD COLUMN IF NOT EXISTS fortune_ring_tier VARCHAR(16);",
+        "ALTER TABLE group_members ADD COLUMN IF NOT EXISTS fortune_ring_date VARCHAR(10);",
+    ]),
+    ("20261209_activity_indexes", [
+        "CREATE INDEX IF NOT EXISTS ix_posts_author_created ON posts(author_id, created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS ix_comments_author_created ON comments(author_id, created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS ix_group_messages_sender_created ON group_messages(sender_id, created_at DESC);",
+    ]),
+    ("20261209_checkin_indexes", [
+        # 首页榜单按日期范围聚合签到/补签，补上日期索引避免全表扫描
+        "CREATE INDEX IF NOT EXISTS ix_checkins_checkin_date ON checkins(checkin_date);",
+        "CREATE INDEX IF NOT EXISTS ix_checkin_makeups_target_date ON checkin_makeups(target_date);",
+    ]),
+    ("20261211_help_sections", [
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS client_msg_id VARCHAR(80);",
+        "ALTER TABLE group_messages ADD COLUMN IF NOT EXISTS client_msg_id VARCHAR(80);",
+        """INSERT INTO help_folders (id, title, status) VALUES
+            ('019b9d00-0000-7000-8000-000000000001', '社区入门', 'published'),
+            ('019b9d00-0000-7000-8000-000000000002', '聊天与群游戏', 'published')
+            ON CONFLICT (id) DO NOTHING;""",
+    ]),
+    ("20261212_bookshelf", [
+        "ALTER TABLE posts ADD COLUMN IF NOT EXISTS book_draft JSONB;",
+        "ALTER TABLE post_series ADD COLUMN IF NOT EXISTS kind VARCHAR(10) NOT NULL DEFAULT 'series';",
+        "ALTER TABLE post_series ADD COLUMN IF NOT EXISTS completed BOOLEAN NOT NULL DEFAULT FALSE;",
+        "CREATE INDEX IF NOT EXISTS ix_post_series_kind ON post_series (kind);",
+    ]),
+    ("20261212_book_bookmarks", [
+        """CREATE TABLE IF NOT EXISTS book_bookmarks (
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            post_id UUID NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+            created_at TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (user_id, post_id)
+        );""",
+        "CREATE INDEX IF NOT EXISTS ix_book_bookmarks_post_id ON book_bookmarks (post_id);",
+    ]),
+    ("20261213_habit_schedule", [
+        "ALTER TABLE habit_goals ADD COLUMN IF NOT EXISTS schedule JSON NOT NULL DEFAULT '{}';",
+        "ALTER TABLE habit_goals ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE;",
+    ]),
+    ("20261213_compact_chat_cards", [
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS compact_chat_cards BOOLEAN NOT NULL DEFAULT FALSE;",
+    ]),
+    ("20261213_plain_chat_cards", [
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS plain_chat_cards BOOLEAN NOT NULL DEFAULT FALSE;",
+    ]),
+    ("20261213_deletion_restore", [
+        "ALTER TABLE posts ADD COLUMN IF NOT EXISTS status_before_deletion VARCHAR(16);",
+        "ALTER TABLE comments ADD COLUMN IF NOT EXISTS hidden_by_deletion BOOLEAN NOT NULL DEFAULT FALSE;",
+    ]),
+    ("20261213_pending_poll", [
+        "ALTER TABLE polls ADD COLUMN IF NOT EXISTS pending_days SMALLINT;",
+        "ALTER TABLE polls ADD COLUMN IF NOT EXISTS opens_at TIMESTAMPTZ;",
+    ]),
+    ("20261213_draft_poll", [
+        "ALTER TABLE posts ADD COLUMN IF NOT EXISTS poll_draft JSONB;",
+    ]),
+    ("20261213_notification_prefs", [
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS notification_prefs JSONB;",
+    ]),
+    ("20261213_follow_topics", [
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS followed_topics JSONB;",
+    ]),
+    ("20261213_welcome", [
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarding_pending BOOLEAN NOT NULL DEFAULT FALSE;",
+        "ALTER TABLE users ALTER COLUMN onboarding_pending SET DEFAULT TRUE;",
+    ]),
+    ("20261213_group_search", [
+        "CREATE INDEX IF NOT EXISTS ix_group_search_by_sender ON group_messages(room_id, sender_id, created_at DESC) WHERE is_recalled IS FALSE;",
+    ]),
+    ("20261213_book_subscriptions", [
+        "CREATE TABLE IF NOT EXISTS book_subscriptions (user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, series_id UUID NOT NULL REFERENCES post_series(id) ON DELETE CASCADE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (user_id, series_id));",
+        "CREATE INDEX IF NOT EXISTS ix_book_subscriptions_series_id ON book_subscriptions (series_id);",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_chapter_notice ON notifications (receiver_id, target_id) WHERE action_type = 'book_chapter';",
+    ]),
+    ("20261213_inbox_and_audit_pages", [
+        "CREATE INDEX IF NOT EXISTS ix_notifications_recency ON notifications (receiver_id, created_at DESC, id DESC);",
+        "CREATE INDEX IF NOT EXISTS ix_admin_audit_recency ON admin_audit_logs (created_at DESC, id DESC);",
+        "CREATE INDEX IF NOT EXISTS ix_feedback_recency ON feedbacks (created_at DESC, id DESC);",
+    ]),
+    ("20261213_serial_positions", [
+        "CREATE TABLE IF NOT EXISTS book_positions (user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, series_id UUID NOT NULL REFERENCES post_series(id) ON DELETE CASCADE, post_id UUID NOT NULL REFERENCES posts(id) ON DELETE CASCADE, paragraph INTEGER NOT NULL, fingerprint VARCHAR(8) NOT NULL, fraction INTEGER NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY (user_id, series_id));",
+        "CREATE INDEX IF NOT EXISTS ix_book_positions_post_id ON book_positions (post_id);",
+    ]),
+    ("20261213_post_read_minutes", [
+        # No default, table rewrite or background scan. Historical rows use lazy estimates.
+        "ALTER TABLE posts ADD COLUMN IF NOT EXISTS read_minutes INTEGER;",
+    ]),
+    ("20261217_undercover_match_queues", [
+        """CREATE TABLE IF NOT EXISTS group_undercover_match_queues (
+            room_id UUID PRIMARY KEY REFERENCES group_rooms(id) ON DELETE CASCADE,
+            phase VARCHAR(16) NOT NULL DEFAULT 'idle',
+            deadline BIGINT NOT NULL DEFAULT 0,
+            round_id UUID,
+            members JSONB NOT NULL DEFAULT '[]'::jsonb,
+            continued JSONB NOT NULL DEFAULT '[]'::jsonb
+        );""",
+        "CREATE INDEX IF NOT EXISTS ix_undercover_match_due ON group_undercover_match_queues (deadline) WHERE deadline > 0;",
+    ]),
+    ("20261123_post_declaration", ["ALTER TABLE posts ADD COLUMN IF NOT EXISTS declaration VARCHAR(16) NOT NULL DEFAULT '';"]),
+    ("20261130_spectator_live_sessions", [
+        "CREATE TABLE IF NOT EXISTS battle_spectator_sessions (id BIGSERIAL PRIMARY KEY, match_id UUID NOT NULL REFERENCES battle_matches(id) ON DELETE CASCADE, user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, game_code VARCHAR(16) NOT NULL, joined_at TIMESTAMPTZ NOT NULL DEFAULT now(), last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(), left_at TIMESTAMPTZ NULL, spoke BOOLEAN NOT NULL DEFAULT FALSE, UNIQUE (match_id, user_id));",
+        "ALTER TABLE battle_spectator_sessions ADD COLUMN IF NOT EXISTS game_code VARCHAR(16) NOT NULL DEFAULT 'gomoku';",
+        "ALTER TABLE battle_spectator_sessions ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now();",
+        "CREATE INDEX IF NOT EXISTS ix_battle_spectator_sessions_user ON battle_spectator_sessions (user_id, joined_at DESC);",
+        "CREATE INDEX IF NOT EXISTS ix_battle_spectator_sessions_match_active ON battle_spectator_sessions (match_id, last_seen_at DESC) WHERE left_at IS NULL;",
+    ]),
+    ("20261126_chess_series", [
+        """CREATE TABLE IF NOT EXISTS chess_series (
+            id UUID PRIMARY KEY,
+            game_code VARCHAR(32) NOT NULL CHECK (game_code IN ('xiangqi', 'gomoku')),
+            challenger_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            holder_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            title VARCHAR(64) NOT NULL,
+            best_of INTEGER NOT NULL CHECK (best_of IN (3, 5)),
+            challenger_wins INTEGER NOT NULL DEFAULT 0,
+            holder_wins INTEGER NOT NULL DEFAULT 0,
+            status VARCHAR(16) NOT NULL DEFAULT 'pending',
+            winner_id UUID NULL REFERENCES users(id) ON DELETE SET NULL,
+            current_match_id UUID NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            expires_at TIMESTAMPTZ NOT NULL,
+            finished_at TIMESTAMPTZ,
+            CHECK (challenger_id <> holder_id),
+            CHECK (challenger_wins >= 0 AND holder_wins >= 0)
+        );""",
+        "ALTER TABLE battle_matches ADD COLUMN IF NOT EXISTS series_id UUID REFERENCES chess_series(id) ON DELETE SET NULL;",
+        "ALTER TABLE battle_matches ADD COLUMN IF NOT EXISTS series_game_number INTEGER;",
+        """DO $$ BEGIN
+            ALTER TABLE chess_series ADD CONSTRAINT fk_chess_series_current_match
+            FOREIGN KEY (current_match_id) REFERENCES battle_matches(id) ON DELETE SET NULL;
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;""",
+        "CREATE INDEX IF NOT EXISTS ix_chess_series_status_expiry ON chess_series (status, expires_at);",
+        "CREATE INDEX IF NOT EXISTS ix_battle_matches_series ON battle_matches (series_id, series_game_number);",
+        """DO $$ BEGIN
+            ALTER TABLE battle_matches ADD CONSTRAINT ck_battle_series_game_number
+            CHECK (series_game_number IS NULL OR series_game_number BETWEEN 1 AND 5);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;""",
     ]),
 ]
 

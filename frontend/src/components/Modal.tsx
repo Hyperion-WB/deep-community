@@ -1,8 +1,10 @@
-import React, { useEffect, useRef } from 'react';
+import { useMotionProfile } from '../utils/motion';
+import React from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { useOverlayEscape } from '../hooks/useDialogA11y';
-import { acquireScrollLock, isTopOverlay } from '../utils/overlay';
+import { useDialogA11y } from '../hooks/useDialogA11y';
+import { PresenceLayer } from './PresenceLayer';
+import { useOverlayViewport, usePhoneLayout } from '../hooks/useMobileOverlay';
 
 interface ModalProps {
   open: boolean;
@@ -13,7 +15,10 @@ interface ModalProps {
   /** 点击遮罩是否关闭 */
   maskClosable?: boolean;
   labelledBy?: string;
+  ariaLabel?: string;
   zIndex?: number;
+  phoneSheet?: boolean;
+  instant?: boolean;
 }
 
 /**
@@ -30,68 +35,46 @@ export const Modal: React.FC<ModalProps> = ({
   widthClass = 'max-w-lg',
   maskClosable = true,
   labelledBy,
+  ariaLabel,
   zIndex = 120,
+  phoneSheet = false,
+  instant = false,
 }) => {
-  const overlayId = useOverlayEscape(open, onClose, zIndex);
-  const cardRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-
-    // ESC 统一交给全局覆盖层栈，避免一次按键关掉多个叠加层
-    const handleKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Tab' || !isTopOverlay(overlayId)) return;
-      const root = cardRef.current;
-      if (!root) return;
-      const focusables = root.querySelectorAll<HTMLElement>(
-        'a[href], button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])'
-      );
-      if (focusables.length === 0) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      } else if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      }
-    };
-
-    document.addEventListener('keydown', handleKey, true);
-    const releaseLock = acquireScrollLock();
-    // 焦点移入弹窗，避免键盘用户还停留在背后页面
-    const focusTimer = window.setTimeout(() => {
-      if (!isTopOverlay(overlayId)) return;
-      const root = cardRef.current;
-      const target = root?.querySelector<HTMLElement>(
-        'button:not([disabled]), input, textarea, select, a[href]'
-      );
-      target?.focus?.();
-    }, 30);
-
-    return () => {
-      document.removeEventListener('keydown', handleKey, true);
-      window.clearTimeout(focusTimer);
-      releaseLock();
-      if (cardRef.current?.contains(document.activeElement) || document.activeElement === document.body) {
-        previouslyFocused?.focus();
-      }
-    };
-  }, [open, overlayId]);
+  const motionProfile = useMotionProfile();
+  const overlayRef = React.useRef<HTMLDivElement>(null);
+  useOverlayViewport(open, overlayRef);
+  const isPhone = usePhoneLayout();
+  const asSheet = phoneSheet && isPhone;
+  const cardRef = useDialogA11y(open, onClose, zIndex);
+  React.useLayoutEffect(() => {
+    const trigger = document.activeElement;
+    const card = cardRef.current;
+    if (!open || !card) return;
+    card.style.transformOrigin = 'center';
+    if (instant || asSheet || !motionProfile.lively || !(trigger instanceof HTMLElement) ||
+        trigger === document.body || card.contains(trigger)) return;
+    const source = trigger.getBoundingClientRect();
+    const target = card.getBoundingClientRect();
+    if (!source.width || !target.width || !target.height) return;
+    // 将触发点投影到卡片内，避免小弹窗从远处飞入或错误地偏向下方。
+    const clamp = (ratio: number) => Math.min(94, Math.max(6, ratio * 100)) + '%';
+    card.style.transformOrigin = clamp((source.left + source.width / 2 - target.left) / target.width)
+      + ' ' + clamp((source.top + source.height / 2 - target.top) / target.height);
+  }, [open, motionProfile.lively, cardRef, asSheet, instant]);
 
   return createPortal(
     <AnimatePresence>
       {open && (
-        <motion.div
+        <PresenceLayer
           key="modal-mask"
-          initial={{ opacity: 0 }}
+          ref={overlayRef}
+          initial={instant ? false : { opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.16, ease: 'easeOut' }}
+          transition={instant ? { duration: 0 } : motionProfile.mask}
           style={{ zIndex }}
-          className="fixed inset-0 flex items-center justify-center p-4 bg-black/60"
+          data-phone-sheet={asSheet || undefined}
+          className="wb-visual-overlay wb-layout-dialog-overlay fixed inset-0 flex items-center justify-center bg-black/60"
           onMouseDown={(event) => {
             if (maskClosable && event.target === event.currentTarget) onClose();
           }}
@@ -101,15 +84,17 @@ export const Modal: React.FC<ModalProps> = ({
             role="dialog"
             aria-modal="true"
             aria-labelledby={labelledBy}
-            initial={{ opacity: 0, scale: 0.96, y: 12 }}
+            aria-label={ariaLabel}
+            tabIndex={-1}
+            initial={instant ? false : { opacity: 0, scale: asSheet ? 1 : motionProfile.lively ? 0.955 : 0.96, y: asSheet ? 22 : motionProfile.lively ? 0 : 12 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.97, y: 8 }}
-            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className={`w-full ${widthClass} max-h-[86vh] flex flex-col overflow-hidden frost-panel border border-wb-border-strong rounded-3xl shadow-2xl will-change-transform`}
+            exit={{ opacity: 0, scale: asSheet ? 1 : 0.97, y: asSheet ? 16 : motionProfile.lively ? 0 : 8, transition: instant ? { duration: 0 } : motionProfile.dismiss }}
+            transition={instant ? { duration: 0 } : motionProfile.panel}
+            className={`wb-layout-dialog w-full ${widthClass} flex flex-col overflow-y-auto frost-panel border border-wb-border-strong rounded-2xl shadow-2xl sm:rounded-3xl`}
           >
             {children}
           </motion.div>
-        </motion.div>
+        </PresenceLayer>
       )}
     </AnimatePresence>,
     document.body

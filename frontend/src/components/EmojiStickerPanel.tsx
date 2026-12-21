@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useConfirm } from './ConfirmModal';
+import React, { startTransition, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, GripVertical, ImagePlus, Loader2, Pencil, Plus, Settings2, Smile, Trash2, X } from 'lucide-react';
 import { apiClient, formatApiErrorDetail, UPLOAD_TIMEOUT } from '../api/client';
@@ -118,7 +119,7 @@ const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
 
   // 贴着触发按钮定位：优先显示在按钮上方，空间不足则落到下方，
   // 并夹在视口内，避免在小屏上被裁掉
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  const [pos, setPos] = useState<{ top: number; left: number; above: boolean; origin: number } | null>(null);
 
   const reposition = useCallback(() => {
     const width = panelRef.current?.offsetWidth || Math.min(window.innerWidth - 16, 416);
@@ -127,10 +128,11 @@ const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
     // 回退到「视口下方居中」，保证面板一定可见，而不是跑到屏幕外
     if (!anchor) {
       const height = panelRef.current?.offsetHeight || 360;
-      setPos({
-        left: Math.max(8, (window.innerWidth - width) / 2),
-        top: Math.max(8, window.innerHeight - height - 140),
-      });
+      const left = Math.max(8, (window.innerWidth - width) / 2);
+      const top = Math.max(8, window.innerHeight - height - 140);
+      const origin = width / 2;
+      setPos(prev => prev && prev.left === left && prev.top === top && prev.origin === origin && prev.above
+        ? prev : { left, top, above: true, origin });
       return;
     }
 
@@ -145,25 +147,34 @@ const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
     if (top < margin) top = rect.bottom + 10;
     top = Math.min(Math.max(margin, top), Math.max(margin, window.innerHeight - height - margin));
 
-    setPos({ top, left });
+    const above = top + height / 2 <= rect.top + rect.height / 2;
+    const origin = Math.max(0, Math.min(width, rect.left + rect.width / 2 - left));
+    setPos(prev => prev && prev.left === left && prev.top === top && prev.origin === origin && prev.above === above
+      ? prev : { top, left, above, origin });
   }, [anchor]);
 
   useLayoutEffect(() => {
-    if (!isOpen) {
-      setPos(null);
-      return;
-    }
+    if (!isOpen) return;
     reposition();
-    const raf = window.requestAnimationFrame(reposition);
-    window.addEventListener('resize', reposition);
-    window.addEventListener('scroll', reposition, true);
+    let raf = 0;
+    const schedule = () => {
+      if (raf) return;
+      raf = window.requestAnimationFrame(() => { raf = 0; reposition(); });
+    };
+    schedule();
+    window.addEventListener('resize', schedule);
+    window.addEventListener('scroll', schedule, { capture: true, passive: true });
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
+    if (panelRef.current) observer?.observe(panelRef.current);
     return () => {
       window.cancelAnimationFrame(raf);
-      window.removeEventListener('resize', reposition);
-      window.removeEventListener('scroll', reposition, true);
+      observer?.disconnect();
+      window.removeEventListener('resize', schedule);
+      window.removeEventListener('scroll', schedule, true);
     };
   }, [isOpen, reposition]);
 
+  const [everOpened, setEverOpened] = useState(false);
   const [tab, setTab] = useState<Tab>('emoji');
   const [prefs, setPrefs] = useState(() => readStickerPrefs(prefsKey));
   const prefsRef = useRef(prefs);
@@ -248,9 +259,11 @@ const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
     setLoading(true);
     try {
       const res = await apiClient.get('/stickers/mine');
-      setItems(Array.isArray(res.data?.items) ? res.data.items : []);
-      setUsed(res.data?.used ?? 0);
-      setLimit(res.data?.limit ?? 60);
+      startTransition(() => {
+        setItems(Array.isArray(res.data?.items) ? res.data.items : []);
+        setUsed(res.data?.used ?? 0);
+        setLimit(res.data?.limit ?? 60);
+      });
     } catch {
       /* 未登录时静默 */
     } finally {
@@ -259,13 +272,18 @@ const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
   }, []);
 
   useEffect(() => {
-    if (isOpen) load();
-  }, [isOpen, load]);
+    if (!isOpen) return;
+    // 网络请求不依赖动画结束。
+    if (!items.length) void load();
+  }, [isOpen, load, items.length]);
 
   const [catalog, setCatalog] = useState<OfficialCatalog | null>(null);
   const [officialLoading, setOfficialLoading] = useState(false);
   const [officialError, setOfficialError] = useState(false);
+  const confirm = useConfirm();
   const [manage, setManage] = useState(false);
+  const [officialDeleteMode, setOfficialDeleteMode] = useState(false);
+  const [officialSelected, setOfficialSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [editId, setEditId] = useState<string | null>(null);
   const [name, setName] = useState('');
@@ -343,6 +361,17 @@ const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
     });
   };
 
+  const deleteOfficialSelected = () => {
+    if (!officialSelected.length || busy) return;
+    const ids = [...officialSelected];
+    void mutateOfficial(async () => {
+      await apiClient.delete(`${OFFICIAL_API}/stickers`, { data: { ids } });
+      setOfficialSelected([]);
+      setOfficialDeleteMode(false);
+      toast.success(`已删除 ${ids.length} 张官方表情`);
+    });
+  };
+
   // 切页签、列表加载完成都会改变面板高度，需要重新贴合按钮
   useEffect(() => {
     if (!isOpen) return;
@@ -351,7 +380,10 @@ const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
     return () => observer.disconnect();
   }, [isOpen, reposition]);
 
-  useOverlayEscape(isOpen, onClose, 130);
+  useOverlayEscape(isOpen, () => {
+    onClose();
+    anchor?.focus({ preventScroll: true });
+  }, 130);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -412,7 +444,12 @@ const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
     setDeleting(false);
   };
 
-  if (!isOpen) return null;
+  useEffect(() => {
+    if (isOpen) setEverOpened(true);
+  }, [isOpen]);
+
+  // 首次打开后保持挂载：再次打开不重新解码整页表情，展开动画更稳。
+  if (!isOpen && !everOpened) return null;
 
   const editingOfficial = Boolean(catalog?.can_manage && manage);
   const series = editingOfficial ? (catalog?.series ?? [])
@@ -457,8 +494,15 @@ const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
     <div
       ref={panelRef}
       data-overlay="1"
-      style={pos ? { top: pos.top, left: pos.left } : { top: -9999, left: -9999 }}
-      className="fixed z-[130] flex h-[23rem] max-h-[calc(100dvh-1rem)] w-[min(calc(100vw-1rem),26rem)] flex-col rounded-2xl frost border border-wb-border-strong shadow-2xl overflow-hidden"
+      aria-hidden={!isOpen}
+      inert={!isOpen}
+      data-above={pos?.above}
+      style={{
+        ...(pos ? { top: pos.top, left: pos.left } : { top: -9999, left: -9999 }),
+        display: isOpen ? 'flex' : 'none',
+        transformOrigin: pos ? pos.origin + 'px ' + (pos.above ? 'bottom' : 'top') : undefined,
+      }}
+      className="wb-emoji-morph wb-emoji-menu fixed z-[130] flex h-[23rem] max-h-[calc(100dvh-1rem)] w-[min(calc(100vw-1rem),26rem)] flex-col rounded-2xl frost border border-wb-border-strong shadow-2xl overflow-hidden"
     >
       <div className="flex shrink-0 items-center justify-between px-2 sm:px-3 pt-2.5 pb-0">
         <div className="flex items-center gap-1">
@@ -483,17 +527,6 @@ const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
             }`}
           >
             我的表情
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('official')}
-            className={`px-2 sm:px-3 py-1.5 whitespace-nowrap rounded-capsule text-xs font-semibold transition-colors ${
-              tab === 'official'
-                ? 'bg-wb-text-primary text-wb-bg-page'
-                : 'text-wb-text-secondary hover:text-wb-text-primary hover:bg-wb-bg-subtle'
-            }`}
-          >
-            官方表情
           </button>
         </div>
         <div className="flex shrink-0 items-center">
@@ -546,7 +579,7 @@ const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
                     {busy && <Loader2 aria-label="处理中" className="w-4 h-4 animate-spin" />}
                     <button
                       type="button" aria-label="管理官方表情" title="管理官方表情" aria-pressed={manage}
-                      onClick={() => { setManage(!manage); setEditId(null); setUploadErrors([]); }}
+                      onClick={() => { setManage(!manage); setEditId(null); setUploadErrors([]); setOfficialDeleteMode(false); setOfficialSelected([]); }}
                       className={`${EDIT_BUTTON} ${manage ? 'bg-wb-bg-subtle' : ''}`}
                     >
                       <Settings2 className="w-4 h-4" />
@@ -557,6 +590,19 @@ const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
                         onClick={() => { setEditId(''); setName(''); }} className={EDIT_BUTTON}
                       >
                         <Plus className="w-4 h-4" />
+                      </button>
+                    )}
+                    {manage && (
+                      <button type="button" aria-label="批量删除官方表情" title="批量删除" aria-pressed={officialDeleteMode}
+                        onClick={() => { setOfficialDeleteMode((value) => !value); setOfficialSelected([]); }}
+                        className={`${EDIT_BUTTON} ${officialDeleteMode ? 'bg-wb-danger/10 text-wb-danger' : ''}`}>
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                    {manage && officialDeleteMode && officialSelected.length > 0 && (
+                      <button type="button" disabled={busy} onClick={deleteOfficialSelected}
+                        className="ml-auto rounded-lg bg-wb-danger px-2 py-1 text-2xs font-bold text-white disabled:opacity-50">
+                        删除所选 ({officialSelected.length})
                       </button>
                     )}
                   </div>
@@ -627,6 +673,18 @@ const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
                               disabled={busy || index === catalog.series.length - 1} onClick={() => moveSeries(index, 1)}>
                               <ArrowDown className="w-3.5 h-3.5" />
                             </button>
+                            <button type="button" aria-label={`删除系列${group.name}`} title="删除整个系列" disabled={busy} className={EDIT_BUTTON}
+                              onClick={() => {
+                                void confirm({ title: '删除表情系列', description: `删除「${group.name}」系列及其中所有表情？`, confirmText: '删除', danger: true }).then((ok) => {
+                                  if (!ok) return;
+                                  void mutateOfficial(async () => {
+                                    await apiClient.delete(`${OFFICIAL_API}/series/${group.id}`);
+                                    toast.success(`已删除系列「${group.name}」`);
+                                  });
+                                });
+                              }}>
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                             <label title="批量上传表情" className={`relative ${EDIT_BUTTON} ${busy ? 'opacity-30' : 'cursor-pointer focus-within:ring-1'}`}>
                               <ImagePlus className="w-3.5 h-3.5" />
                               <input
@@ -643,7 +701,19 @@ const StickerPanel: React.FC<Props & { prefsKey: string }> = ({
                         )}
                       </div>
                       {visible && <div className="grid grid-cols-6 gap-1.5">
-                        {group.items.map((item, index) => stickerButton(item, 'official', `${group.name}表情${index + 1}`))}
+                        {group.items.map((item, index) => {
+                          if (!(catalog.can_manage && manage && officialDeleteMode)) {
+                            return stickerButton(item, 'official', `${group.name}表情${index + 1}`);
+                          }
+                          const selected = officialSelected.includes(item.id);
+                          return <button key={item.id} type="button" aria-pressed={selected}
+                            aria-label={`${selected ? '取消选择' : '选择删除'}${group.name}表情${index + 1}`}
+                            onClick={() => setOfficialSelected((prev) => selected ? prev.filter((id) => id !== item.id) : [...prev, item.id])}
+                            className={`relative aspect-square min-w-0 rounded-lg p-1 transition-colors ${selected ? 'ring-2 ring-wb-danger bg-wb-danger/10' : 'hover:bg-wb-bg-subtle'}`}>
+                            <SafeImage src={item.thumb_url || item.url} fallbackSrc={item.url} compatiblePreview alt="" loading="lazy" className="h-full w-full object-contain" />
+                            <span className={`absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold ${selected ? 'bg-wb-danger text-white' : 'bg-wb-bg-surface/90 text-wb-text-muted border border-wb-border-subtle'}`}>{selected ? '✓' : ''}</span>
+                          </button>;
+                        })}
                       </div>}
                     </section>
                   );

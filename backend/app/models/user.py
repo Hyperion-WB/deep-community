@@ -23,8 +23,12 @@ class User(Base):
     avatar_url = Column(String(500), default=None, nullable=True)
     bio = Column(String(200), default="")
     equipped_title = Column(String(64), nullable=True, default=None)
+    equipped_medals = Column(JSONB, nullable=True)
     # 免打扰偏好（群 id / 会话 id），云端存储以便多端同步
     muted_chats = Column(JSONB, nullable=False, default=dict)
+    notification_prefs = Column(JSONB, nullable=True)
+    followed_topics = Column(JSONB, nullable=True)
+    onboarding_pending = Column(Boolean, default=True, server_default="true", nullable=False)
     gender = Column(String(16), default="secret", nullable=False) # male, female, other, secret
     tech_stack = Column(String(255), default="", nullable=False) # 逗号分隔技术标签，如 Python,React,Docker
     github_url = Column(String(255), default="", nullable=False) # GitHub 主页或用户名
@@ -76,6 +80,8 @@ class User(Base):
     hide_online_status = Column(Boolean, nullable=False, default=False) # 隐私: 隐藏在线状态（关闭后他人看到的是离线）
     # 偏好：点击文章时在新标签页打开（默认关闭，随账号同步）
     open_post_in_new_tab = Column(Boolean, nullable=False, default=False, server_default="false")
+    compact_chat_cards = Column(Boolean, nullable=False, default=False, server_default="false")
+    plain_chat_cards = Column(Boolean, nullable=False, default=False, server_default="false")
     # 默认门户界面：classic 经典版 / pro 专业版，随账号长期保存（默认经典版）
     portal_mode = Column(String(16), nullable=False, default="classic", server_default="classic")
 

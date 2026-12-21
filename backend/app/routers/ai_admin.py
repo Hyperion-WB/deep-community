@@ -2,11 +2,13 @@
 import logging
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.cache import invalidate_posts_cache
 from app.core.database import get_db
+from app.services.ai_profile_avatar import save_ai_profile_avatar
 from app.models.user import User
 from app.routers.deps import get_current_root_admin
 from app.services.ai_service import (
@@ -76,15 +78,39 @@ async def update_ai_config(
     payload: AIConfigRequest,
     admin: User = Depends(get_current_root_admin), db: AsyncSession = Depends(get_db),
 ):
+    return await _apply_config(payload, db)
+
+
+async def _apply_config(payload: AIConfigRequest, db: AsyncSession, file: UploadFile | None = None):
     values = payload.model_dump(exclude_none=True)
-    # 前端留空表示「不修改 Key」，避免掩码回写覆盖真实值
+    # An empty password field means "keep the saved provider key".
     if not (values.get("ai_api_key") or "").strip():
         values.pop("ai_api_key", None)
-    await save_ai_config(db, {k: v for k, v in values.items() if k in AI_KEYS})
-    cfg = await load_ai_config(db)
-    if (cfg.get("ai_user_name") or "").strip():
-        await get_ai_user(db, cfg)
+    if file is not None:
+        values["ai_user_avatar"] = await save_ai_profile_avatar(file,"ai-companion")
+    cfg = await save_ai_config(db, {k: v for k, v in values.items() if k in AI_KEYS}, commit=False)
+    if (cfg.get("ai_user_name") or "").strip() or "ai_user_avatar" in values:
+        await get_ai_user(db, cfg, commit=False, sync_avatar="ai_user_avatar" in values)
+    await db.commit()
+    if "ai_user_avatar" in values or "ai_user_name" in values:
+        try:
+            await invalidate_posts_cache()
+        except Exception:
+            logger.warning("ai_profile_cache_invalidation_failed")
     return {"ok": True, "config": _mask(cfg)}
+
+
+@admin_router.put("/config/avatar")
+async def save_ai_config_with_avatar(
+    config_json: str = Form(..., max_length=64000),
+    file: UploadFile = File(...),
+    admin: User = Depends(get_current_root_admin), db: AsyncSession = Depends(get_db),
+):
+    try:
+        payload = AIConfigRequest.model_validate_json(config_json)
+    except ValidationError:
+        raise HTTPException(422, "头像设置无效，请重新打开 AI 设置后再试。") from None
+    return await _apply_config(payload, db, file)
 
 
 @admin_router.post("/models")

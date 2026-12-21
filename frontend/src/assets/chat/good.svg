@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 120" preserveAspectRatio="none" fill="none">
+<defs>
+ <linearGradient id="k" x1="0" x2="1" y2="1"><stop stop-color="#fff7bb"/><stop offset=".48" stop-color="#ffc057"/><stop offset="1" stop-color="#ee5941"/></linearGradient>
+ <g id="fish">
+  <path fill="#82d1ba" d="M0-9Q-17-32-33-21Q-27-9-3-3M-4 9Q5 27 15 20Q15 11 4 0"/>
+  <path fill="url(#k)" d="M-41 15Q-56 18-62 0Q-46 2-39 10C-11-5-12-22 19-22Q40-20 41-8Q33 9 12 6Q-11-1-39 15Q-41 28-58 30Q-54 19-41 15Z"/>
+  <path fill="#cb4733" d="M17-22Q9-13 26-10Q35-12 35-16Q27-23 17-22M-15-6Q8-12 4 3L-4 2Z"/>
+  <path d="M0-16q10 3 2 11m8-8q8 6-1 12M-12-8q9 0 7 7" stroke="#fff6ba"/>
+  <circle cx="31" cy="-6" r="2" fill="#272139"/>
+ </g>
+</defs>
+<g stroke="#80e9df" opacity=".4"><circle cx="275" cy="59" r="54"/><circle cx="275" cy="59" r="66"/><circle cx="275" cy="59" r="74"/><circle cx="317" cy="15" r="9"/><circle cx="317" cy="15" r="13"/></g>
+<path fill="#409686" d="M181 24a22 22 0 1 1 7 8l14-10zM323 90a28 28 0 1 1 10 18l16-22z"/>
+<g transform="translate(208 18)" fill="#ffd7c5"><path d="M0 8Q-18 8-16-5Q-2-6 0 8M0 8Q14 8 16-6Q3-6 0 8"/><path fill="#fff2d1" d="M0 8Q-11-2 0-16Q11-3 0 8"/></g>
+<use href="#fish" transform="translate(276 48) rotate(-34)"/><use href="#fish" transform="translate(290 76) rotate(148) scale(.69)"/>
+<g fill="#ffe2a1"><circle cx="299" cy="8" r="2"/><circle cx="304" cy="12" r="1"/><circle cx="251" cy="98" r="2"/><path d="M211 71l2 7 7 2-7 2-2 7-2-7-7-2 7-2zM331 37l2 7 6 2-6 2-2 7-2-7-6-2 6-2z"/></g>
+</svg>

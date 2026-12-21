@@ -69,18 +69,11 @@ function drawPost(ctx: CanvasRenderingContext2D, x: number, y: number) {
   ctx.stroke();
 }
 
-function drawPiece(ctx: CanvasRenderingContext2D, x: number, y: number, piece: string, isSelected: boolean) {
+function drawPiece(ctx: CanvasRenderingContext2D, x: number, y: number, piece: string) {
   const px = cx(x), py = cy(y);
   const r = CELL * 0.42;
   const side = String(piece)[0];
   const label = (side === 'r' ? RED : BLACK)[String(piece)[1]] || '?';
-
-  if (isSelected) {
-    ctx.beginPath();
-    ctx.arc(px, py, r + 6, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(37, 150, 190, 0.35)';
-    ctx.fill();
-  }
 
   // 落子阴影
   ctx.beginPath();
@@ -194,7 +187,7 @@ export const ChineseChessBoard: React.FC<Props> = ({
       if (!Number.isInteger(bx) || !Number.isInteger(by) || bx < 0 || bx > 8 || by < 0 || by > 9) return;
       const dx = flipped ? flipX(bx) : bx;
       const dy = flipped ? flipY(by) : by;
-      drawPiece(ctx, dx, dy, String(piece), !!selected && selected[0] === bx && selected[1] === by);
+      drawPiece(ctx, dx, dy, String(piece));
     });
 
     // 角落标识当前行棋方（红/黑），文字始终正立
@@ -207,7 +200,7 @@ export const ChineseChessBoard: React.FC<Props> = ({
       ctx.textAlign = 'right';
       ctx.fillText(`你执${flipped ? '黑' : '红'}`, W - 8, 6);
     }
-  }, [cells, selected, flipped, turnSide]);
+  }, [cells, flipped, turnSide]);
 
   const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = ref.current;
@@ -249,6 +242,17 @@ export const ChineseChessBoard: React.FC<Props> = ({
           className="block rounded-xl border-2 border-[#8a6a35] shadow-md cursor-pointer"
           aria-label="中国象棋棋盘"
         />
+
+        {selected && (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute rounded-full"
+            style={{
+              ...overlayStyle(selected[0], selected[1], 1.02),
+              border: '3px solid rgba(37, 150, 190, 0.65)',
+            }}
+          />
+        )}
 
         {/* 上一步起点：虚线空心圈，能看出“从哪走到哪” */}
         {lastMove && typeof lastMove.from_x === 'number' && typeof lastMove.from_y === 'number' && (

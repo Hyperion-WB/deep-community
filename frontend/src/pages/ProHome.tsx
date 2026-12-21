@@ -1,9 +1,13 @@
-import React, { useEffect, useState, useRef } from 'react';
+import { initialTopics, TopicControls } from '../components/TopicControls';
+import { AnimatedCount } from '../components/AnimatedCount';
+import { useFeedArrival } from '../hooks/useInteractionMotion';
+import { motionScroll, useMotionProfile } from '../utils/motion';
+import { useHomeSections, type HomePanels } from '../components/HomeSections';
+import React, { useCallback, useEffect, useState, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { DailyNewsBar } from '../components/DailyNewsBar';
-import { motion, AnimatePresence } from 'framer-motion';
+import { motion } from 'framer-motion';
 import {
-  FileText,
-  MessageSquare,
   Heart,
   Eye,
   Check,
@@ -12,22 +16,28 @@ import {
   Bookmark,
   Share2,
   Shield,
-  Calendar,
   Layout,
-  List,
+  MessageSquare,
+  FileText,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
-import { Leaderboard } from '../components/Leaderboard';
+import { sharedGet } from '../utils/sharedGet';
+import { fetchBootstrap } from '../utils/bootstrap';
+import { LazyMount } from '../components/LazyMount';
+import { FeedRail } from '../components/FeedRail';
+import { CustomDropdown } from '../components/CustomDropdown';
 import { SeriesPanel } from '../components/SeriesPanel';
 import { thumbUrl, thumbSrcSet } from '../utils/thumb';
 import type { PostSimple, UserProfile } from '../types';
 import { LevelBadge } from '../components/LevelBadge';
 import { UserAvatar } from '../components/UserAvatar';
+import { SafeImage } from '../components/SafeImage';
 import { PostCardSkeleton } from '../components/Skeleton';
 import { useToast } from '../components/Toast';
 import { FriendLinksCard } from '../components/FriendLinksCard';
 import { DiscoveryPagination } from '../components/DiscoveryPagination';
 import { formatEast8Date, getSmartDailyTitle } from '../utils/format';
+import { bookFeedUpdate } from '../types/books';
 
 export interface ProHomeProps {
   user: UserProfile | null;
@@ -41,7 +51,7 @@ export interface ProHomeProps {
   onGoLegal?: () => void;
   onOpenLinks?: () => void;
   onGoWriteDaily?: () => void;
-  onGoHabit?: () => void;
+  panels: HomePanels;
   onGoFeedback?: () => void;
   isActive?: boolean;
 }
@@ -60,18 +70,16 @@ export const ProHome: React.FC<ProHomeProps> = ({
   user,
   isAdmin = false,
   onSelectPost,
-  onSelectUser,
   onRequireAuth,
-  onGoWrite,
-  onGoCheckin,
   onGoRules,
   onGoLegal,
   onOpenLinks,
   onGoWriteDaily,
-  onGoHabit,
+  panels,
   onGoFeedback,
   isActive = true,
 }) => {
+  const motionProfile = useMotionProfile();
   const toast = useToast();
 
   // 核心数据状态
@@ -85,9 +93,22 @@ export const ProHome: React.FC<ProHomeProps> = ({
     'AI探索',
     '极客日常',
   ]);
-  const [selectedCategory, setSelectedCategory] = useState('全部');
+  const [shareCategory, setShareCategory] = useState('好文分享');
+  const sections = useHomeSections(categories, shareCategory, panels);
+  const { category: selectedCategory, select: setSelectedCategory } = sections;
   const [filter, setFilter] = useState<'latest' | 'hot' | 'discuss'>('latest');
   const [streamTab, setStreamTab] = useState<'all' | 'following'>('all');
+  useEffect(() => {
+    if (!user || !isActive) return;
+    const openTopics = () => {
+      setStreamTab('following');
+      setTopics(current => ({ topic: '', revision: current.revision + 1 }));
+      requestAnimationFrame(() => document.querySelector<HTMLInputElement>('input[aria-label="关注话题"]')?.focus());
+    };
+    window.addEventListener('community:open-topics', openTopics);
+    return () => window.removeEventListener('community:open-topics', openTopics);
+  }, [isActive, user?.id]);
+  const [topics, setTopics] = useState(initialTopics);
   const [feedViewMode, setFeedViewMode] = useState<'card' | 'dense'>(() => {
     try {
       return (localStorage.getItem('wb_pro_feed_view_mode') as 'card' | 'dense') || 'card';
@@ -99,11 +120,59 @@ export const ProHome: React.FC<ProHomeProps> = ({
   const [searchQuery, setSearchQuery] = useState(() => {
     try { return localStorage.getItem('wb_pro_search') || ''; } catch { return ''; }
   });
+  // 输入防抖：此前每敲一个字就发一次 /posts，中文输入法下请求量翻倍
+  const [debouncedSearch, setDebouncedSearch] = useState(() => {
+    try { return (localStorage.getItem('wb_pro_search') || '').trim(); } catch { return ''; }
+  });
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(searchQuery.trim()), 350);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  const clearSearch = () => {
+    setSearchQuery('');
+    try { localStorage.removeItem('wb_pro_search'); } catch { /* 忽略 */ }
+    window.dispatchEvent(new CustomEvent('geek:pro-search', { detail: '' }));
+  };
 
 
   // 分页与滚动状态
   const [currentPage, setCurrentPage] = useState(1);
-  const [displayTotal, setDisplayTotal] = useState(0);
+  const [displayTotal, setDisplayTotal] = useState<number | null>(null);
+  const [displaySettingsOpen, setDisplaySettingsOpen] = useState(false);
+  const displaySettingsBtnRef = useRef<HTMLButtonElement>(null);
+  const displaySettingsPanelRef = useRef<HTMLDivElement>(null);
+  const [displaySettingsPos, setDisplaySettingsPos] = useState<{ top: number; right: number } | null>(null);
+
+  useEffect(() => {
+    if (!displaySettingsOpen) return;
+    const update = () => {
+      const rect = displaySettingsBtnRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      setDisplaySettingsPos({
+        top: rect.bottom + 8,
+        right: Math.max(8, window.innerWidth - rect.right),
+      });
+    };
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (displaySettingsPanelRef.current?.contains(target) || displaySettingsBtnRef.current?.contains(target)) return;
+      setDisplaySettingsOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') setDisplaySettingsOpen(false); };
+    update();
+    window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, true);
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, true);
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [displaySettingsOpen]);
+
   const [isFetchingPosts, setIsFetchingPosts] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
@@ -117,8 +186,7 @@ export const ProHome: React.FC<ProHomeProps> = ({
   const PAGE_SIZE_INFINITE = 15;   // 无限流：小步追加，滚动更顺
   const PAGE_SIZE_PAGED = 30;      // 分页：一页多显示一些，避免每页只有十几条
   const pageSize = infinite ? PAGE_SIZE_INFINITE : PAGE_SIZE_PAGED;
-  const totalPages = Math.max(1, Math.ceil(displayTotal / PAGE_SIZE_PAGED));
-  const paginationTotal = streamTab === 'following' ? 0 : displayTotal;
+  const paginationTotal = displayTotal ?? 0;
   const paginationPages = Math.max(1, Math.ceil(paginationTotal / PAGE_SIZE_PAGED));
 
   // 设置页「首页无限滚动」开关与经典版共用偏好键，这里同步外部变更
@@ -132,8 +200,6 @@ export const ProHome: React.FC<ProHomeProps> = ({
   }, []);
 
   // 签到状态
-  const [hasCheckedInToday, setHasCheckedInToday] = useState(false);
-  const [checkinStreak, setCheckinStreak] = useState(0);
 
   const bottomSentinelRef = useRef<HTMLDivElement | null>(null);
 
@@ -147,23 +213,44 @@ export const ProHome: React.FC<ProHomeProps> = ({
 
   // 搜索框已集中到顶部通栏，这里只接收输入事件
   useEffect(() => {
-    const handler = (e: Event) => setSearchQuery(String((e as CustomEvent<string>).detail || ''));
+    const handler = (e: Event) => {
+      const query = String((e as CustomEvent<string>).detail || '');
+      setSearchQuery(query);
+      if (query.trim()) {
+        setStreamTab('all');
+        if (sections.inPanel) setSelectedCategory('全部');
+      }
+    };
     window.addEventListener('geek:pro-search', handler);
     return () => window.removeEventListener('geek:pro-search', handler);
-  }, []);
+  }, [sections.inPanel]);
+
+  // 搜索彩蛋：专业版入口此前没有上报，摸鱼 / 摆烂类关键词在这里补齐
+  useEffect(() => {
+
+  }, [searchQuery]);
 
   // 加载全站分类
   useEffect(() => {
     let alive = true;
-    apiClient
-      .get('/posts/categories')
-      .then((res) => {
-        if (!alive || !Array.isArray(res.data)) return;
-        const catNames: string[] = [];
-        res.data.forEach((c: any) => {
-          if (c.slug !== 'news' && c.name !== '新闻早报') catNames.push(c.name);
-        });
-        setCategories(Array.from(new Set(['全部', ...catNames, '极客日常'])));
+    const applyCategories = (list: any[]) => {
+      if (!alive || !Array.isArray(list)) return;
+      const catNames: string[] = [];
+      list.forEach((c: any) => {
+        if (c.slug !== 'news' && c.name !== '新闻早报') catNames.push(c.name);
+      });
+      setCategories(Array.from(new Set(['全部', ...catNames, '极客日常'])));
+      setShareCategory(list.find(category => category.slug === 'share')?.name || '好文分享');
+    };
+    // 首屏聚合接口优先；缺字段或失败时回退独立接口
+    fetchBootstrap()
+      .catch(() => null)
+      .then((boot) => {
+        if (Array.isArray(boot?.categories) && boot.categories.length) {
+          applyCategories(boot.categories);
+          return;
+        }
+        return apiClient.get('/posts/categories').then((res) => applyCategories(res.data));
       })
       .catch(() => {});
     return () => {
@@ -174,133 +261,110 @@ export const ProHome: React.FC<ProHomeProps> = ({
   // 加载每日早报
   useEffect(() => {
     let alive = true;
-    apiClient
-      .get('/posts/latest-news')
-      .then((res) => {
-        if (alive && res.data && res.data.id) setNewsPost(res.data);
+    const fallback = () =>
+      sharedGet<any>('/posts/latest-news', 30_000).then((data) => {
+        if (alive && data && data.id) setNewsPost(data);
+      });
+    // 首屏聚合接口优先；缺字段或失败时回退独立接口
+    fetchBootstrap()
+      .then((boot) => {
+        if (!alive) return;
+        if (boot.latest_news !== undefined) {
+          const news = boot.latest_news as any;
+          if (news && news.id) setNewsPost(news);
+          return;
+        }
+        return fallback();
       })
-      .catch(() => {});
+      .catch(fallback);
     return () => {
       alive = false;
     };
   }, []);
 
-  // 顶部导航栏签到后同步本页状态（两处入口共用一套状态）
-  useEffect(() => {
-    const onDone = () => {
-      setHasCheckedInToday(true);
-      apiClient.get('/users/checkin/status')
-        .then((r) => setCheckinStreak(Number(r.data?.streak) || checkinStreak))
-        .catch(() => undefined);
-    };
-    window.addEventListener('geek:checkin-done', onDone);
-    return () => window.removeEventListener('geek:checkin-done', onDone);
-  }, [checkinStreak]);
-
-  // 加载签到状态
-  useEffect(() => {
-    if (!user) {
-      setHasCheckedInToday(false);
-      return;
-    }
-    let alive = true;
-    apiClient
-      .get('/users/checkin/status')
-      .then((res) => {
-        if (!alive) return;
-        setHasCheckedInToday(Boolean(res.data?.checked_today));
-        setCheckinStreak(res.data?.streak || 0);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [user]);
-
-  // 加载主列表数据
-  const fetchPosts = async (page: number, append = false) => {
+  const postsRequest = useRef<AbortController | null>(null);
+  const pendingPage = useRef<number | null>(null);
+  const [failedPage, setFailedPage] = useState<{ page: number; append: boolean } | null>(null);
+  const following = streamTab === 'following' && Boolean(user);
+  const viewerId = user?.id;
+  const nextCursor = useRef<string | undefined>(undefined);
+  const loadedFeed = useRef<((page: number, append?: boolean) => Promise<void>) | null>(null);
+  const fetchPosts = useCallback(async (page: number, append = false) => {
+    if (append && pendingPage.current !== null) return;
+    postsRequest.current?.abort();
+    const request = new AbortController();
+    postsRequest.current = request;
+    pendingPage.current = page;
     setIsFetchingPosts(true);
-    if (append) setLoadingMore(true);
+    setLoadingMore(append);
+    setFailedPage(null);
 
     try {
-      // 专业版复用当前项目的文章列表契约：sort_by + 服务端 X-Total-Count，
-      // 关注流走 /posts/feed/following 独立端点
-      const isFollowing = streamTab === 'following' && Boolean(user);
-      const params: Record<string, any> = { page, size: pageSize };
-      if (!isFollowing) {
-        params.sort_by = filter === 'discuss' ? 'comments' : filter;
-        if (selectedCategory !== '全部') params.category = selectedCategory;
-        if (searchQuery.trim()) params.q = searchQuery.trim();
-      }
-      const res = await apiClient.get(isFollowing ? '/posts/feed/following' : '/posts', { params });
+      const params = following ? { page, size: pageSize, source: topics.topic === null ? "authors" : "topics", topic: topics.topic || undefined } : {
+        page, size: pageSize, compact: infinite || undefined,
+        cursor: append && infinite ? nextCursor.current : undefined,
+        sort_by: filter === 'discuss' ? 'comments' : filter,
+        category: selectedCategory === '全部' ? undefined : selectedCategory,
+        q: debouncedSearch || undefined,
+      };
+      const res = await apiClient.get(following ? '/posts/feed/following' : '/posts', { params, signal: request.signal });
+      if (request.signal.aborted) return;
       const items: PostSimple[] = Array.isArray(res.data) ? res.data : (res.data?.items || []);
-      const rawTotal = Number(res.headers?.['x-total-count']);
-      const hasTotal = Number.isFinite(rawTotal) && rawTotal >= 0;
-      if (!append) setDisplayTotal(hasTotal ? rawTotal : items.length);
-
-      if (append) {
-        setPosts((prev) => {
-          const seen = new Set(prev.map((p) => p.id));
-          const merged = [...prev, ...items.filter((i) => !seen.has(i.id))];
-          setHasMore(hasTotal ? merged.length < rawTotal : items.length >= pageSize);
-          return merged;
-        });
-      } else {
-        setPosts(items);
-        setHasMore(hasTotal ? items.length < rawTotal : items.length >= pageSize);
+      const total = Number(res.headers?.['x-total-count']);
+      const hasTotal = Number.isFinite(total) && total >= 0;
+      if (following && !append && items.length === 0 && page > 1) {
+        setHasMore(false);
+        return;
       }
+      setCurrentPage(page);
+      setDisplayTotal(hasTotal ? total : null);
+      nextCursor.current = res.headers?.['x-next-cursor'];
+      const more = res.headers?.['x-has-more'];
+      setHasMore(items.length > 0 && (more != null ? more === '1' : hasTotal ? page * pageSize < total : items.length >= pageSize));
+      setPosts(previous => {
+        if (!append) return items;
+        const seen = new Set(previous.map(post => post.id));
+        return [...previous, ...items.filter(post => !seen.has(post.id))];
+      });
     } catch {
-      if (!append) setPosts([]);
+      if (!request.signal.aborted) setFailedPage({ page, append });
     } finally {
-      setIsFetchingPosts(false);
-      setLoadingMore(false);
+      if (!request.signal.aborted) {
+        pendingPage.current = null;
+        setIsFetchingPosts(false);
+        setLoadingMore(false);
+      }
     }
-  };
+  }, [following, viewerId, pageSize, filter, selectedCategory, debouncedSearch, topics, infinite]);
+
+  useEffect(() => () => {
+    postsRequest.current?.abort();
+    pendingPage.current = null;
+    loadedFeed.current = null;
+  }, []);
 
   useEffect(() => {
-    if (infinite || currentPage <= totalPages) return;
-    setCurrentPage(totalPages);
-    void fetchPosts(totalPages, false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentPage, totalPages, infinite]);
-
-  // 首次进入首页时拉第一页；之后从文章详情 / 其它 tab 返回不再重拉，
-  // 列表内容、分页位置与滚动位置都原样保留（与经典版一致）
-  const proFirstLoadRef = useRef(false);
-  useEffect(() => {
-    if (!isActive || proFirstLoadRef.current) return;
-    proFirstLoadRef.current = true;
+    if (!isActive || loadedFeed.current === fetchPosts) return;
+    loadedFeed.current = fetchPosts;
     setCurrentPage(1);
-    void fetchPosts(1, false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isActive]);
+    setPosts([]);
+    setDisplayTotal(null);
+    setHasMore(false);
+    void fetchPosts(1);
+  }, [fetchPosts, isActive]);
 
-  // 用户主动改分类 / 排序 / 视图 / 搜索词时才重置到第一页
   useEffect(() => {
-    if (!proFirstLoadRef.current) return;
-    setCurrentPage(1);
-    void fetchPosts(1, false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedCategory, filter, streamTab, searchQuery, infinite]);
-
-  // 触底无限滚动
-  useEffect(() => {
-    if (!infinite || !hasMore || loadingMore || isFetchingPosts) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0].isIntersecting && hasMore && !loadingMore && !isFetchingPosts) {
-          const nextPage = currentPage + 1;
-          setCurrentPage(nextPage);
-          fetchPosts(nextPage, true);
-        }
-      },
-      { threshold: 0.1 }
-    );
-    if (bottomSentinelRef.current) observer.observe(bottomSentinelRef.current);
+    const sentinel = bottomSentinelRef.current;
+    if (!isActive || !infinite || !hasMore || isFetchingPosts || failedPage || !sentinel || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) void fetchPosts(currentPage + 1, true);
+    }, { rootMargin: '200px' });
+    observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [infinite, hasMore, loadingMore, isFetchingPosts, currentPage]);
+  }, [sections.inPanel, isActive, infinite, hasMore, isFetchingPosts, failedPage, currentPage, fetchPosts]);
 
   // 分页 / 无限流：单个按钮点击切换（不再是两段开关）
+  const arrival = useFeedArrival(isActive && !sections.inPanel, isFetchingPosts && !posts.length, posts.length > 0);
   const toggleInfinite = () => {
     const next = !infinite;
     setInfinite(next);
@@ -362,41 +426,23 @@ export const ProHome: React.FC<ProHomeProps> = ({
     }
   };
 
-  // 打卡操作
-  const handleCheckin = async () => {
-    if (!user) {
-      onRequireAuth?.();
-      return;
-    }
-    if (hasCheckedInToday) {
-      onGoCheckin?.();
-      return;
-    }
-    try {
-      const res = await apiClient.post('/users/checkin');
-      setHasCheckedInToday(true);
-      setCheckinStreak(res.data?.continuous_days || checkinStreak + 1);
-      toast.success('今日打卡成功，经验已到账！');
-      window.dispatchEvent(new CustomEvent('geek:checkin-done'));
-    } catch {
-      onGoCheckin?.();
-    }
-  };
 
   return (
-    <div className="mx-auto grid w-full max-w-[1488px] grid-cols-[minmax(0,1fr)] items-start gap-4 px-3 py-4 sm:px-6 sm:py-6 md:grid-cols-[11rem_minmax(0,1fr)] lg:gap-5 xl:grid-cols-[12rem_minmax(0,1fr)_16rem] 2xl:grid-cols-[13rem_minmax(0,1fr)_18rem]">
-      <aside aria-label="技术分区与快捷工作台" className="hidden space-y-4 md:sticky md:top-16 md:block">
+    <div className="wb-layout-page grid max-w-[1488px] grid-cols-[minmax(0,1fr)] items-start gap-4 lg:grid-cols-[clamp(10rem,16vw,12rem)_minmax(0,1fr)] lg:gap-5 xl:grid-cols-[clamp(11rem,15vw,13rem)_minmax(0,1fr)_clamp(13rem,19vw,18rem)]">
+      <FeedRail label="分区" className="hidden space-y-4 lg:block">
         <section className="space-y-1.5 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-2.5">
-          <h2 className="px-3 pb-1 pt-2 text-xs font-semibold text-wb-text-secondary">技术分区</h2>
-          {categories.map((cat) => {
-            const isActive = selectedCategory === cat;
+          <h2 className="px-3 pb-1 pt-2 text-xs font-semibold text-wb-text-secondary">分区</h2>
+          {sections.names.map((cat) => {
+            const isActive = !following && sections.selected === cat;
             return (
               <button
                 key={cat}
                 type="button"
-                onClick={() => setSelectedCategory(cat)}
+                onClick={() => {
+                  setStreamTab('all'); setSelectedCategory(cat);
+                }}
                 aria-pressed={isActive}
-                className={`flex min-h-9 w-full items-center justify-between rounded-lg px-3 py-1.5 text-left text-xs font-medium transition-colors ${
+                className={`wb-category-btn flex min-h-9 w-full items-center justify-between rounded-lg px-3 py-1.5 text-left text-xs font-medium transition-colors ${
                   isActive
                     ? 'bg-wb-brand/10 font-semibold text-wb-brand'
                     : 'text-wb-text-secondary hover:bg-wb-bg-subtle hover:text-wb-text-primary'
@@ -406,52 +452,14 @@ export const ProHome: React.FC<ProHomeProps> = ({
                 {isActive && <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
               </button>
             );
-          }).flatMap((item, i) => (onGoHabit && (categories[i] === '问答广场' || (!categories.includes('问答广场') && i === 0))) ? [item, (
-            <button key="habit-link" type="button" onClick={onGoHabit} className="flex min-h-9 w-full items-center justify-between rounded-lg px-3 text-left text-xs font-semibold text-wb-brand hover:bg-wb-brand/10">
-              自律打卡 <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          )] : [item])}
+          })}
         </section>
 
-        <section className="space-y-2 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-3">
-          <h2 className="px-2 pt-1 text-xs font-semibold text-wb-text-secondary">快捷工作台</h2>
-          <div className="space-y-1">
-            <button
-              type="button"
-              onClick={() => {
-                if (!user) onRequireAuth?.();
-                else onGoWrite?.();
-              }}
-              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-wb-text-secondary hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors cursor-pointer"
-            >
-              <FileText className="w-3.5 h-3.5 text-blue-500" />
-              <span>发布新帖</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onGoFeedback?.()}
-              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-wb-text-secondary hover:text-wb-text-primary hover:bg-wb-bg-subtle transition-colors cursor-pointer"
-            >
-              <MessageSquare className="w-3.5 h-3.5 text-emerald-500" />
-              <span>反馈建议</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleCheckin}
-              className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                hasCheckedInToday
-                  ? 'text-amber-600 bg-amber-500/10'
-                  : 'text-wb-text-secondary hover:text-wb-text-primary hover:bg-wb-bg-subtle'
-              }`}
-            >
-              <Calendar className="w-3.5 h-3.5 text-amber-500" />
-              <span>{hasCheckedInToday ? `今日已打卡 (${checkinStreak}天)` : '今日签到'}</span>
-            </button>
-          </div>
-        </section>
 
         {/* 友情链接 */}
-        <FriendLinksCard variant="sidebar" onOpenAll={onOpenLinks} />
+        <LazyMount minHeight={80}>
+          <FriendLinksCard variant="sidebar" onOpenAll={onOpenLinks} />
+        </LazyMount>
 
         <section className="space-y-2 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-3">
           <h2 className="flex items-center gap-2 px-2 pt-1 text-xs font-semibold text-wb-text-secondary">
@@ -477,13 +485,28 @@ export const ProHome: React.FC<ProHomeProps> = ({
             </button>
           </div>
         </section>
-      </aside>
+      </FeedRail>
 
-      <section aria-labelledby="pro-feed-heading" className="min-w-0 space-y-4">
-        <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-1">
+      <section aria-label={sections.inPanel ? sections.selected : undefined} aria-labelledby={sections.inPanel ? undefined : "pro-feed-heading"} className="min-w-0 space-y-4">
+        {(!sections.inPanel || sections.sharing) && <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-1">
           <div className="min-w-0">
-            <h1 id="pro-feed-heading" className="text-2xl font-bold tracking-tight text-wb-text-primary sm:text-3xl">社区动态</h1>
-            <p className="mt-1 text-xs text-wb-text-secondary" aria-live="polite">{selectedCategory === '全部' ? '全部分区' : selectedCategory} · 共 {displayTotal} 篇</p>
+            <h1 id="pro-feed-heading" className="text-2xl font-bold tracking-tight text-wb-text-primary sm:text-3xl">{sections.sharing && !following ? '好文分享' : !following && searchQuery.trim() ? '搜索结果' : '社区动态'}</h1>
+            <p className="mt-1 text-xs text-wb-text-secondary" aria-live="polite">
+              {sections.sharing && !following && sections.inPanel ? '作品书架' : !following && searchQuery.trim() ? (
+                <>
+                  搜索“{searchQuery.trim()}”{displayTotal !== null && <> · 共 {displayTotal} 篇</>}
+                  <button
+                    type="button"
+                    onClick={clearSearch}
+                    className="ml-2 font-semibold text-wb-brand hover:underline"
+                  >
+                    清除
+                  </button>
+                </>
+              ) : (
+                <>{following ? topics.topic === null ? '关注的创作者' : '关注的话题' : selectedCategory === '全部' ? '全部分区' : selectedCategory}{displayTotal !== null && <> · 共 {displayTotal} 篇</>}</>
+              )}
+            </p>
           </div>
           {onGoFeedback && (
             <button type="button" onClick={onGoFeedback} className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-wb-border-subtle bg-wb-bg-surface px-3 text-xs font-semibold text-wb-text-secondary hover:text-wb-text-primary md:hidden">
@@ -491,19 +514,21 @@ export const ProHome: React.FC<ProHomeProps> = ({
               反馈建议
             </button>
           )}
-        </header>
+        </header>}
 
         <DailyNewsBar post={newsPost} onRead={onSelectPost} onWrite={isAdmin ? onGoWriteDaily : undefined} />
 
-        <div role="group" aria-label="技术分区" className="md:hidden">
+        <div role="group" aria-label="分区" className="lg:hidden">
           <div className="flex flex-wrap items-center gap-1.5">
-            {categories.map((cat) => {
-              const isActive = selectedCategory === cat;
+            {sections.names.map((cat) => {
+              const isActive = !following && sections.selected === cat;
               return (
                 <button
                   key={cat}
                   type="button"
-                  onClick={() => setSelectedCategory(cat)}
+                  onClick={() => {
+                    setStreamTab('all'); setSelectedCategory(cat);
+                  }}
                   aria-pressed={isActive}
                   className={`min-h-9 shrink-0 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors ${
                     isActive
@@ -514,16 +539,14 @@ export const ProHome: React.FC<ProHomeProps> = ({
                   {cat}
                 </button>
               );
-            }).flatMap((item, i) => (onGoHabit && (categories[i] === '问答广场' || (!categories.includes('问答广场') && i === 0))) ? [item, (
-              <button key="habit-link" type="button" onClick={onGoHabit} className="min-h-9 shrink-0 whitespace-nowrap rounded-lg border border-wb-brand/20 bg-wb-brand/10 px-2.5 text-xs font-semibold text-wb-brand hover:bg-wb-brand/20">
-                自律打卡
-              </button>
-            )] : [item])}
+            })}
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-2.5 sm:p-3">
-          <div role="group" aria-label="动态来源" className="relative flex shrink-0 items-center rounded-xl border border-wb-border-subtle bg-wb-bg-subtle p-0.5">
+        {!following && sections.tabs}
+        {sections.content ?? <div className={`space-y-4 ${sections.sharing ? 'discovery-enter' : ''}`}>
+        <div className="wb-feed-filters flex flex-wrap items-center gap-2 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-2.5 sm:p-3">
+          <div role="group" aria-label="动态来源" data-control-size="md" className="wb-segment-control relative flex shrink-0 items-center rounded-xl border border-wb-border-subtle bg-wb-bg-subtle p-0.5">
             {([
               { key: 'all', label: '全部发现' },
               { key: 'following', label: '关注动态' },
@@ -539,15 +562,16 @@ export const ProHome: React.FC<ProHomeProps> = ({
               >
                 {streamTab === tab.key && (
                   <motion.div layoutId="pro-stream-indicator"
-                    transition={{ type: 'spring', stiffness: 500, damping: 35 }}
-                    className="absolute inset-0 bg-wb-bg-surface rounded-md shadow-xs border border-wb-border-subtle/60 -z-10" />
+                    transition={motionProfile.spring({ type: 'spring', stiffness: 500, damping: 35 })}
+                    className="wb-lens absolute inset-0 bg-wb-bg-surface rounded-md shadow-xs border border-wb-border-subtle/60 -z-10" />
                 )}
                 {tab.label}
               </button>
             ))}
           </div>
 
-          <div role="group" aria-label="动态排序" className="relative flex shrink-0 items-center rounded-xl border border-wb-border-subtle bg-wb-bg-subtle p-0.5">
+          {following && isActive && <TopicControls selection={topics} onChange={setTopics} />}
+          {!following && <div role="group" aria-label="动态排序" data-control-size="md" className="wb-segment-control relative flex shrink-0 items-center rounded-xl border border-wb-border-subtle bg-wb-bg-subtle p-0.5">
             {([
               { key: 'latest', label: '最新发布' },
               { key: 'hot', label: '热门互动' },
@@ -559,68 +583,51 @@ export const ProHome: React.FC<ProHomeProps> = ({
               >
                 {filter === tab.key && (
                   <motion.div layoutId="pro-filter-indicator"
-                    transition={{ type: 'spring', stiffness: 500, damping: 35 }}
-                    className="absolute inset-0 bg-wb-bg-surface rounded-md shadow-xs border border-wb-border-subtle/60 -z-10" />
+                    transition={motionProfile.spring({ type: 'spring', stiffness: 500, damping: 35 })}
+                    className="wb-lens absolute inset-0 bg-wb-bg-surface rounded-md shadow-xs border border-wb-border-subtle/60 -z-10" />
                 )}
                 {tab.label}
               </button>
             ))}
-          </div>
+          </div>}
 
-          {/* 分页与无限滚动 */}
-          <button type="button" onClick={toggleInfinite}
-            title={infinite ? '当前无限滚动，点击切换为分页模式' : '当前分页模式，点击切换为无限滚动'}
-            aria-pressed={infinite}
-            aria-label="无限滚动"
-            className="inline-flex h-[42px] shrink-0 items-center gap-1 overflow-hidden rounded-xl border border-wb-border-subtle px-2.5 text-xs font-semibold text-wb-text-secondary transition-colors hover:bg-wb-bg-subtle hover:text-wb-text-primary"
-          >
-            <AnimatePresence mode="wait" initial={false}>
-              <motion.span key={infinite ? 'infinite' : 'paged'}
-                initial={{ opacity: 0, y: 7 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -7 }}
-                transition={{ duration: 0.18 }}
-                className="inline-flex items-center gap-1 whitespace-nowrap">
-                {infinite ? <List className="w-3 h-3" /> : <Layout className="w-3 h-3" />}
-                {infinite ? '无限滚动' : '分页模式'}
-              </motion.span>
-            </AnimatePresence>
+          <button ref={displaySettingsBtnRef} type="button" aria-expanded={displaySettingsOpen}
+            onClick={() => setDisplaySettingsOpen((value) => !value)}
+            className="wb-control ml-auto flex items-center gap-1.5 rounded-lg border border-wb-border-subtle px-2.5 text-xs font-semibold text-wb-text-secondary hover:bg-wb-bg-subtle focus-visible:outline focus-visible:outline-wb-brand">
+            <Layout size={14} aria-hidden="true" /> 显示设置
           </button>
-
-          <div role="group" aria-label="动态布局" className="relative flex shrink-0 items-center rounded-xl border border-wb-border-subtle bg-wb-bg-subtle p-0.5 text-xs font-medium">
-            {([
-              { key: 'card', label: '卡片', Icon: Layout, title: '舒适卡片流' },
-              { key: 'dense', label: '信息流', Icon: List, title: '高密度纯文本信息流' },
-            ] as const).map(({ key, label, Icon, title }) => (
-              <button key={key} type="button" onClick={() => toggleFeedViewMode(key)} title={title} aria-pressed={feedViewMode === key}
-                className={`relative z-10 flex min-h-9 items-center gap-1 rounded-lg px-2.5 transition-colors ${
-                  feedViewMode === key ? 'text-wb-text-primary font-semibold' : 'text-wb-text-muted hover:text-wb-text-secondary'}`}
-              >
-                {feedViewMode === key && (
-                  <motion.div layoutId="pro-view-indicator"
-                    transition={{ type: 'spring', stiffness: 500, damping: 35 }}
-                    className="absolute inset-0 bg-wb-bg-surface rounded-md shadow-xs border border-wb-border-subtle/60 -z-10" />
-                )}
-                <Icon className="w-3 h-3" />
-                <span>{label}</span>
-              </button>
-            ))}
-          </div>
+          {displaySettingsOpen && createPortal(
+            <div ref={displaySettingsPanelRef} role="dialog" aria-label="显示设置"
+              className="fixed z-[200] grid w-52 gap-3 rounded-xl border border-wb-border-subtle bg-wb-bg-elevated p-3 text-xs text-wb-text-secondary shadow-2xl"
+              style={{ top: displaySettingsPos?.top ?? 0, right: displaySettingsPos?.right ?? 8 }}>
+              <label className="grid gap-1.5">浏览方式
+                <CustomDropdown ariaLabel="浏览方式" value={infinite ? 'infinite' : 'paged'} onChange={() => toggleInfinite()}
+                  options={[{ value: 'infinite', label: '无限滚动' }, { value: 'paged', label: '分页' }]} />
+              </label>
+              <label className="grid gap-1.5">帖子布局
+                <CustomDropdown ariaLabel="帖子布局" value={feedViewMode} onChange={(value) => toggleFeedViewMode(value === 'dense' ? 'dense' : 'card')}
+                  options={[{ value: 'card', label: '卡片' }, { value: 'dense', label: '信息流' }]} />
+              </label>
+            </div>,
+            document.body,
+          )}
         </div>
 
         {/* 3. 信息流列表展示 */}
-        <div
+        <div ref={arrival}
           className={`space-y-3 min-h-[480px] transition-opacity duration-150 ${
-            isFetchingPosts ? 'opacity-65 pointer-events-none' : 'opacity-100'
+            isFetchingPosts && !loadingMore && !(motionProfile.lively && !posts.length) ? 'opacity-65' : 'opacity-100'
           }`}
         >
           {posts.length > 0 ? (
             <>
               {posts.map((post) =>
-                feedViewMode === 'dense' ? (
+                feedViewMode === 'dense' || post.is_pinned ? (
                   /* 极客纯文本单行信息流 (Dense Row) */
                   <article
                     key={post.id}
-                    onClick={() => onSelectPost(post.id)}
-                    className="group flex min-h-12 w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-wb-border-subtle bg-wb-bg-surface px-3 py-2 text-xs transition-colors hover:border-wb-border-strong hover:bg-wb-bg-subtle/80 sm:px-4"
+                    data-post-id={post.id} onClick={() => onSelectPost(post.id)}
+                    className={`${infinite && posts.length > 60 ? "wb-pro-feed-dense " : ""}group flex min-h-12 w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-wb-border-subtle bg-wb-bg-surface px-3 py-2 text-xs transition-colors hover:border-wb-border-strong hover:bg-wb-bg-subtle/80 sm:px-4`}
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-2">
                       {post.is_pinned && (
@@ -637,6 +644,7 @@ export const ProHome: React.FC<ProHomeProps> = ({
                           {getSmartDailyTitle(post.title, post.id)}
                         </button>
                       </h2>
+                      {post.book && <span className="hidden truncate text-xs text-wb-text-secondary md:block" title={bookFeedUpdate(post.book)}>{bookFeedUpdate(post.book)}</span>}
                     </div>
                     <div className="flex shrink-0 items-center gap-2 text-xs tabular-nums text-wb-text-muted sm:gap-3">
                       <span className="hidden max-w-24 truncate lg:inline">
@@ -657,8 +665,8 @@ export const ProHome: React.FC<ProHomeProps> = ({
                   /* 专业卡片流 (Pro Card) */
                   <article
                     key={post.id}
-                    onClick={() => onSelectPost(post.id)}
-                    className="group w-full cursor-pointer space-y-3 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-3.5 transition-colors hover:border-wb-border-strong sm:p-4"
+                    data-post-id={post.id} onClick={() => onSelectPost(post.id)}
+                    className={`${infinite && posts.length > 60 ? "cv-auto " : ""}group w-full min-w-0 cursor-pointer space-y-3 rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-3 transition-colors hover:border-wb-border-strong sm:p-4`}
                   >
                     <div className="flex items-start justify-between gap-3 sm:gap-4">
                       <div className="min-w-0 flex-1 space-y-2">
@@ -687,20 +695,22 @@ export const ProHome: React.FC<ProHomeProps> = ({
                             {getSmartDailyTitle(post.title, post.id)}
                           </button>
                         </h2>
+                        {post.book && <p className="truncate text-xs text-wb-text-secondary">{bookFeedUpdate(post.book)}</p>}
 
                         {/* 摘要正文 */}
                         {post.summary && (
-                          <p className="text-xs text-wb-text-secondary line-clamp-2 leading-relaxed">
-                            {post.summary}
+                          <p className="text-xs text-wb-text-secondary line-clamp-2 leading-relaxed [overflow-wrap:anywhere]">
+                            {post.summary.replace(/(?:&(?:amp;)?(?:nbsp|#0*160|#x0*a0|ensp|emsp|thinsp);|[\s\u200b\u2060\ufeff])+/gi, ' ').trim()}
                           </p>
                         )}
                       </div>
 
                       {/* 封面缩略图 */}
                       {post.cover_image && (
-                        <div className="w-20 h-16 sm:w-28 sm:h-20 rounded-lg overflow-hidden shrink-0 border border-wb-border-subtle bg-wb-bg-subtle">
-                          <img
+                        <div className="h-14 w-16 shrink-0 overflow-hidden rounded-lg border border-wb-border-subtle bg-wb-bg-subtle sm:h-20 sm:w-28">
+                          <SafeImage
                             src={thumbUrl(post.cover_image, 200)}
+                            fallbackSrc={post.cover_image}
                             srcSet={thumbSrcSet(post.cover_image)}
                             alt=""
                             className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
@@ -711,8 +721,8 @@ export const ProHome: React.FC<ProHomeProps> = ({
                     </div>
 
                     {/* 卡片底部操作栏 */}
-                    <div className="flex items-center justify-between pt-2 border-t border-wb-border-subtle/40 text-3xs text-wb-text-muted">
-                      <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-wb-border-subtle/40 pt-2 text-3xs text-wb-text-muted">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
                         <span className="font-mono flex items-center gap-1">
                           <Eye className="w-3 h-3" />
                           <span>{post.view_count || 0}</span>
@@ -725,8 +735,10 @@ export const ProHome: React.FC<ProHomeProps> = ({
                         <button
                           type="button"
                           onClick={(e) => handleToggleCollect(e, post)}
+                          aria-pressed={!!post.is_collected}
                           title={post.is_collected ? '已收藏' : '收藏'}
-                          className={`p-1 rounded transition-colors ${
+                          aria-label={post.is_collected ? "取消收藏" : "收藏"}
+                          className={`wb-control wb-control-sm wb-control-icon rounded-lg transition-colors ${
                             post.is_collected
                               ? 'text-amber-500'
                               : 'hover:text-wb-text-primary hover:bg-wb-bg-subtle'
@@ -738,30 +750,33 @@ export const ProHome: React.FC<ProHomeProps> = ({
                         </button>
                       </div>
 
-                      <div className="flex items-center gap-3" onClick={(e) => e.stopPropagation()}>
+                      <div className="wb-action-row wb-action-row--compact flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
                         <button
                           type="button"
                           onClick={(e) => handleQuickLike(e, post)}
                           title="点赞"
-                          className="flex items-center gap-1 hover:text-red-500 transition-colors"
+                          aria-label="点赞"
+                          className="wb-control flex items-center gap-1 px-2 rounded-lg hover:text-red-500 transition-colors"
                         >
-                          <Heart className="w-3.5 h-3.5" />
-                          <span className="font-mono">{post.like_count || 0}</span>
+                          <Heart key={post.like_count} className="wb-quick-like w-3.5 h-3.5" />
+                          <span className="font-mono"><AnimatedCount value={post.like_count || 0} /></span>
                         </button>
                         <button
                           type="button"
-                          onClick={() => onSelectPost(post.id)}
+                          data-post-id={post.id} onClick={() => onSelectPost(post.id)}
                           title="评论"
-                          className="flex items-center gap-1 hover:text-blue-500 transition-colors"
+                          aria-label="查看评论"
+                          className="wb-control flex items-center gap-1 px-2 rounded-lg hover:text-blue-500 transition-colors"
                         >
                           <MessageSquare className="w-3.5 h-3.5" />
-                          <span className="font-mono">{post.comment_count || 0}</span>
+                          <span className="font-mono"><AnimatedCount value={post.comment_count || 0} /></span>
                         </button>
                         <button
                           type="button"
                           onClick={(e) => handleShare(e, post)}
                           title="分享链接"
-                          className="p-1 hover:text-wb-text-primary hover:bg-wb-bg-subtle rounded transition-colors"
+                          aria-label="分享链接"
+                          className="wb-control wb-control-icon hover:text-wb-text-primary hover:bg-wb-bg-subtle rounded-lg transition-colors"
                         >
                           <Share2 className="w-3.5 h-3.5" />
                         </button>
@@ -774,42 +789,67 @@ export const ProHome: React.FC<ProHomeProps> = ({
               {/* 无限流：滚动哨兵 + 到底提示 */}
               {infinite && <div ref={bottomSentinelRef} className="h-4" />}
               {infinite && loadingMore && (
-                <div className="py-4 text-center text-xs text-wb-text-muted font-mono animate-pulse">
+                <div role="status" className="py-4 text-center text-xs text-wb-text-secondary">
                   正在同步更多极客帖子...
+                </div>
+              )}
+              {infinite && hasMore && !isFetchingPosts && !failedPage && (
+                <div className="flex justify-center">
+                  <button type="button" onClick={() => void fetchPosts(currentPage + 1, true)} className="rounded-lg border border-wb-border-subtle px-3 py-2 text-sm text-wb-text-primary hover:bg-wb-bg-subtle">加载更多</button>
                 </div>
               )}
               {infinite && !hasMore && posts.length > 0 && (
                 <div className="py-6 text-center text-xs text-wb-text-muted font-mono border-t border-wb-border-subtle/50 flex items-center justify-center gap-1.5">
                   <Check className="w-3.5 h-3.5 text-wb-success" />
-                  <span>已展现全部极客内容 · 共 {displayTotal} 篇</span>
+                  <span>已显示全部帖子{displayTotal !== null && <> · 共 {displayTotal} 篇</>}</span>
                 </div>
               )}
 
+              {!infinite && following && (
+                <div className="wb-action-row justify-center text-sm text-wb-text-secondary">
+                  <button type="button" disabled={isFetchingPosts || currentPage === 1} onClick={() => void fetchPosts(currentPage - 1)} className="rounded-lg border border-wb-border-subtle px-3 py-2 disabled:opacity-40">上一页</button>
+                  <span>第 {currentPage} 页</span>
+                  <button type="button" disabled={isFetchingPosts || !hasMore} onClick={() => void fetchPosts(currentPage + 1)} className="rounded-lg border border-wb-border-subtle px-3 py-2 disabled:opacity-40">下一页</button>
+                </div>
+              )}
               {!infinite && streamTab === 'all' && posts.length > 0 && (
                 <DiscoveryPagination page={currentPage} totalPages={paginationPages} totalPosts={paginationTotal}
                   busy={isFetchingPosts} onPageChange={(page) => {
-                    setCurrentPage(page);
                     void fetchPosts(page, false);
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                    window.scrollTo({ top: 0, behavior: motionScroll() });
                   }} />
               )}
             </>
           ) : isFetchingPosts ? (
-            <div className="space-y-3">
+            <div className="space-y-3 wb-feed-placeholder" role="status" aria-label="正在加载帖子" data-dense={feedViewMode === 'dense'}>
               {[1, 2, 3, 4].map((n) => (
                 <PostCardSkeleton key={n} />
               ))}
             </div>
-          ) : (
+          ) : failedPage ? null : (
             <div className="p-12 rounded-xl bg-wb-bg-surface border border-wb-border-subtle text-center space-y-2">
               <FileText className="w-8 h-8 text-wb-text-muted mx-auto stroke-1" />
-              <p className="text-xs text-wb-text-muted">当前分区暂无帖子，快来抢先发布吧</p>
+              <p className="text-xs text-wb-text-muted">
+                {following ? topics.topic === null ? '你关注的创作者暂无动态' : '暂时没有相关新帖，试试关注其他话题。' : debouncedSearch ? `没有找到与“${debouncedSearch}”相关的帖子` : '当前分区暂无帖子，快来抢先发布吧'}
+              </p>
+              {!following && debouncedSearch && (
+                <button type="button" onClick={clearSearch} className="mt-1 rounded-lg border border-wb-border-subtle bg-wb-bg-subtle px-3 py-1.5 text-xs font-semibold text-wb-text-secondary hover:text-wb-text-primary">
+                  清除搜索
+                </button>
+              )}
+            </div>
+          )}
+          {failedPage && (
+            <div role="status" className="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-wb-border-subtle bg-wb-bg-surface p-4 text-sm text-wb-text-secondary">
+              {failedPage.append ? '加载更多帖子失败' : '帖子加载失败'}
+              <button type="button" onClick={() => void fetchPosts(failedPage.page, failedPage.append)} className="rounded-lg bg-wb-bg-subtle px-3 py-2 font-semibold text-wb-text-primary">重试</button>
             </div>
           )}
         </div>
+        </div>}
       </section>
 
-      <aside aria-label="个人资料、排行榜与专栏" className="hidden min-w-0 space-y-4 xl:sticky xl:top-16 xl:block">
+      <FeedRail label="个人资料与专栏" className="hidden min-w-0 space-y-4 xl:block">
         {/* 个人身份卡片 */}
         {user ? (
           <div className="bg-wb-bg-surface rounded-xl border border-wb-border-subtle p-3.5 shadow-2xs space-y-3">
@@ -858,12 +898,12 @@ export const ProHome: React.FC<ProHomeProps> = ({
           </div>
         )}
 
-        {/* 社区活跃排行榜：Leaderboard 自带卡片外壳，不要再套一层 */}
-        <Leaderboard onSelectUser={onSelectUser} />
 
         {/* 专栏：经典版有的折叠 / 倒序 / 拖拽排序，专业版同样提供 */}
-        <SeriesPanel onSelectPost={onSelectPost} viewer={user} />
-      </aside>
+        <LazyMount>
+          <SeriesPanel onSelectPost={onSelectPost} viewer={user} />
+        </LazyMount>
+      </FeedRail>
 
     </div>
   );

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 120" preserveAspectRatio="none" fill="none">
+<defs>
+<pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M0 0h22v22H0z" stroke="#ffe49c" opacity=".14"/></pattern>
+<g id="tile"><rect width="47" height="59" y="5" rx="7" fill="#b68651"/><rect width="47" height="59" rx="7" fill="#ffedc7"/><rect x="4" y="4" width="39" height="51" rx="4" stroke="#c09a5e"/><path d="M24 7v46M6 30h35" stroke="#cbad74" stroke-dasharray="3 3"/></g>
+</defs>
+<path fill="url(#grid)" d="M0 0h360v120H0z"/>
+<g transform="translate(204 31) rotate(-16 24 32)"><use href="#tile"/><path d="M10 21h25M21 11l-3 40M12 28h14l-2 11-6-1M27 12q1 29 12 36l1-7M36 26L23 49M32 13l4 3" stroke="#294633" stroke-width="3" stroke-linecap="round"/></g>
+<g transform="translate(247 17) rotate(6)"><use href="#tile"/><path d="M11 12l5 4M8 24h6v21l6-6M21 13h16M29 13l-5 16M20 20h15l-1 9M18 30h21M22 47V36h14v12M22 46h14" stroke="#284c43" stroke-width="3" stroke-linecap="round"/></g>
+<g transform="translate(300 37) rotate(13)"><use href="#tile"/><path d="M15 23q0-13 10-10 11 2 7 12-1 4-8 7v5" stroke="#bb4d33" stroke-width="5"/><circle cx="24" cy="45" r="3" fill="#bb4d33"/></g>
+<path stroke="#f6d99d" d="M183 47v17m-8-8h16m126-42v12m-6-6h12M261 94v12m-6-6h12"/>
+</svg>

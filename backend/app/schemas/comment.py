@@ -33,7 +33,6 @@ class CommentResponse(BaseModel):
     author_nickname: Optional[str] = None
     author_avatar: Optional[str] = None
     author_level: Optional[int] = None
-    author_desktop_pet_badge: Optional[int] = None
 
     # 首屏只带前 2 条回复，这里给出总数，前端据此决定是否显示「展开全部」
     reply_total: int = 0
@@ -41,3 +40,8 @@ class CommentResponse(BaseModel):
     replies: List["CommentResponse"] = []
 
 CommentResponse.model_rebuild()
+
+
+class CommentLocationResponse(BaseModel):
+    root: CommentResponse
+    has_replies: bool

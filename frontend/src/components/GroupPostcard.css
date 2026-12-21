@@ -1,0 +1,185 @@
+/* Virtuoso 的占位和消息尺寸必须立即生效，尤其是全局减弱动效时。 */
+html[data-motion] .group-scroll,
+html[data-motion] .group-scroll [data-viewport-type],
+html[data-motion] .group-scroll [data-testid="virtuoso-item-list"],
+html[data-motion] .group-scroll [data-item-index] { transition: none !important; }
+html:is([data-motion=soft],[data-motion=off]) .group-scroll * { transition: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  html[data-motion] .group-scroll * { transition: none !important; }
+}
+.gpc[data-scene] {
+  --paper: #143435; --foil: #a1eed1;
+  display: block; width: 20rem; max-width: 100%; padding: 0; --card-radius: 15px; border-radius: var(--card-radius);
+  border: 1px solid color-mix(in srgb, var(--foil) 52%, var(--paper));
+  background: var(--paper); text-align: left; color: #fffaf0; overflow: hidden;
+  font-size: .825rem; line-height: 1.55; overflow-wrap: anywhere; text-decoration: none;
+  box-shadow: 0 3px 8px #05172b14;
+}
+.gpc[data-scene=chain] { --paper:#103b39; --foil:#ffdb86; --view:url('../assets/chat/chain.svg'); --glow:#457259; }
+.gpc[data-scene=feihua] { --paper:#39203b; --foil:#ffd6e0; --view:url('../assets/chat/feihua.svg'); --glow:#ae627a; }
+.gpc[data-scene=result] { --paper:#3b2034; --foil:#ffdb83; --view:url('../assets/chat/result.svg'); --glow:#a04d46; }
+.gpc[data-scene=poetry-result] { --paper:#50273d; --foil:#ffdb96; --view:url('../assets/chat/poetry-result.svg'); --glow:#ac6758; }
+.gpc[data-scene=article] { --paper:#1b304b; --foil:#bbdefc; --view:url('../assets/chat/article.svg'); --glow:#497396; }
+.gpc[data-scene=dice] { --paper:#073e34; --foil:#ffdf93; --view:url('../assets/chat/dice.svg'); --glow:#0c7558; width:17rem; }
+.gpc[data-scene=checkin] { --paper:#763429; --foil:#fff2b0; --view:url('../assets/chat/checkin.svg'); --glow:#df753a; }
+.gpc[data-scene=poll] { --paper:#1b2e54; --foil:#91ffdf; --view:url('../assets/chat/poll.svg'); --glow:#433c93; }
+.gpc[data-scene=fortune] { --paper:#392950; --foil:#f7e4ae; --view:url('../assets/chat/lot.svg'); --glow:#544588; }
+.gpc-scene {
+  display:flex; gap:.72rem; align-items:center; min-height:5rem; padding:.86rem;
+  background:linear-gradient(95deg,color-mix(in srgb,var(--paper) 94%,transparent) 8%,color-mix(in srgb,var(--paper) 80%,transparent) 59%,#08152740), var(--view) center 48% / cover;
+}
+.gpc:where(:not([data-scene=harvest],[data-scene=fireworks],[data-scene=notice],[data-scene=apology])) .gpc-scene {
+  background:linear-gradient(90deg,var(--paper) 3%,transparent 22%),
+    var(--view) right center / 96% 100% no-repeat,linear-gradient(105deg,var(--paper) 22%,var(--glow));
+  min-height:clamp(4.65rem,21vw,6.4rem); padding-right:48%;
+}
+.gpc:is([data-scene=chain],[data-scene=feihua]) .gpc-title strong { font:700 1.18rem/1.45 "STKaiti","KaiTi",serif; letter-spacing:.06em; }
+.gpc:is([data-scene=checkin],[data-scene=article]) .gpc-title strong {
+  display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden;
+}
+.gpc[data-scene=dice] .gpc-title strong { font-size:1.25rem; }
+
+.gpc[data-scene=dice] .gpc-stamp { border:none; box-shadow:none; background:none; }
+.gpc-stamp {
+  display:grid; place-items:center; flex:none; width:2.9rem; height:2.9rem; border-radius:.8rem;
+  background:color-mix(in srgb,var(--paper) 83%,transparent); border:1px solid color-mix(in srgb,var(--foil) 65%,transparent);
+  box-shadow:inset 0 0 0 3px var(--paper), inset 0 0 0 4px #fff2;
+  font:700 1.45rem/1 "STKaiti","KaiTi",serif; color:var(--foil);
+}
+.gpc-title { display:grid; min-width:0; gap:.1rem; text-shadow:0 1px 4px #09192d; }
+.gpc-title small { color:var(--foil); font-weight:650; font-size:.72rem; }
+.gpc-title strong { font-size:1rem; line-height:1.4; text-wrap:balance; }
+.gpc-note { display:block; padding:.72rem .9rem; white-space:pre-line; text-wrap:pretty; }
+.gpc-foot { display:flex; gap:.45rem; align-items:center; justify-content:space-between; min-height:2.5rem; padding:.45rem .88rem; font-size:.74rem; border-top:1px solid #ffffff20; color:#fffb; }
+.gpc-foot > span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.gpc-foot b { display:inline-flex; gap:.24rem; align-items:center; flex:none; color:var(--foil); }
+.gpc:is(a,button):hover { border-color:var(--foil); }
+.gpc:is(a,button):hover .gpc-foot { background:#ffffff0e; }
+.gpc:focus-visible { outline:3px solid var(--wb-brand); outline-offset:2px; }
+.gpc:disabled { cursor:wait; }
+@media(max-width:480px) {
+  .gpc-scene { padding:.7rem; gap:.5rem; min-height:4.5rem; }
+  .gpc-note,.gpc-foot { padding-inline:.7rem; }
+  .gpc-title strong { font-size:.9rem; }
+  .gpc:is([data-scene=chain],[data-scene=feihua]) .gpc-title strong { font-size:1rem; letter-spacing:.01em; }
+}
+
+.gpc-foot button {
+  color:var(--foil); border:1px solid currentColor; border-radius:999px; padding:.34rem .8rem;
+  font-weight:650; min-height:2.1rem;
+}
+.gpc-foot button:hover:not(:disabled) { color:var(--paper); background:var(--foil); }
+.gpc-foot button:disabled { opacity:.6; }
+.gpc[data-scene=dice] .gpc-scene { gap:.48rem; padding-left:.75rem; padding-right:39%; min-height:clamp(4.4rem,20vw,5.6rem); }
+.gpc[data-scene=dice] .gpc-title { white-space:nowrap; }
+.gpc[data-scene=dice] .gpc-title small { font-size:.69rem; }
+.gpc[data-scene=article] .gpc-scene { padding-right:51%; }
+.gpc[data-scene=article] .gpc-title strong { font-size:.92rem; }
+.gpc[data-scene=feihua] .gpc-scene { padding-right:42%; }
+.gpc[data-scene=checkin] > .gpc-scene {
+  padding-right:46%;
+  /* 直接裁切插画的绘制区域，外框仍保留阴影。 */
+  --inner-radius: calc(var(--card-radius) - 1px);
+  clip-path: inset(0 round var(--inner-radius) var(--inner-radius) 0 0);
+}
+
+/* 动效期间让背景层自身也保持内圆角，避免只依赖父元素裁切。 */
+.gpc > .gpc-scene:first-child { border-radius: calc(var(--card-radius) - 1px) calc(var(--card-radius) - 1px) 0 0; }
+.gpc > .gpc-foot:last-child { border-radius: 0 0 calc(var(--card-radius) - 1px) calc(var(--card-radius) - 1px); }
+.gpc[data-scene=link] { --paper:#1b304b; --foil:#bbdefc; white-space:normal; }
+.gpc[data-scene=link] .gpc-scene {
+  padding-right:.86rem;
+  background:linear-gradient(95deg,var(--paper) 18%,#1b304be6 58%,#1b304b55),url('../assets/chat/article.svg') right center / cover, #497396;
+}
+.gpc[data-scene=link] .gpc-title strong {
+  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
+}
+.gpc[data-scene=link] + .gpc[data-scene=link] { margin-top:.4rem; }
+
+/* Quiet, dense cards only inside the full group conversation. The standard
+   artwork and text-only/stealth views stay unchanged. */
+/* Obsidian's default brand is amber, but its quiet surfaces are neutral.
+   Only borrow hue from a chosen palette, accent or active seasonal theme. */
+.group-scroll[data-compact-cards] {
+  --share-tint: var(--wb-text-secondary);
+  --share-paper: color-mix(in srgb, var(--wb-bg-surface) 97%, var(--share-tint));
+  --share-heading: color-mix(in srgb, var(--wb-bg-surface) 93%, var(--share-tint));
+  --share-edge: color-mix(in srgb, var(--wb-border-subtle) 89%, var(--share-tint));
+  --share-hover: color-mix(in srgb, var(--wb-bg-surface) 88%, var(--share-tint));
+  --share-ink: color-mix(in srgb, var(--wb-text-primary) 90%, var(--share-tint));
+  --share-description: color-mix(in srgb, var(--wb-text-secondary) 36%, var(--wb-text-primary));
+}
+html:is([data-palette]:not([data-palette="obsidian"]), [data-accent]:not([data-accent="default"]), [data-season-theme])
+  .group-scroll[data-compact-cards] { --share-tint: var(--wb-brand); }
+
+.group-scroll[data-compact-cards] .gpc[data-scene] {
+  --card-radius: 11px;
+  --paper: var(--share-paper);
+  --foil: var(--share-ink);
+  width: 14rem;
+  color: var(--wb-text-primary);
+  border-color: var(--share-edge);
+  box-shadow: none;
+  font-size: .76rem;
+  line-height: 1.45;
+}
+.group-scroll[data-compact-cards] .gpc[data-scene] .gpc-scene {
+  min-height: 2.15rem;
+  padding: .35rem .58rem;
+  gap: .36rem;
+  background: var(--share-heading);
+}
+.group-scroll[data-compact-cards] .gpc-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: .08rem .36rem;
+  text-shadow: none;
+  white-space: normal;
+}
+.group-scroll[data-compact-cards] .gpc-title small {
+  color: var(--share-description);
+  flex: 0 0 auto;
+  font-size: .69rem;
+}
+.group-scroll[data-compact-cards] .gpc[data-scene] .gpc-title strong {
+  font: inherit;
+  font-weight: 660;
+  font-size: .83rem;
+  line-height: 1.35;
+  letter-spacing: 0;
+  text-wrap: wrap;
+  -webkit-line-clamp: 2;
+}
+.group-scroll[data-compact-cards] .gpc:not([data-scene=dice]) .gpc-stamp { display: none; }
+.group-scroll[data-compact-cards] .gpc[data-scene=dice] .gpc-stamp { width: 1.72rem; height: 1.72rem; }
+.group-scroll[data-compact-cards] .gpc-note { padding: .3rem .58rem .36rem; color: var(--share-description); }
+.group-scroll[data-compact-cards] .gpc[data-scene=article] .gpc-note {
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.group-scroll[data-compact-cards] .gpc[data-scene=fortune] .gpc-note {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.group-scroll[data-compact-cards] .gpc-foot {
+  min-height: 1.65rem;
+  padding: .22rem .58rem;
+  gap: .32rem;
+  color: var(--share-description);
+  border-color: var(--share-edge);
+  font-size: .71rem;
+}
+.group-scroll[data-compact-cards] .gpc-foot b { color: var(--share-ink); }
+.group-scroll[data-compact-cards] .gpc:is(a,button):is(:hover, :focus-visible) {
+  border-color: color-mix(in srgb, var(--share-tint) 30%, var(--wb-border-strong));
+}
+.group-scroll[data-compact-cards] .gpc:is(a,button):is(:hover, :focus-visible) .gpc-foot {
+  background: var(--share-hover);
+}
+.group-scroll[data-compact-cards] .gpc-foot button { min-height: 1.72rem; padding: .14rem .55rem; color: var(--share-ink); }
+.group-scroll[data-compact-cards] .gpc-foot button:hover:not(:disabled) { background: var(--share-hover); color: var(--wb-text-primary); }
+@media (pointer: coarse) {
+  .group-scroll[data-compact-cards] .gpc-foot button { min-height: 44px; }
+}

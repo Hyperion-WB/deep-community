@@ -104,18 +104,23 @@ class UserProfileResponse(BaseModel):
     is_blocked: bool = False
     is_blocked_by: bool = False
     dnd_enabled: bool = False
+    notification_prefs: Optional[dict] = None
+    onboarding_pending: bool = False
     hide_following: bool = False
     hide_followers: bool = False
     hide_favorites: bool = False
     hide_ip_location: bool = False
     hide_online_status: bool = False
     open_post_in_new_tab: bool = False
+    compact_chat_cards: bool = False
+    plain_chat_cards: bool = False
     # 默认门户界面（classic / pro），随账号同步；游客与旧数据为 classic
     portal_mode: str = "classic"
     is_online: bool = False  # 90 秒内有认证活动；开启隐私隐藏时对他人恒为 False
     has_checked_in_today: bool = False
     equipped_title: Optional[str] = None
     desktop_pet_badge: Optional[int] = None
+    equipped_medals: list[dict[str, str]] = Field(default_factory=list)
     continuous_checkin_days: int = 0
     likes_received_count: int = 0
     comments_count: int = 0
@@ -153,6 +158,8 @@ class DndUpdateRequest(BaseModel):
 
 class PrivacyUpdateRequest(BaseModel):
     open_post_in_new_tab: Optional[bool] = None
+    compact_chat_cards: Optional[bool] = None
+    plain_chat_cards: Optional[bool] = None
     hide_following: Optional[bool] = None
     hide_followers: Optional[bool] = None
     hide_favorites: Optional[bool] = None

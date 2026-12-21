@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Brush, Clock, Eraser, History, Lightbulb, Loader2, Play, Send, Trophy, Undo2, Users } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Brush, Clock, Eraser, History, Lightbulb, Loader2, Maximize2, Minimize2, Play, Send, Trophy, Undo2, Users } from 'lucide-react';
 import { apiClient } from '../api/client';
 import { CustomDropdown } from './CustomDropdown';
 
@@ -28,6 +28,7 @@ interface DrawGuessState {
   board_id: string;
   round_id: string | null;
   status: BoardSummary['status'];
+  participant_count: number;
   drawer_name: string | null;
   answer: string | null;
   hint: string | null;
@@ -74,19 +75,17 @@ interface Props {
   roomId: string;
   onGroupExp: (data: GroupExpReward) => void;
   initialBoardId?: string | null;
+  compact?: boolean;
 }
 
 const LOGICAL_WIDTH = 1600;
 const LOGICAL_HEIGHT = 1000;
 const STROKE_BATCH_SIZE = 32;
-const POLL_INTERVAL_MS = 1000;
+const BOARD_POLL_INTERVAL_MS = 5000;
+const STATE_POLL_INTERVAL_MS = 2000;
 const HISTORY_LIMIT = 50;
-const ROUND_DURATIONS = [30, 60, 90, 120, 180, 300];
-const ROUND_PRESETS = [
-  { label: '闪电局', duration: 60, custom: false, category: 'everyday' as const, detail: '60 秒 · 日常主题' },
-  { label: '标准局', duration: 120, custom: false, category: null, detail: '120 秒 · 不限主题' },
-  { label: '自出题', duration: 180, custom: true, category: null, detail: '180 秒 · 自定义题目' },
-];
+const MIN_ROUND_DURATION = 10;
+const MAX_ROUND_DURATION = 3600;
 const DRAW_CATEGORIES = [
   { value: 'everyday', label: '日常生活' },
   { value: 'nature', label: '自然动物' },
@@ -113,9 +112,10 @@ const errorMessage = (error: unknown): string => {
   return '操作失败，请检查网络后重试。';
 };
 
-export const DrawGuessPanel: React.FC<Props> = ({ roomId, onGroupExp, initialBoardId }) => {
+export const DrawGuessPanel: React.FC<Props> = ({ roomId, onGroupExp, initialBoardId, compact = false }) => {
   const endpoint = `/chat/groups/${encodeURIComponent(roomId)}/draw-guess/boards`;
   const [boards, setBoards] = useState<BoardSummary[] | null>(null);
+  const [boardRefreshKey, setBoardRefreshKey] = useState(0);
   const [view, setView] = useState<'drawing' | 'finished'>('drawing');
   const [selected, setSelected] = useState<{ id: string; initial?: DrawGuessState } | null>(null);
   const [creating, setCreating] = useState(false);
@@ -130,10 +130,14 @@ export const DrawGuessPanel: React.FC<Props> = ({ roomId, onGroupExp, initialBoa
   const autoOpenedRef = useRef(false);
 
   useEffect(() => {
+    // 已经打开某个画板时，只轮询该画板状态，不再轮询列表：
+    // 列表是画猜请求里最重的一项，且此时列表并不在屏幕上。
+    if (selected) return;
     const controller = new AbortController();
     let timer = 0;
     const poll = async () => {
       const { signal } = controller;
+      if (document.hidden) return;
       try {
         const { data } = await apiClient.get<{ boards: BoardSummary[] }>(endpoint, { signal });
         if (signal.aborted) return;
@@ -142,15 +146,40 @@ export const DrawGuessPanel: React.FC<Props> = ({ roomId, onGroupExp, initialBoa
       } catch (error) {
         if (!signal.aborted) setListError(errorMessage(error));
       } finally {
-        if (!signal.aborted) timer = window.setTimeout(poll, POLL_INTERVAL_MS);
+        if (!signal.aborted) timer = window.setTimeout(poll, BOARD_POLL_INTERVAL_MS);
       }
     };
+    const resume = () => {
+      if (!document.hidden) setBoardRefreshKey(key => key + 1);
+    };
+    document.addEventListener('visibilitychange', resume);
     void poll();
     return () => {
+      document.removeEventListener('visibilitychange', resume);
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [endpoint]);
+  }, [endpoint, boardRefreshKey, selected?.id]);
+
+  // 其他画板开始/结束时刷新列表；当前画板由 DrawGuessBoard 自己拉状态
+  useEffect(() => {
+    const onDrawUpdate = (event: Event) => {
+      const detail = (event as CustomEvent).detail as {
+        room_id?: string; board_id?: string; update_kind?: string; participant_count?: number;
+      } | undefined;
+      if (document.hidden || !detail || detail.room_id !== roomId) return;
+      if (detail.update_kind === 'canvas') return;
+      if (detail.update_kind === 'join' && typeof detail.participant_count === 'number') {
+        setBoards((previous) => previous?.map((board) => board.board_id === detail.board_id
+          ? { ...board, participant_count: Math.max(board.participant_count, detail.participant_count ?? 0) }
+          : board) ?? previous);
+      } else if (!selected) {
+        setBoardRefreshKey((key) => key + 1);
+      }
+    };
+    window.addEventListener('geek:draw-update', onDrawUpdate);
+    return () => window.removeEventListener('geek:draw-update', onDrawUpdate);
+  }, [roomId, selected?.id]);
 
   useEffect(() => { autoOpenedRef.current = false; }, [initialBoardId]);
 
@@ -161,20 +190,26 @@ export const DrawGuessPanel: React.FC<Props> = ({ roomId, onGroupExp, initialBoa
     }
     if (autoOpenedRef.current || !boards) return;
     const target = boards.find((board) => String(board.board_id) === String(initialBoardId));
-    if (target) {
-      autoOpenedRef.current = true;
-      setSelected({ id: target.board_id });
+    autoOpenedRef.current = true;
+    if (!target) {
+      setListError('该画板已结束，请从列表选择其他画板。');
+      return;
     }
+    setSelected({ id: target.board_id });
   }, [boards, initialBoardId]);
 
   const cleanAnswer = answer.trim();
   const cleanHint = hint.trim();
   const invalidAnswer = customAnswer && (!cleanAnswer || [...cleanAnswer].length > MAX_ANSWER_LENGTH);
   const invalidHint = [...cleanHint].length > MAX_HINT_LENGTH;
+  const validDuration = Number.isInteger(duration) && duration >= MIN_ROUND_DURATION && duration <= MAX_ROUND_DURATION;
 
   const handleCreate = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (creating || invalidAnswer || invalidHint) return;
+    if (creating || invalidAnswer || invalidHint || !validDuration) {
+      if (!validDuration) setCreateError(`时长必须为 ${MIN_ROUND_DURATION}–${MAX_ROUND_DURATION} 秒的整数。`);
+      return;
+    }
     setCreating(true);
     setCreateError('');
     try {
@@ -201,7 +236,7 @@ export const DrawGuessPanel: React.FC<Props> = ({ roomId, onGroupExp, initialBoa
 
   if (selected) {
     return <DrawGuessBoard key={selected.id} boardId={selected.id} endpoint={`${endpoint}/${encodeURIComponent(selected.id)}`}
-      initial={selected.initial} onBack={() => setSelected(null)} onGroupExp={onGroupExp} />;
+      initial={selected.initial} onBack={() => setSelected(null)} onGroupExp={onGroupExp} compact={compact} />;
   }
 
   return (
@@ -220,34 +255,14 @@ export const DrawGuessPanel: React.FC<Props> = ({ roomId, onGroupExp, initialBoa
         </button>
       </header>
       {showCreate && (
-        <form onSubmit={(event) => void handleCreate(event)} className="grid gap-4 rounded-xl border border-wb-border-subtle bg-wb-bg-surface p-4 sm:grid-cols-2">
-          <fieldset disabled={creating} className="min-w-0 sm:col-span-2">
-            <legend className="mb-2 text-xs font-semibold">玩法预设</legend>
-            <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
-              {ROUND_PRESETS.map(preset => {
-                const matches = preset.duration === duration && preset.custom === customAnswer && (preset.custom || preset.category === category);
-                return <button key={preset.label} type="button" aria-pressed={matches} onClick={() => {
-                  setDuration(preset.duration);
-                  setCustomAnswer(preset.custom);
-                  if (!preset.custom) setCategory(preset.category);
-                }}
-                  className={`min-w-0 rounded-lg border px-1.5 py-2.5 text-left hover:bg-wb-bg-subtle sm:px-3 ${matches ? 'border-wb-brand/40 bg-wb-brand/10' : 'border-wb-border-subtle'}`}>
-                  <span className={`block text-xs font-semibold ${matches ? 'text-wb-brand' : ''}`}>{preset.label}</span>
-                  <span className="mt-0.5 block text-2xs leading-relaxed text-wb-text-secondary">{preset.detail}</span>
-                </button>;
-              })}
-            </div>
-          </fieldset>
+        <form onSubmit={(event) => void handleCreate(event)} className={`grid gap-4 rounded-xl border border-wb-border-subtle bg-wb-bg-surface p-4 ${compact ? '' : 'sm:grid-cols-2'}`}>
           <label className="grid gap-1.5 text-xs font-semibold">
-            回合时长
-            <CustomDropdown
-              ariaLabel="回合时长"
-              size="md"
-              value={duration}
-              disabled={creating}
-              options={ROUND_DURATIONS.map((seconds) => ({ value: seconds, label: `${seconds} 秒` }))}
-              onChange={(value) => setDuration(Number(value))}
-            />
+            回合时长（秒）
+            <input type="number" min={MIN_ROUND_DURATION} max={MAX_ROUND_DURATION} step={1} value={duration}
+              onChange={(event) => setDuration(Number(event.target.value))} disabled={creating} required inputMode="numeric"
+              aria-invalid={!validDuration}
+              className="h-10 w-full rounded-lg border border-wb-border-subtle bg-wb-bg-page px-3 text-base font-normal sm:text-sm" />
+            <span className="text-2xs font-normal text-wb-text-muted">可设 {MIN_ROUND_DURATION}–{MAX_ROUND_DURATION} 秒</span>
           </label>
           <fieldset disabled={creating} className="min-w-0">
             <legend className="mb-1.5 text-xs font-semibold">题目来源</legend>
@@ -288,7 +303,7 @@ export const DrawGuessPanel: React.FC<Props> = ({ roomId, onGroupExp, initialBoa
               className="min-h-10 rounded-lg border border-wb-border-subtle bg-wb-bg-page px-3 text-base font-normal sm:text-sm" />
             {invalidHint && <span className="text-wb-danger">提示不能超过 30 字。</span>}
           </label>
-          <div className="flex items-center justify-end gap-3 sm:col-span-2">
+          <div className={`flex items-center justify-end gap-3 ${compact ? '' : 'sm:col-span-2'}`}>
             {createError && <p role="alert" className="mr-auto text-xs text-wb-danger">{createError}</p>}
             <button type="submit" disabled={creating || invalidAnswer || invalidHint}
               className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg bg-wb-brand px-4 text-xs font-semibold text-white disabled:opacity-50">
@@ -308,7 +323,7 @@ export const DrawGuessPanel: React.FC<Props> = ({ roomId, onGroupExp, initialBoa
       {view === 'finished' && <p className="px-1 text-xs text-wb-text-secondary">最近 {HISTORY_LIMIT} 局已结束的画板</p>}
       {listError && <p role="alert" className="rounded-lg bg-wb-danger/5 px-3 py-2 text-xs text-wb-danger">{listError} 正在重试。</p>}
       {visibleBoards?.length ? (
-        <ul className="grid gap-2 sm:grid-cols-2">
+        <ul className={`grid gap-2 ${compact ? '' : 'sm:grid-cols-2'}`}>
           {visibleBoards.map(board => (
             <li key={board.board_id} className="min-w-0">
               <button type="button" disabled={creating} onClick={() => { setCreateError(''); setSelected({ id: board.board_id }); }}
@@ -342,9 +357,10 @@ interface BoardProps {
   initial?: DrawGuessState;
   onBack: () => void;
   onGroupExp: Props['onGroupExp'];
+  compact: boolean;
 }
 
-const DrawGuessBoard: React.FC<BoardProps> = ({ boardId, endpoint, initial, onBack, onGroupExp }) => {
+const DrawGuessBoard: React.FC<BoardProps> = ({ boardId, endpoint, initial, onBack, onGroupExp, compact }) => {
   const [game, setGame] = useState<DrawGuessState | null>(initial ?? null);
   const [now, setNow] = useState(Date.now());
   const [color, setColor] = useState('#111827');
@@ -363,6 +379,19 @@ const DrawGuessBoard: React.FC<BoardProps> = ({ boardId, endpoint, initial, onBa
   const [pointerDown, setPointerDown] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [expandedClosing, setExpandedClosing] = useState(false);
+  useEffect(() => {
+    if (!expanded) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') closeExpanded(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [expanded]);
+  const closeExpanded = () => {
+    if (expandedClosing) return;
+    setExpandedClosing(true);
+    window.setTimeout(() => { setExpanded(false); setExpandedClosing(false); }, 170);
+  };
   const renderedStrokesRef = useRef<Stroke[]>([]);
   const redrawRef = useRef<() => void>(() => {});
   const redrawFrameRef = useRef(0);
@@ -430,19 +459,26 @@ const DrawGuessBoard: React.FC<BoardProps> = ({ boardId, endpoint, initial, onBa
     const controller = new AbortController();
     let timer = 0;
     let stopped = false;
+    let polling = false;
 
     const poll = async () => {
+      if (stopped || polling || document.hidden) return;
+      polling = true;
+      window.clearTimeout(timer);
       try {
         await loadState(controller.signal);
       } catch (pollError) {
         if (!controller.signal.aborted && mountedRef.current) setError(errorMessage(pollError));
       } finally {
-        if (!stopped) timer = window.setTimeout(poll, POLL_INTERVAL_MS);
+        polling = false;
+        if (!stopped) timer = window.setTimeout(poll, STATE_POLL_INTERVAL_MS);
       }
     };
 
+    document.addEventListener('visibilitychange', poll);
     void poll();
     return () => {
+      document.removeEventListener('visibilitychange', poll);
       stopped = true;
       window.clearTimeout(timer);
       controller.abort();
@@ -455,6 +491,36 @@ const DrawGuessBoard: React.FC<BoardProps> = ({ boardId, endpoint, initial, onBa
   }, []);
 
   const isDrawer = Boolean(game?.is_drawer ?? (game?.status === 'drawing' && game.answer));
+
+  // 收到群 WS 的 draw_update：当前画板立即拉一次状态。
+  // 画手本人已经本地渲染笔触，忽略自己产生的 drawing 事件，避免画面回跳。
+  useEffect(() => {
+    let timer = 0;
+    const onDrawUpdate = (event: Event) => {
+      const detail = (event as CustomEvent).detail as {
+        room_id?: string; board_id?: string; status?: string; update_kind?: string;
+        participant_count?: number; round_id?: string;
+      } | undefined;
+      if (document.hidden || !detail || detail.board_id !== boardId) return;
+      if (typeof detail.participant_count === 'number') {
+        setGame((previous) => previous && previous.round_id === detail.round_id
+          ? { ...previous, participant_count: Math.max(previous.participant_count || 0, detail.participant_count ?? 0) }
+          : previous);
+      }
+      if (detail.update_kind === 'canvas' && isDrawer) return;
+      if (timer) return;
+      timer = window.setTimeout(() => {
+        timer = 0;
+        if (!document.hidden) void loadState().catch(() => { /* 下一次轮询重试 */ });
+      }, 150);
+    };
+    window.addEventListener('geek:draw-update', onDrawUpdate);
+    return () => {
+      window.removeEventListener('geek:draw-update', onDrawUpdate);
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [boardId, isDrawer, loadState]);
+
   const canDraw = game?.status === 'drawing' && isDrawer;
   const canGuess = game?.status === 'drawing' && game.joined && !isDrawer && !game.my_guessed;
   const remainingSeconds = game?.ends_at
@@ -792,6 +858,10 @@ const DrawGuessBoard: React.FC<BoardProps> = ({ boardId, endpoint, initial, onBa
   const handleNext = async (role: 'drawer' | 'guesser') => {
     const current = snapshotRef.current;
     if (!current?.round_id || current.status !== 'finished' || busy) return;
+    if (role === 'drawer' && (!Number.isInteger(nextDuration) || nextDuration < MIN_ROUND_DURATION || nextDuration > MAX_ROUND_DURATION)) {
+      setError(`时长必须为 ${MIN_ROUND_DURATION}–${MAX_ROUND_DURATION} 秒的整数。`);
+      return;
+    }
     setBusy(true);
     setError('');
     setMissedGuess(false);
@@ -859,7 +929,11 @@ const DrawGuessBoard: React.FC<BoardProps> = ({ boardId, endpoint, initial, onBa
   const scores = [...(game?.scores ?? [])].sort((a, b) => b.score - a.score);
 
   return (
-    <section className="w-full space-y-4 text-wb-text-primary">
+    <section
+      className={expanded ? (expandedClosing ? 'draw-expanded draw-closing' : 'draw-expanded') : 'w-full space-y-4 text-wb-text-primary'}
+      onClick={expanded ? (event) => { if (event.target === event.currentTarget) closeExpanded(); } : undefined}
+    >
+      <div className={expanded ? 'draw-card mx-auto w-full max-w-[1120px] space-y-4 text-wb-text-primary' : 'space-y-4'}>
       <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-wb-border-subtle bg-gradient-to-br from-wb-bg-surface via-wb-bg-surface to-wb-brand/[0.07] px-4 py-3.5 shadow-[0_10px_30px_rgba(0,0,0,0.05)]">
         <div className="flex min-w-0 items-center gap-3">
           <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-wb-brand to-wb-brand/70 text-white shadow-lg shadow-wb-brand/20">
@@ -876,6 +950,11 @@ const DrawGuessBoard: React.FC<BoardProps> = ({ boardId, endpoint, initial, onBa
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {game && (
+            <span aria-live="polite" className="inline-flex items-center gap-1 rounded-full bg-wb-bg-subtle px-3 py-1 text-2xs font-semibold text-wb-text-primary">
+              <Users className="h-3.5 w-3.5" aria-hidden="true" />{game.participant_count ?? 0} 人参与
+            </span>
+          )}
           <span className={`rounded-full px-3 py-1 text-2xs font-semibold ${game?.status === 'drawing' ? 'bg-wb-brand/10 text-wb-brand ring-1 ring-wb-brand/15' : 'bg-wb-bg-subtle text-wb-text-muted'}`}>
             {game?.status === 'drawing' ? `进行中 · ${remainingSeconds}s` : game?.status === 'finished' ? '已结束' : error ? '加载失败' : '加载中'}
           </span>
@@ -900,7 +979,7 @@ const DrawGuessBoard: React.FC<BoardProps> = ({ boardId, endpoint, initial, onBa
 
       {error && <p role="alert" className="rounded-xl border border-wb-danger/20 bg-wb-danger/5 px-3 py-2 text-2xs text-wb-danger">{error}</p>}
 
-      <div className="mx-auto grid gap-3 lg:max-w-[max(760px,calc(160dvh_-_150px))] lg:grid-cols-[minmax(0,1fr)_208px] xl:grid-cols-[minmax(0,1fr)_240px]">
+      <div className={`mx-auto grid gap-3 ${expanded ? 'max-w-[1200px] grid-cols-1' : compact ? '' : 'lg:max-w-[max(760px,calc(160dvh_-_150px))] lg:grid-cols-[minmax(0,1fr)_208px] xl:grid-cols-[minmax(0,1fr)_240px]'}`}>
         <div className="min-w-0 space-y-2">
           {game?.status === 'finished' && (
             <div role="status" className="rounded-2xl border border-wb-brand/15 bg-gradient-to-br from-wb-brand/[0.10] via-wb-bg-surface to-wb-bg-surface px-4 py-3.5 text-xs shadow-[0_10px_30px_rgba(0,0,0,0.05)]">
@@ -921,22 +1000,20 @@ const DrawGuessBoard: React.FC<BoardProps> = ({ boardId, endpoint, initial, onBa
                 {reward.level_up && ` · 群等级升至 ${reward.group_level} 级`}
               </p>}
               {isDrawer && (
-                <div className="mt-2.5 grid gap-1.5 rounded-xl border border-wb-border-subtle bg-white/60 p-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_7.5rem]">
+                <div className={`mt-2.5 grid gap-1.5 rounded-xl border border-wb-border-subtle bg-white/60 p-2 ${compact ? '' : 'sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_9rem]'}`}>
                   <input value={nextAnswer} onChange={(event) => setNextAnswer(event.target.value.slice(0, 8))}
                     maxLength={8} placeholder="下一题（留空随机）" aria-label="下一题题目"
                     className="h-8 min-w-0 rounded-lg border border-wb-border-subtle bg-white px-2.5 text-xs focus:border-wb-brand focus:outline-none" />
                   <input value={nextHint} onChange={(event) => setNextHint(event.target.value.slice(0, 30))}
                     maxLength={30} placeholder="提示（选填）" aria-label="下一题提示"
                     className="h-8 min-w-0 rounded-lg border border-wb-border-subtle bg-white px-2.5 text-xs focus:border-wb-brand focus:outline-none" />
-                  <CustomDropdown
-                    ariaLabel="下一轮时长"
-                    size="sm"
-                    value={nextDuration}
-                    className="w-full"
-                    triggerClassName="w-full"
-                    options={ROUND_DURATIONS.map((value) => ({ value, label: `${value} 秒` }))}
-                    onChange={(value) => setNextDuration(Number(value))}
-                  />
+                  <label className="grid gap-0.5 text-2xs font-semibold text-wb-text-secondary">
+                    下一轮秒数
+                    <input type="number" min={MIN_ROUND_DURATION} max={MAX_ROUND_DURATION} step={1} value={nextDuration}
+                      onChange={(event) => setNextDuration(Number(event.target.value))} required inputMode="numeric"
+                      aria-label="下一轮时长（秒）" aria-invalid={!Number.isInteger(nextDuration) || nextDuration < MIN_ROUND_DURATION || nextDuration > MAX_ROUND_DURATION}
+                      className="h-8 min-w-0 rounded-lg border border-wb-border-subtle bg-white px-2.5 text-xs font-normal text-wb-text-primary focus:border-wb-brand focus:outline-none" />
+                  </label>
                 </div>
               )}
               <div className="mt-2.5 flex flex-wrap items-center gap-2">
@@ -984,7 +1061,13 @@ const DrawGuessBoard: React.FC<BoardProps> = ({ boardId, endpoint, initial, onBa
               )}
             </div>
           )}
-          <div className="relative aspect-[16/10] w-full overflow-hidden rounded-2xl border border-white/80 bg-white shadow-[0_18px_45px_rgba(0,0,0,0.12)] ring-1 ring-black/[0.04]">
+          <div className={`relative ${expanded ? 'h-[min(70dvh,760px)]' : 'aspect-[16/10]'} w-full overflow-hidden rounded-2xl border border-white/80 bg-white shadow-[0_18px_45px_rgba(0,0,0,0.12)] ring-1 ring-black/[0.04]`}>
+            <div className="absolute right-2 top-2 z-10">
+              <button type="button" onClick={expanded ? closeExpanded : () => setExpanded(true)} aria-label={expanded ? '退出大画板' : '放大画板'} title={expanded ? '退出大画板' : '放大画板'}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-black/10 bg-white/85 text-slate-600 shadow-sm hover:bg-white">
+                {expanded ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+              </button>
+            </div>
             <canvas
               ref={canvasRef}
               aria-label="你画我猜共享画板"
@@ -1052,7 +1135,7 @@ const DrawGuessBoard: React.FC<BoardProps> = ({ boardId, endpoint, initial, onBa
           ) : null}
         </div>
 
-        <aside className="min-w-0 space-y-3">
+        <aside className={`min-w-0 space-y-3 ${expanded ? 'hidden' : ''}`}>
           <div className="rounded-2xl border border-wb-border-subtle bg-wb-bg-surface p-3.5 shadow-[0_8px_24px_rgba(0,0,0,0.04)]">
             <h5 className="mb-2.5 text-xs font-semibold tracking-wide">群友猜词</h5>
             {game?.guesses?.length ? (
@@ -1087,6 +1170,7 @@ const DrawGuessBoard: React.FC<BoardProps> = ({ boardId, endpoint, initial, onBa
           </div>
         </aside>
       </div>
+          </div>
     </section>
   );
 };

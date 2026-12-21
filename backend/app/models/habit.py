@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-from sqlalchemy import Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, Index, Integer, LargeBinary, String, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, Index, Integer, JSON, LargeBinary, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.core.database import Base
@@ -21,6 +21,8 @@ class HabitGoal(Base):
     title = Column(String(60), nullable=False)
     description = Column(String(300), nullable=False, default="")
     visibility = Column(String(7), nullable=False, default="private")
+    schedule = Column(JSON, nullable=False, default=dict)
+    archived = Column(Boolean, nullable=False, default=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
     last_date = Column(Date)
     streak = Column(Integer, nullable=False, default=0)
